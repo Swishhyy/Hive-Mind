@@ -44,7 +44,7 @@ fn config(p:&Project)->Result<Config>{
     Ok(c)
 }
 fn restrict(u:&Identity,c:&Config)->Result<(),ApiError>{
-    if !u.admin && c.agents.values().any(|a|matches!(&a.provider,hive_mind::model::Provider::Command{..})){return Err(err(StatusCode::FORBIDDEN,Code::Configuration,"Command-enabled projects require server administrator authorization"));}
+    if !u.admin && c.agents.values().any(|a|matches!(&a.provider,hive_mind::model::Provider::Command{..}|hive_mind::model::Provider::McpTool{..})){return Err(err(StatusCode::FORBIDDEN,Code::Configuration,"Command-enabled projects require server administrator authorization"));}
     Ok(())
 }
 fn audit(p:&Project,user:&Identity,event:&str){
@@ -198,7 +198,7 @@ struct ServerConfig{#[serde(default)] users:BTreeMap<String,User>,#[serde(defaul
 fn default_projects()->Vec<String>{vec!["default".into()]}
 fn default_capacity()->usize{2}
 #[tokio::main]
-async fn main()->Result<()>{
+pub async fn main()->Result<()>{
     let root=std::env::current_dir()?;
     fs::create_dir_all(root.join(".hive"))?;
     let lock=fs::OpenOptions::new().create(true).read(true).write(true).open(root.join(".hive/server.lock"))?;

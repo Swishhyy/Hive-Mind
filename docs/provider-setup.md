@@ -14,3 +14,14 @@ OpenAI-compatible: configure endpoint including /v1, model ID, and optional API 
 Codex: install/authenticate the official Codex CLI on the server, then use codex exec --skip-git-repo-check - (stdin). Claude Code: install/authenticate the official CLI, use claude -p with stdin only where the applicable provider terms permit. Grok Build: install/authenticate official grok, use grok -p with prompt argument and read-only/research tool allowlist. Command profiles may execute native tools and require explicit enablement. Never share provider credentials or use unauthorized subscription bridging. Grok prompt arguments may be visible to local processes; avoid sensitive content. On Windows long arguments are limited; use shorter prompts or a stdin adapter. These are official CLI invocations, not a replacement authentication flow.
 
 All provider connections are server-side. Native clients must be installed and authenticated on the server host. Local CLI command adapters are not available to non-admin project users. No automatic account switching or credential extraction. The provider test itself does not enforce read-only OS sandboxing; use only trusted clients and project permissions.
+
+
+## MCP model bridges
+
+A trusted stdio MCP server can serve as a provider if it offers a prompt tool. The tool must accept a JSON object with a `prompt` string and return text content. Configure the agent provider in the project JSON:
+
+```json
+{"kind":"mcp_tool","server":{"program":"/path/to/bridge","args":[],"allowed_tools":["ask"]},"tool":"ask"}
+```
+
+Enable command agents, MCP servers, and MCP calls in the project's autonomy policy. Hive-Mind launches the configured bridge on the server host. Claude and Codex CLI profiles still work independently. An MCP bridge for either must expose an inference tool matching this contract.

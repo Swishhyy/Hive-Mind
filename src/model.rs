@@ -6,6 +6,7 @@ use std::{collections::BTreeMap, path::PathBuf};
 pub enum Provider {
     Ollama { endpoint: String, model: String },
     OpenAiCompatible { endpoint: String, model: String, api_key_env: Option<String> },
+    McpTool { server: crate::mcp::Server, tool: String },
     Command { program: String, args: Vec<String> },
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]

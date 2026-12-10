@@ -31,8 +31,8 @@ The desktop currently supports chat, plans, execution and resume, assistant insp
 
 ## Startup modes
 
-- Run the GUI with no flags for a local GUI and backend. Keep the server binary alongside the GUI.
-- Run the GUI with `--client` to connect to an existing server.
-- Run `hive-mind-server` for the headless API. Set `HIVE_API_TOKEN` before starting it.
+- Open Hive-Mind with no flags to select local, remote client, or server mode.
+- Use `--client` to open the remote client directly.
+- Use `--server` to run the API directly with a configured `HIVE_API_TOKEN` and optional `HIVE_BIND`.
 
-On Windows, the binaries have an `.exe` extension.
+The Windows installer includes a single application executable. Start menu launches use a workspace under `%LOCALAPPDATA%/Hive-Mind/Workspace`.

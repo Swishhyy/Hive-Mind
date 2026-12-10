@@ -1,5 +1,7 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 use anyhow::{bail,Context,Result};
+#[path = "server_main.rs"]
+mod server;
 use eframe::egui;
 use hive_mind::{api::Client,errors::{self,Code}};
 use reqwest::Method;
@@ -7,7 +9,7 @@ use serde_json::{json,Value};
 use std::{path::PathBuf,sync::mpsc::{self,Receiver},thread};
 
 struct App {
-    client_only:bool, first_frame:bool,
+    client_only:bool, first_frame:bool, show_modes:bool, host_selected:bool, host_status:String,
     url:String,token:String,client:Option<Client>,projects:Vec<String>,project:String,
     assistants:Vec<String>,assistant:String,page:usize,input:String,run:String,
     output:String,config:String,server:String,tool:String,args:String,approved:bool,
@@ -16,7 +18,7 @@ struct App {
 }
 impl App{
     fn new(client_only:bool)->Self{
-        Self{client_only,first_frame:true,provider_id:"manager".into(),provider_kind:0,provider_endpoint:"http://127.0.0.1:11434".into(),provider_model:"qwen2.5:7b".into(),provider_key:String::new(),provider_role:"General assistant".into(),provider_rules:"Follow project instructions. Be concise.".into(),provider_executable:String::new(),provider_slots:1,provider_models:vec![],provider_assistant:true,provider_enable:false,team_id:"team".into(),team_coordinator:"manager".into(),team_members:"manager,researcher,reviewer".into(),live:false,last_poll:std::time::Instant::now(),task_view:None,history:vec![],draft:None,url:std::env::var("HIVE_API_URL").unwrap_or_else(|_|"http://127.0.0.1:8787".into()),token:std::env::var("HIVE_API_TOKEN").unwrap_or_default(),client:None,projects:vec![],project:String::new(),assistants:vec![],assistant:String::new(),page:0,input:String::new(),run:String::new(),output:String::new(),config:String::new(),server:String::new(),tool:String::new(),args:"{}".into(),approved:false,pending:None,error:None,root:std::env::current_dir().unwrap_or_else(|_|".".into())}
+        Self{client_only,first_frame:true,show_modes:!client_only,host_selected:false,host_status:String::new(),provider_id:"manager".into(),provider_kind:0,provider_endpoint:"http://127.0.0.1:11434".into(),provider_model:"qwen2.5:7b".into(),provider_key:String::new(),provider_role:"General assistant".into(),provider_rules:"Follow project instructions. Be concise.".into(),provider_executable:String::new(),provider_slots:1,provider_models:vec![],provider_assistant:true,provider_enable:false,team_id:"team".into(),team_coordinator:"manager".into(),team_members:"manager,researcher,reviewer".into(),live:false,last_poll:std::time::Instant::now(),task_view:None,history:vec![],draft:None,url:std::env::var("HIVE_API_URL").unwrap_or_else(|_|"http://127.0.0.1:8787".into()),token:std::env::var("HIVE_API_TOKEN").unwrap_or_default(),client:None,projects:vec![],project:String::new(),assistants:vec![],assistant:String::new(),page:0,input:String::new(),run:String::new(),output:String::new(),config:String::new(),server:String::new(),tool:String::new(),args:"{}".into(),approved:false,pending:None,error:None,root:std::env::current_dir().unwrap_or_else(|_|".".into())}
     }
     fn report(&mut self,e:impl std::fmt::Display){self.error=Some(errors::record(&self.root,Code::Startup,&e.to_string()));}
     fn start(&mut self,ctx:&egui::Context,tag:&str,method:Method,path:String,body:Option<Value>){
@@ -51,8 +53,7 @@ impl App{
     }
     fn spawn_local(&mut self,ctx:&egui::Context){
         let result=(||->Result<()>{
-            let binary=std::env::current_exe()?.with_file_name(if cfg!(windows){"hive-mind-server.exe"}else{"hive-mind-server"});
-            if !binary.is_file(){bail!("Bundled server executable missing. Keep the GUI and server binaries in the same folder.");}
+            let binary=std::env::current_exe()?;
             let root=self.root.clone();
             let token=format!("{}{}",uuid::Uuid::new_v4(),uuid::Uuid::new_v4());
             // An ephemeral port and token avoid interfering with another local server.
@@ -62,7 +63,7 @@ impl App{
             std::fs::create_dir_all(root.join(".hive"))?;
             let log=std::fs::OpenOptions::new().create(true).append(true).open(root.join(".hive/server.log"))?;
             let stderr=log.try_clone()?;
-            cmd.current_dir(root).env("HIVE_API_TOKEN",&token).env("HIVE_BIND",format!("127.0.0.1:{port}")).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::from(log)).stderr(std::process::Stdio::from(stderr));
+            cmd.arg("--server").current_dir(root).env("HIVE_API_TOKEN",&token).env("HIVE_BIND",format!("127.0.0.1:{port}")).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::from(log)).stderr(std::process::Stdio::from(stderr));
             #[cfg(windows)] {use std::os::windows::process::CommandExt;cmd.creation_flags(0x08000000);}
             cmd.spawn()?;
             self.url=format!("http://127.0.0.1:{port}");self.token=token;
@@ -104,14 +105,25 @@ impl App{
             _=>{}
         }
     }
+    fn host(&self) -> Result<()> {
+        if self.token.len() < 24 { bail!("Use a token with at least 24 characters"); }
+        let bind: std::net::SocketAddr = self.url.trim().parse().context("Enter an IP address and port")?;
+        std::fs::create_dir_all(self.root.join(".hive"))?;
+        let log = std::fs::OpenOptions::new().create(true).append(true).open(self.root.join(".hive/server.log"))?;
+        std::process::Command::new(std::env::current_exe()?)
+            .arg("--server").current_dir(&self.root)
+            .env("HIVE_BIND", bind.to_string()).env("HIVE_API_TOKEN", &self.token)
+            .stdin(std::process::Stdio::null())
+            .stderr(log.try_clone()?).stdout(log).spawn()?;
+        Ok(())
+    }
     fn path(&self,tail:&str)->String{format!("/v1/projects/{}/{}",self.project,tail)}
 }
 impl eframe::App for App{
     fn update(&mut self,ctx:&egui::Context,_:&mut eframe::Frame){
         if self.first_frame{
             self.first_frame=false;
-            if !self.client_only{self.local(ctx);}
-            else if std::env::var("HIVE_API_URL").is_ok()&&!self.token.is_empty(){self.connect(ctx);}
+            if self.client_only && std::env::var("HIVE_API_URL").is_ok()&&!self.token.is_empty(){self.connect(ctx);}
         }
         self.poll(ctx);let busy=self.pending.is_some();
         if self.live&&!busy&&!self.run.is_empty()&&self.last_poll.elapsed()>=std::time::Duration::from_secs(2){
@@ -120,8 +132,39 @@ impl eframe::App for App{
         }
         if self.live{ctx.request_repaint_after(std::time::Duration::from_millis(500));}
         if busy{ctx.request_repaint_after(std::time::Duration::from_millis(200));}
-        egui::TopBottomPanel::top("header").show(ctx,|ui|{ui.horizontal(|ui|{ui.heading("Hive-Mind");ui.label("API workspace");if busy{ui.spinner();}});});
-        egui::SidePanel::left("nav").show(ctx,|ui|{
+        if self.show_modes {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(72.0);
+                    ui.heading(egui::RichText::new("Hive-Mind").size(36.0));
+                    ui.label("Choose how to start your workspace");
+                    ui.add_space(24.0);
+                    for (title, subtitle, mode) in [
+                        ("Local workspace", "Chat and run agents on this device", 0),
+                        ("Connect to a server", "Open a workspace hosted elsewhere", 1),
+                        ("Host a server", "Start the API for other clients", 2),
+                    ] {
+                        if ui.add_sized([340.0, 48.0], egui::Button::new(title)).clicked() {
+                            self.show_modes = false;
+                            self.client_only = mode == 1;
+                            self.host_selected = mode == 2;
+                            if mode == 2 { self.url = "127.0.0.1:8787".into(); }
+                            if mode == 0 { self.local(ctx); }
+                        }
+                        ui.label(subtitle);
+                        ui.add_space(12.0);
+                    }
+                });
+            });
+            return;
+        }
+        egui::TopBottomPanel::top("header").show(ctx,|ui|{
+            ui.horizontal(|ui|{ui.heading("Hive-Mind");ui.separator();ui.label(self.project.as_str());if busy{ui.spinner();}});
+        });
+        egui::SidePanel::left("nav").exact_width(200.0).show(ctx,|ui|{
+            ui.add_space(14.0);
+            ui.strong("Workspace");
+            ui.add_space(8.0);
             for(i,n)in ["Connection","Chat","Objectives","Assistants","Memory","Tools & MCP","Settings","AI Providers"].iter().enumerate(){ui.selectable_value(&mut self.page,i,*n);}
             ui.separator();ui.label("Project");
             let old=self.project.clone();
@@ -130,7 +173,22 @@ impl eframe::App for App{
         });
         egui::CentralPanel::default().show(ctx,|ui|{
             egui::ScrollArea::vertical().show(ui,|ui|{
-                if self.page==0{
+                if self.page==0 && self.host_selected {
+                    ui.heading("Host a server");
+                    ui.label("Bind address (defaults to loopback)");
+                    ui.text_edit_singleline(&mut self.url);
+                    ui.label("Access token (at least 24 characters)");
+                    ui.add(egui::TextEdit::singleline(&mut self.token).password(true));
+                    if ui.button("Generate token").clicked() { self.token=uuid::Uuid::new_v4().simple().to_string(); }
+                    if ui.button("Copy token").clicked() { ctx.copy_text(self.token.clone()); }
+                    if ui.button("Start server").clicked() {
+                        match self.host() {
+                            Ok(()) => self.host_status="Server process started. See .hive/server.log for status.".into(),
+                            Err(error) => self.report(error),
+                        }
+                    }
+                    ui.label(&self.host_status);
+                }else if self.page==0{
                     ui.heading("Connect to Hive-Mind");
                     ui.add_enabled_ui(!busy,|ui|{
                         if !self.client_only{
@@ -152,7 +210,15 @@ impl eframe::App for App{
                             1|2=>{
                                 ui.heading(if self.page==1{"Assistant chat"}else{"Objectives"});
                                 egui::ComboBox::from_id_salt("assistant").selected_text(&self.assistant).show_ui(ui,|ui|{for a in &self.assistants{ui.selectable_value(&mut self.assistant,a.clone(),a);}});
-                                ui.add(egui::TextEdit::multiline(&mut self.input).desired_width(f32::INFINITY).desired_rows(5));
+                                egui::Frame::new()
+                                    .fill(egui::Color32::from_rgb(32, 33, 47))
+                                    .corner_radius(16)
+                                    .inner_margin(14)
+                                    .show(ui, |ui| {
+                                        ui.add(egui::TextEdit::multiline(&mut self.input)
+                                            .hint_text("What would you like to work on?")
+                                            .frame(false).desired_width(f32::INFINITY).desired_rows(4));
+                                    });
                                 if self.page==1{for (who,text) in &self.history{ui.group(|ui|{ui.strong(who);ui.label(text);});}}
                                 if ui.button(if self.page==1{"Send"}else{"Create plan"}).clicked(){let tail=if self.page==1{"chat"}else{"runs"};if self.page==1{self.history.push(("You".into(),self.input.clone()));}self.start(ctx,tail,Method::POST,self.path(tail),Some(json!({"assistant":self.assistant,"objective":self.input})));}
                                 if self.page==2{
@@ -269,7 +335,32 @@ impl eframe::App for App{
     }
 }
 fn main(){
+    if std::env::args().any(|arg|arg=="--server") {
+        if let Err(error) = server::main() {
+            let root = std::env::current_dir().unwrap_or_else(|_| ".".into());
+            let report = errors::record(&root, Code::Startup, &format!("{error:#}"));
+            eprintln!("{report}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if std::env::args().any(|arg|arg=="--installed") {
+        if let Some(base) = std::env::var_os("LOCALAPPDATA") {
+            let data = PathBuf::from(base).join("Hive-Mind").join("Workspace");
+            if let Err(error) = std::fs::create_dir_all(&data).and_then(|_| std::env::set_current_dir(&data)) {
+                errors::popup(&format!("Cannot open Hive-Mind workspace: {error}"));
+                std::process::exit(1);
+            }
+        }
+    }
     let client_only=std::env::args().any(|arg|arg=="--client");
     let opts=eframe::NativeOptions{viewport:egui::ViewportBuilder::default().with_inner_size([1100.,760.]),..Default::default()};
-    if let Err(e)=eframe::run_native("Hive-Mind",opts,Box::new(move|cc|{cc.egui_ctx.set_visuals(egui::Visuals::dark());Ok(Box::new(App::new(client_only)))})){let report=errors::record(std::path::Path::new("."),Code::Startup,&e.to_string());errors::popup(&report);std::process::exit(1);}
+    if let Err(e)=eframe::run_native("Hive-Mind",opts,Box::new(move|cc|{let mut visuals = egui::Visuals::dark();
+        visuals.panel_fill = egui::Color32::from_rgb(22, 23, 33);
+        visuals.selection.bg_fill = egui::Color32::from_rgb(98, 78, 168);
+        for widget in [&mut visuals.widgets.inactive, &mut visuals.widgets.hovered, &mut visuals.widgets.active] {
+            widget.corner_radius = egui::CornerRadius::same(10);
+        }
+        cc.egui_ctx.set_visuals(visuals);
+        cc.egui_ctx.style_mut(|style| style.spacing.item_spacing = egui::vec2(10.0, 10.0));Ok(Box::new(App::new(client_only)))})){let report=errors::record(std::path::Path::new("."),Code::Startup,&e.to_string());errors::popup(&report);std::process::exit(1);}
 }

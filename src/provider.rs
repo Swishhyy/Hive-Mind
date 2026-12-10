@@ -34,6 +34,15 @@ pub async fn invoke(provider: &Provider, prompt: &str, cwd: &Path, seconds: u64)
                 response["choices"][0]["message"]["content"].as_str().map(str::to_owned)
                     .context("Missing compatible API message content")
             }
+            Provider::McpTool { server, tool } => {
+                let result = crate::mcp::operation(server, cwd, Some((tool, json!({"prompt": prompt}))), seconds).await?;
+                if result["isError"].as_bool() == Some(true) { bail!("MCP provider tool reported an error"); }
+                let reply = result["content"].as_array().into_iter().flatten()
+                    .filter(|item| item["type"] == "text")
+                    .filter_map(|item| item["text"].as_str()).collect::<Vec<_>>().join("\n");
+                if reply.trim().is_empty() { bail!("MCP provider tool returned no text"); }
+                Ok(reply)
+            }
             Provider::Command { program, args } => {
                 // Explicit user-owned adapter only. Never invoke a shell or extract tokens.
                 let uses_arg=args.iter().any(|arg|arg=="{prompt}");
@@ -59,7 +68,7 @@ pub async fn models(provider:&Provider)->Result<Vec<String>>{
     let (url,key)=match provider {
         Provider::Ollama{endpoint,..}=>(format!("{}/api/tags",endpoint.trim_end_matches('/')),None),
         Provider::OpenAiCompatible{endpoint,api_key_env,..}=>(format!("{}/models",endpoint.trim_end_matches('/')),api_key_env.as_deref()),
-        Provider::Command{..}=>bail!("Model listing unsupported for command providers"),
+        Provider::Command{..}|Provider::McpTool{..}=>bail!("Model listing unsupported for command providers"),
     };
     let parsed=reqwest::Url::parse(&url)?;
     if !parsed.username().is_empty()||parsed.password().is_some(){bail!("Do not include credentials in URLs");}

@@ -18,6 +18,7 @@ pub struct Policy {
 impl Policy {
     pub fn provider(&self, provider: &Provider) -> Result<()> {
         match provider {
+            Provider::McpTool { .. } if !(self.allow_command_agents && self.allow_mcp_servers && self.allow_mcp_calls) => bail!("MCP providers require command agents, MCP servers, and MCP calls to be enabled"),
             Provider::Command { .. } if !self.allow_command_agents => bail!("Command agents disabled by autonomy policy"),
             Provider::OpenAiCompatible { .. } if !self.allow_external_api => bail!("Compatible API providers disabled by autonomy policy"),
             _ => Ok(())

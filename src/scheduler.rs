@@ -70,9 +70,9 @@ pub async fn execute(config:&Config,run:&mut Run,path:&Path,cwd:&Path)->Result<(
             let agent=config.agents[&spec.agent].clone();
             if *active.get(&spec.agent).unwrap_or(&0)>=agent.concurrency {continue;}
             // Command workers may edit files, so only one command may operate in this workspace.
-            let is_command=matches!(&agent.provider,Provider::Command{..});
+            let is_command=matches!(&agent.provider,Provider::Command{..}|Provider::McpTool{..});
             if is_command && !config.git_worktrees && !jobs.is_empty() {continue;}
-            if !config.git_worktrees && !is_command && active.keys().any(|a| active[a]>0 && matches!(&config.agents[a].provider,Provider::Command{..})) {continue;}
+            if !config.git_worktrees && !is_command && active.keys().any(|a| active[a]>0 && matches!(&config.agents[a].provider,Provider::Command{..}|Provider::McpTool{..})) {continue;}
             let mut context=String::new();
             for dep in &spec.depends_on {
                 if let Some(t)=run.tasks.iter().find(|t|&t.spec.id==dep) {

@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: ["src/**", "tests/**", "Cargo.toml", ".github/workflows/beta.yml"]
+    paths: ["src/**", "tests/**", "Cargo.toml", "packaging/**", ".github/workflows/beta.yml"]
 permissions:
   contents: read
 jobs:
@@ -20,10 +20,44 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libx11-dev libxi-dev libxcursor-dev libxrandr-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev libdbus-1-dev
       - run: cargo test --all-targets
       - run: cargo build --release --bins
+      - name: Build Windows installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $compiler = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (!(Test-Path $compiler)) { choco install innosetup -y --no-progress; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } }
+          & $compiler packaging/windows.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v4
+        if: runner.os == 'Windows'
+        with:
+          name: Hive-Mind-Windows-Installer
+          path: dist/Hive-Mind-Setup.exe
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Linux'
         with:
           name: hive-mind-beta-${{ matrix.os }}
           path: |
-            target/release/hive-mind-gui*
-            target/release/hive-mind-server*
-            target/release/hive-mind-api*
+            target/release/hive-mind-gui
+  publish-windows-beta:
+    if: github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Hive-Mind-Windows-Installer
+          path: dist
+      - name: Publish installer as a prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="beta-${GITHUB_SHA:0:12}"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$tag" dist/Hive-Mind-Setup.exe --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$tag" dist/Hive-Mind-Setup.exe --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title "Hive-Mind Beta ${GITHUB_SHA:0:7}" --notes "Download Hive-Mind-Setup.exe to install the Windows desktop app."
+          fi

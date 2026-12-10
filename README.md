@@ -18,16 +18,13 @@ Multi-account collaboration, interactive prompt refinement, and automatic vault 
 
 ## How to use
 
-Download and extract the beta archive for your platform from [GitHub Actions](https://github.com/Swishhyy/Hive-Mind/actions). Keep the GUI and server binaries in the same folder. On Windows, double-click `hive-mind-gui.exe` to run locally.
+Download and run `Hive-Mind-Setup.exe` from [GitHub Releases](https://github.com/Swishhyy/Hive-Mind/releases). Open Hive-Mind from the Start menu and choose **Local workspace**, **Connect to a server**, or **Host a server**.
 
-### Startup modes
+### Startup flags
 
-- `hive-mind-server`
-  - Run the server / API for clients to connect to.
-- `hive-mind-gui --client`
-  - Run the GUI without a local API; requires a server connection.
-- `hive-mind-gui` with no flag
-  - Run both the GUI and API locally.
+- `--server` starts the headless API and uses `HIVE_API_TOKEN` for authentication.
+- `--client` opens the desktop client for an existing server.
+- No mode flag opens the startup picker.
 
 ## License
 
