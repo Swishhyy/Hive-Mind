@@ -1,0 +1,34 @@
+use crate::model::Provider;
+use anyhow::{bail, Context, Result};
+use serde_json::{json, Value};
+use std::{path::Path, process::Stdio, time::Duration};
+use tokio::{io::AsyncWriteExt, process::Command, time::timeout};
+
+pub async fn invoke(provider: &Provider, prompt: &str, cwd: &Path, seconds: u64) -> Result<String> {
+    timeout(Duration::from_secs(seconds), async {
+        match provider {
+            Provider::Ollama { endpoint, model } => {
+                let response: Value = reqwest::Client::new()
+                    .post(format!("{}/api/chat", endpoint.trim_end_matches('/')))
+                    .json(&json!({"model":model,"stream":false,"messages":[{"role":"user","content":prompt}]}))
+                    .send().await?.error_for_status()?.json().await?;
+                response["message"]["content"].as_str().map(str::to_owned)
+                    .context("Missing Ollama message content")
+            }
+            Provider::Command { program, args } => {
+                // Explicit user-owned adapter only. Never invoke a shell or extract tokens.
+                let mut child = Command::new(program).args(args).current_dir(cwd)
+                    .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+                    .kill_on_drop(true).spawn()?;
+                let mut stdin = child.stdin.take().context("Missing child stdin")?;
+                stdin.write_all(prompt.as_bytes()).await?;
+                drop(stdin);
+                let output = child.wait_with_output().await?;
+                if !output.status.success() {
+                    bail!("Adapter exited {}: {}", output.status, String::from_utf8_lossy(&output.stderr));
+                }
+                Ok(String::from_utf8(output.stdout)?)
+            }
+        }
+    }).await.context("Agent timed out")?
+}

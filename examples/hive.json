@@ -1,0 +1,31 @@
+{
+  "vault": "vault",
+  "max_parallel": 3,
+  "max_tasks": 24,
+  "timeout_secs": 1800,
+  "context_chars": 12000,
+  "agents": {
+    "manager": {
+      "role": "Project manager",
+      "rules": "Plan bounded objectives. Prefer concise messages. Never invent completed work.",
+      "provider": {"kind":"ollama","endpoint":"http://127.0.0.1:11434","model":"qwen2.5:7b"},
+      "concurrency": 1
+    },
+    "researcher": {
+      "role": "Research and analysis",
+      "rules": "Distinguish evidence from speculation. Report concise findings.",
+      "provider": {"kind":"ollama","endpoint":"http://127.0.0.1:11434","model":"qwen2.5:7b"},
+      "concurrency": 2
+    },
+    "reviewer": {
+      "role": "Independent reviewer",
+      "rules": "Identify errors and missing verification. Do not assert tests passed without evidence.",
+      "provider": {"kind":"ollama","endpoint":"http://127.0.0.1:11434","model":"qwen2.5:7b"},
+      "concurrency": 1
+    }
+  },
+  "assistants": {
+    "general": {"rules":"Help the user directly.", "coordinator":"manager","members":["manager"]},
+    "team": {"rules":"Coordinate a team; preserve requirements and evidence.", "coordinator":"manager","members":["manager","researcher","reviewer"]}
+  }
+}
