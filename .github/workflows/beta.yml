@@ -28,6 +28,33 @@ jobs:
           if (!(Test-Path $compiler)) { choco install innosetup -y --no-progress; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } }
           & $compiler packaging/windows.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Smoke-test the installed Windows executable
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $install = Join-Path $env:RUNNER_TEMP 'HiveMindSmokeInstall'
+          $workspace = Join-Path $env:RUNNER_TEMP 'HiveMindSmokeWorkspace'
+          New-Item -ItemType Directory -Path $workspace | Out-Null
+          $setup = Start-Process -FilePath (Resolve-Path 'dist/Hive-Mind-Setup.exe') -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', ('/DIR="' + $install + '"')) -Wait -PassThru
+          if ($setup.ExitCode -ne 0) { throw "Installer exit code: $($setup.ExitCode)" }
+          $app = Join-Path $install 'Hive-Mind.exe'
+          if (!(Test-Path $app)) { throw 'Installed executable missing' }
+          $env:HIVE_API_TOKEN = [Guid]::NewGuid().ToString('N')
+          $env:HIVE_BIND = '127.0.0.1:18787'
+          $server = Start-Process -FilePath $app -ArgumentList '--server' -WorkingDirectory $workspace -PassThru
+          try {
+            for ($i = 0; $i -lt 30; $i++) {
+              if ($server.HasExited) { throw 'Installed server exited early' }
+              try {
+                $reply = Invoke-RestMethod 'http://127.0.0.1:18787/health' -TimeoutSec 2
+                if ($reply.status -eq 'ok') { return }
+              } catch { }
+              Start-Sleep -Seconds 1
+            }
+            throw 'Installed server failed its health check'
+          } finally {
+            if (!$server.HasExited) { Stop-Process -Id $server.Id }
+          }
       - uses: actions/upload-artifact@v4
         if: runner.os == 'Windows'
         with:
