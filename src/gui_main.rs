@@ -550,22 +550,99 @@ impl App{
             });
             return;
         }
-        let width=ui.available_width().min(760.0);
-        let selected_before=self.assistant.clone();
+        let selected_before = self.assistant.clone();
+        egui::TopBottomPanel::bottom("chat-composer")
+            .resizable(false).frame(egui::Frame::new().fill(CANVAS))
+            .show_inside(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    let width = ui.available_width().min(720.0);
+                    egui::Frame::new().fill(SURFACE).stroke(egui::Stroke::new(1.0, EDGE))
+                        .corner_radius(18).inner_margin(12).show(ui, |ui| {
+                            ui.set_width((width-24.0).max(120.0));
+                            let editor = egui::ScrollArea::vertical().id_salt("composer-draft")
+                                .max_height(128.0).show(ui, |ui| {
+                                    ui.add(egui::TextEdit::multiline(&mut self.input)
+                                        .hint_text("Message Hive-Mind")
+                                        .desired_width(f32::INFINITY).desired_rows(2).frame(false))
+                                }).inner;
+                            let keyboard=editor.has_focus() && ctx.input_mut(|i|i.consume_key(egui::Modifiers::COMMAND,egui::Key::Enter));
+                            let mut send=false;
+                            ui.add_enabled_ui(!busy, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    egui::ComboBox::from_id_salt("chat_assistant").selected_text(&self.assistant)
+                                        .show_ui(ui,|ui|{for name in &self.assistants {
+                                            ui.selectable_value(&mut self.assistant,name.clone(),name);
+                                        }});
+                                    let skill_label=if self.skill.is_empty() {"Skills".into()} else {format!("Skill: {}",self.skill)};
+                                    let skill_menu=ui.menu_button(skill_label, |ui| {
+                                        if ui.selectable_label(self.skill.is_empty(),"No skill").clicked() {
+                                            self.skill.clear();
+                                            ui.close_menu();
+                                        }
+                                        for item in &self.skills {
+                                            let Some(id)=item["id"].as_str() else { continue; };
+                                            let title=item["title"].as_str().unwrap_or(id);
+                                            if ui.selectable_label(self.skill==id,title).clicked() {
+                                                self.skill=id.into();
+                                                ui.close_menu();
+                                            }
+                                        }
+                                        if ui.button("Load / refresh skills").clicked() {
+                                            self.start(ctx,"skills",Method::GET,self.path("skills"),None);
+                                        }
+                                        if ui.button("Manage skills").clicked() {
+                                            self.page=9;
+                                            self.start(ctx,"skills",Method::GET,self.path("skills"),None);
+                                            ui.close_menu();
+                                        }
+                                    });
+                                    if skill_menu.response.clicked() && self.skills.is_empty() && self.pending.is_none() {
+                                        self.start(ctx,"skills",Method::GET,self.path("skills"),None);
+                                    }
+                                    if ui.button("MCP").clicked() { self.chat_mcp=true; }
+                                    let can_send=!self.input.trim().is_empty()&&!self.assistant.is_empty();
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        let button = egui::Button::new(egui::RichText::new("↑").size(18.0)
+                                            .color(egui::Color32::BLACK))
+                                            .fill(if can_send { HONEY } else { EDGE })
+                                            .min_size(egui::vec2(34.0, 32.0));
+                                        let clicked = ui.add_enabled(can_send, button)
+                                            .on_hover_text("Send (Ctrl+Enter)").clicked();
+                                        send = can_send && (clicked || keyboard);
+                                    });
+                                });
+                            });
+                            if self.assistant!=selected_before {
+                                self.thread=Some(uuid::Uuid::new_v4());
+                                self.history.clear();
+                            }
+                            if send && !busy && self.pending.is_none() {
+                                let objective=std::mem::take(&mut self.input);
+                                self.history.push(("You".into(),objective.clone()));
+                                let skill=(!self.skill.trim().is_empty()).then(||self.skill.trim());
+                                self.start(ctx,"chat",Method::POST,self.path("chat"),Some(json!({
+                                    "assistant":self.assistant,"objective":objective,"thread":self.thread,"skill":skill
+                                })));
+                            }
+                        });
+                });
+            });
+
+        let width = ui.available_width().min(720.0);
         ui.vertical_centered(|ui| {
-            let transcript_height=(ui.available_height()-154.0).max(80.0);
+            let transcript_height=ui.available_height().max(0.0);
             egui::ScrollArea::vertical().id_salt(("transcript", self.thread, self.assistant.as_str())).stick_to_bottom(true)
                 .max_height(transcript_height)
                 .show(ui, |ui| {
                     ui.set_width(width);
-                    ui.set_min_height(transcript_height);
                     if self.history.is_empty() {
-                        ui.add_space(transcript_height * 0.27);
+                        ui.add_space(transcript_height * 0.32);
                         ui.label(egui::RichText::new("⬡").color(HONEY).size(32.0));
                         ui.label(egui::RichText::new("Start a conversation").size(25.0).strong());
                         ui.label(egui::RichText::new("Choose an assistant and send a message.").color(MUTED));
                     }
                     for (speaker,message) in &self.history {
+                        ui.add_space(6.0);
                         let yours=speaker=="You";
                         let layout=if yours {egui::Layout::right_to_left(egui::Align::Min)}
                             else {egui::Layout::left_to_right(egui::Align::Min)};
@@ -576,7 +653,7 @@ impl App{
                                 .corner_radius(14).inner_margin(12)
                                 .show(ui, |ui| {
                                     ui.vertical(|ui| {
-                                        ui.set_max_width((width*0.84-24.0).max(96.0));
+                                        ui.set_max_width((width * if yours { 0.76 } else { 0.98 } - 24.0).max(96.0));
                                         if !yours {
                                             ui.label(egui::RichText::new("Assistant").small().color(HONEY));
                                         }
@@ -584,63 +661,6 @@ impl App{
                                     });
                                 });
                         });
-                    }
-                });
-            egui::Frame::new().fill(SURFACE).stroke(egui::Stroke::new(1.0, EDGE))
-                .corner_radius(18).inner_margin(12).show(ui, |ui| {
-                    ui.set_width((width-24.0).max(120.0));
-                    let editor=ui.add(egui::TextEdit::multiline(&mut self.input)
-                        .hint_text("Message Hive-Mind").desired_width(f32::INFINITY).desired_rows(2).frame(false));
-                    let keyboard=editor.has_focus() && ctx.input_mut(|i|i.consume_key(egui::Modifiers::COMMAND,egui::Key::Enter));
-                    let mut send=false;
-                    ui.add_enabled_ui(!busy, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            egui::ComboBox::from_id_salt("chat_assistant").selected_text(&self.assistant)
-                                .show_ui(ui,|ui|{for name in &self.assistants {
-                                    ui.selectable_value(&mut self.assistant,name.clone(),name);
-                                }});
-                            let skill_label=if self.skill.is_empty() {"Skills".into()} else {format!("Skill: {}",self.skill)};
-                            let skill_menu=ui.menu_button(skill_label, |ui| {
-                                if ui.selectable_label(self.skill.is_empty(),"No skill").clicked() {
-                                    self.skill.clear();
-                                    ui.close_menu();
-                                }
-                                for item in &self.skills {
-                                    let Some(id)=item["id"].as_str() else { continue; };
-                                    let title=item["title"].as_str().unwrap_or(id);
-                                    if ui.selectable_label(self.skill==id,title).clicked() {
-                                        self.skill=id.into();
-                                        ui.close_menu();
-                                    }
-                                }
-                                if ui.button("Load / refresh skills").clicked() {
-                                    self.start(ctx,"skills",Method::GET,self.path("skills"),None);
-                                }
-                                if ui.button("Manage skills").clicked() {
-                                    self.page=9;
-                                    self.start(ctx,"skills",Method::GET,self.path("skills"),None);
-                                    ui.close_menu();
-                                }
-                            });
-                            if skill_menu.response.clicked() && self.skills.is_empty() && self.pending.is_none() {
-                                self.start(ctx,"skills",Method::GET,self.path("skills"),None);
-                            }
-                            if ui.button("MCP").clicked() { self.chat_mcp=true; }
-                            let can_send=!self.input.trim().is_empty()&&!self.assistant.is_empty();
-                            send=can_send&&(ui.add_enabled(can_send,egui::Button::new(egui::RichText::new("Send").color(egui::Color32::BLACK)).fill(HONEY).shortcut_text("Ctrl+Enter")).clicked()||keyboard);
-                        });
-                    });
-                    if self.assistant!=selected_before {
-                        self.thread=Some(uuid::Uuid::new_v4());
-                        self.history.clear();
-                    }
-                    if send && !busy && self.pending.is_none() {
-                        let objective=std::mem::take(&mut self.input);
-                        self.history.push(("You".into(),objective.clone()));
-                        let skill=(!self.skill.trim().is_empty()).then(||self.skill.trim());
-                        self.start(ctx,"chat",Method::POST,self.path("chat"),Some(json!({
-                            "assistant":self.assistant,"objective":objective,"thread":self.thread,"skill":skill
-                        })));
                     }
                 });
         });
@@ -728,10 +748,7 @@ impl eframe::App for App{
             .fill(CANVAS).inner_margin(egui::Margin::symmetric(20, 10)))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("⬡").color(HONEY).size(20.0));
-                    ui.label(egui::RichText::new("Hive-Mind").strong().size(16.0));
-                    ui.add_space(12.0);
-                    ui.label(egui::RichText::new(page_title(self.page)).color(MUTED));
+                    ui.label(egui::RichText::new(page_title(self.page)).strong().size(15.0));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if !self.project.is_empty() {
                             ui.label(egui::RichText::new(self.project.as_str()).color(MUTED).small());
@@ -744,6 +761,8 @@ impl eframe::App for App{
             .frame(egui::Frame::new().fill(SIDEBAR).inner_margin(14))
             .show(ctx, |ui| {
             ui.spacing_mut().item_spacing.y = 4.0;
+            ui.label(egui::RichText::new("Hive-Mind").strong().color(HONEY).size(18.0));
+            ui.add_space(10.0);
             if in_settings {
                 ui.add_enabled_ui(!busy, |ui| {
                     if nav_item(ui, "‹  Back to workspace", false).clicked() {
