@@ -7,6 +7,7 @@ use serde_json::{json,Value};
 use std::{path::PathBuf,sync::mpsc::{self,Receiver},thread};
 
 struct App {
+    client_only:bool, first_frame:bool,
     url:String,token:String,client:Option<Client>,projects:Vec<String>,project:String,
     assistants:Vec<String>,assistant:String,page:usize,input:String,run:String,
     output:String,config:String,server:String,tool:String,args:String,approved:bool,
@@ -14,8 +15,8 @@ struct App {
     provider_id:String,provider_kind:usize,provider_endpoint:String,provider_model:String,provider_key:String,provider_role:String,provider_rules:String,provider_executable:String,provider_slots:usize,provider_models:Vec<String>,provider_assistant:bool,provider_enable:bool,team_id:String,team_coordinator:String,team_members:String,live:bool,last_poll:std::time::Instant,task_view:Option<Value>,history:Vec<(String,String)>,draft:Option<Value>,
 }
 impl App{
-    fn new()->Self{
-        Self{provider_id:"manager".into(),provider_kind:0,provider_endpoint:"http://127.0.0.1:11434".into(),provider_model:"qwen2.5:7b".into(),provider_key:String::new(),provider_role:"General assistant".into(),provider_rules:"Follow project instructions. Be concise.".into(),provider_executable:String::new(),provider_slots:1,provider_models:vec![],provider_assistant:true,provider_enable:false,team_id:"team".into(),team_coordinator:"manager".into(),team_members:"manager,researcher,reviewer".into(),live:false,last_poll:std::time::Instant::now(),task_view:None,history:vec![],draft:None,url:std::env::var("HIVE_API_URL").unwrap_or_else(|_|"http://127.0.0.1:8787".into()),token:std::env::var("HIVE_API_TOKEN").unwrap_or_default(),client:None,projects:vec![],project:String::new(),assistants:vec![],assistant:String::new(),page:0,input:String::new(),run:String::new(),output:String::new(),config:String::new(),server:String::new(),tool:String::new(),args:"{}".into(),approved:false,pending:None,error:None,root:std::env::current_dir().unwrap_or_else(|_|".".into())}
+    fn new(client_only:bool)->Self{
+        Self{client_only,first_frame:true,provider_id:"manager".into(),provider_kind:0,provider_endpoint:"http://127.0.0.1:11434".into(),provider_model:"qwen2.5:7b".into(),provider_key:String::new(),provider_role:"General assistant".into(),provider_rules:"Follow project instructions. Be concise.".into(),provider_executable:String::new(),provider_slots:1,provider_models:vec![],provider_assistant:true,provider_enable:false,team_id:"team".into(),team_coordinator:"manager".into(),team_members:"manager,researcher,reviewer".into(),live:false,last_poll:std::time::Instant::now(),task_view:None,history:vec![],draft:None,url:std::env::var("HIVE_API_URL").unwrap_or_else(|_|"http://127.0.0.1:8787".into()),token:std::env::var("HIVE_API_TOKEN").unwrap_or_default(),client:None,projects:vec![],project:String::new(),assistants:vec![],assistant:String::new(),page:0,input:String::new(),run:String::new(),output:String::new(),config:String::new(),server:String::new(),tool:String::new(),args:"{}".into(),approved:false,pending:None,error:None,root:std::env::current_dir().unwrap_or_else(|_|".".into())}
     }
     fn report(&mut self,e:impl std::fmt::Display){self.error=Some(errors::record(&self.root,Code::Startup,&e.to_string()));}
     fn start(&mut self,ctx:&egui::Context,tag:&str,method:Method,path:String,body:Option<Value>){
@@ -86,7 +87,7 @@ impl App{
                 self.pending=None;
                 match tag.as_str(){
                     "projects"|"reconnect"=>{self.projects=value["projects"].as_array().into_iter().flatten().filter_map(|x|x.as_str().map(str::to_owned)).collect();self.project=self.projects.first().cloned().unwrap_or_default();if !self.project.is_empty(){self.start(ctx,"assistants",Method::GET,self.path("assistants"),None);}},
-                    "assistants"=>{self.assistants=value["assistants"].as_object().map(|o|o.keys().cloned().collect()).unwrap_or_default();self.assistant=self.assistants.first().cloned().unwrap_or_default();self.output=serde_json::to_string_pretty(&value).unwrap_or_default();},
+                    "assistants"=>{self.assistants=value["assistants"].as_object().map(|o|o.keys().cloned().collect()).unwrap_or_default();self.assistant=self.assistants.first().cloned().unwrap_or_default();if self.page==0{self.page=1;}self.output=serde_json::to_string_pretty(&value).unwrap_or_default();},
                     "provider_config"|"config"=>{self.config=serde_json::to_string_pretty(&value).unwrap_or_default();self.draft=Some(value);},
                     "provider_models"=>{self.provider_models=value["models"].as_array().into_iter().flatten().filter_map(|v|v.as_str().map(str::to_owned)).collect();self.output=serde_json::to_string_pretty(&value).unwrap_or_default();},
                     "provider_saved"=>{self.output="Provider saved. Test connection before using it.".into();self.start(ctx,"assistants",Method::GET,self.path("assistants"),None);},
@@ -107,6 +108,11 @@ impl App{
 }
 impl eframe::App for App{
     fn update(&mut self,ctx:&egui::Context,_:&mut eframe::Frame){
+        if self.first_frame{
+            self.first_frame=false;
+            if !self.client_only{self.local(ctx);}
+            else if std::env::var("HIVE_API_URL").is_ok()&&!self.token.is_empty(){self.connect(ctx);}
+        }
         self.poll(ctx);let busy=self.pending.is_some();
         if self.live&&!busy&&!self.run.is_empty()&&self.last_poll.elapsed()>=std::time::Duration::from_secs(2){
             self.last_poll=std::time::Instant::now();
@@ -127,8 +133,10 @@ impl eframe::App for App{
                 if self.page==0{
                     ui.heading("Connect to Hive-Mind");
                     ui.add_enabled_ui(!busy,|ui|{
-                        if ui.button("Start or reconnect local server").clicked(){self.local(ctx);}
-                        if ui.button("Start new local session").clicked(){self.spawn_local(ctx);}
+                        if !self.client_only{
+                            if ui.button("Start or reconnect local server").clicked(){self.local(ctx);}
+                            if ui.button("Start new local session").clicked(){self.spawn_local(ctx);}
+                        }else{ui.label("Client-only mode: connect to an existing server.");}
                         ui.separator();ui.label("Server URL");ui.text_edit_singleline(&mut self.url);
                         ui.label("Access token");ui.add(egui::TextEdit::singleline(&mut self.token).password(true));
                         if ui.button("Connect").clicked(){self.connect(ctx);}
@@ -261,6 +269,7 @@ impl eframe::App for App{
     }
 }
 fn main(){
+    let client_only=std::env::args().any(|arg|arg=="--client");
     let opts=eframe::NativeOptions{viewport:egui::ViewportBuilder::default().with_inner_size([1100.,760.]),..Default::default()};
-    if let Err(e)=eframe::run_native("Hive-Mind",opts,Box::new(|cc|{cc.egui_ctx.set_visuals(egui::Visuals::dark());Ok(Box::new(App::new()))})){let report=errors::record(std::path::Path::new("."),Code::Startup,&e.to_string());errors::popup(&report);std::process::exit(1);}
+    if let Err(e)=eframe::run_native("Hive-Mind",opts,Box::new(move|cc|{cc.egui_ctx.set_visuals(egui::Visuals::dark());Ok(Box::new(App::new(client_only)))})){let report=errors::record(std::path::Path::new("."),Code::Startup,&e.to_string());errors::popup(&report);std::process::exit(1);}
 }
