@@ -2,13 +2,27 @@
 use anyhow::{bail,Context,Result};
 #[path = "server_main.rs"]
 mod server;
+#[cfg(windows)]
+mod updater;
 use eframe::egui;
 use hive_mind::{api::Client,errors::{self,Code}};
 use reqwest::Method;
 use serde_json::{json,Value};
 use std::{path::PathBuf,sync::mpsc::{self,Receiver},thread};
 
+#[cfg(windows)]
+enum UpdateEvent {
+    Checked(Option<updater::Update>),
+    Downloaded(PathBuf),
+}
+
 struct App {
+    #[cfg(windows)]
+    update_pending: Option<Receiver<Result<UpdateEvent>>>,
+    #[cfg(windows)]
+    available_update: Option<updater::Update>,
+    #[cfg(windows)]
+    update_status: String,
     client_only:bool, first_frame:bool, show_modes:bool, host_selected:bool, host_status:String,
     url:String,token:String,client:Option<Client>,projects:Vec<String>,project:String,
     assistants:Vec<String>,assistant:String,page:usize,input:String,run:String,
@@ -18,7 +32,7 @@ struct App {
 }
 impl App{
     fn new(client_only:bool)->Self{
-        Self{client_only,first_frame:true,show_modes:!client_only,host_selected:false,host_status:String::new(),provider_id:"manager".into(),provider_kind:0,provider_endpoint:"http://127.0.0.1:11434".into(),provider_model:"qwen2.5:7b".into(),provider_key:String::new(),provider_role:"General assistant".into(),provider_rules:"Follow project instructions. Be concise.".into(),provider_executable:String::new(),provider_slots:1,provider_models:vec![],provider_assistant:true,provider_enable:false,team_id:"team".into(),team_coordinator:"manager".into(),team_members:"manager,researcher,reviewer".into(),live:false,last_poll:std::time::Instant::now(),task_view:None,history:vec![],draft:None,url:std::env::var("HIVE_API_URL").unwrap_or_else(|_|"http://127.0.0.1:8787".into()),token:std::env::var("HIVE_API_TOKEN").unwrap_or_default(),client:None,projects:vec![],project:String::new(),assistants:vec![],assistant:String::new(),page:0,input:String::new(),run:String::new(),output:String::new(),config:String::new(),server:String::new(),tool:String::new(),args:"{}".into(),approved:false,pending:None,error:None,root:std::env::current_dir().unwrap_or_else(|_|".".into())}
+        Self{#[cfg(windows)] update_pending:None, #[cfg(windows)] available_update:None, #[cfg(windows)] update_status:String::new(), client_only,first_frame:true,show_modes:!client_only,host_selected:false,host_status:String::new(),provider_id:"manager".into(),provider_kind:0,provider_endpoint:"http://127.0.0.1:11434".into(),provider_model:"qwen2.5:7b".into(),provider_key:String::new(),provider_role:"General assistant".into(),provider_rules:"Follow project instructions. Be concise.".into(),provider_executable:String::new(),provider_slots:1,provider_models:vec![],provider_assistant:true,provider_enable:false,team_id:"team".into(),team_coordinator:"manager".into(),team_members:"manager,researcher,reviewer".into(),live:false,last_poll:std::time::Instant::now(),task_view:None,history:vec![],draft:None,url:std::env::var("HIVE_API_URL").unwrap_or_else(|_|"http://127.0.0.1:8787".into()),token:std::env::var("HIVE_API_TOKEN").unwrap_or_default(),client:None,projects:vec![],project:String::new(),assistants:vec![],assistant:String::new(),page:0,input:String::new(),run:String::new(),output:String::new(),config:String::new(),server:String::new(),tool:String::new(),args:"{}".into(),approved:false,pending:None,error:None,root:std::env::current_dir().unwrap_or_else(|_|".".into())}
     }
     fn report(&mut self,e:impl std::fmt::Display){self.error=Some(errors::record(&self.root,Code::Startup,&e.to_string()));}
     fn start(&mut self,ctx:&egui::Context,tag:&str,method:Method,path:String,body:Option<Value>){
@@ -105,6 +119,56 @@ impl App{
             _=>{}
         }
     }
+    #[cfg(windows)]
+    fn transfer_update(&mut self, context: &egui::Context, update: Option<updater::Update>) {
+        let (tx, rx) = mpsc::channel();
+        self.update_pending = Some(rx);
+        self.update_status = if update.is_some() { "Downloading installer…" } else { "Checking GitHub…" }.into();
+        let context = context.clone();
+        thread::spawn(move || {
+            let result = tokio::runtime::Runtime::new().map_err(anyhow::Error::from).and_then(|runtime| {
+                runtime.block_on(async {
+                    match update {
+                        Some(update) => updater::download(update).await.map(UpdateEvent::Downloaded),
+                        None => updater::check().await.map(UpdateEvent::Checked),
+                    }
+                })
+            });
+            let _ = tx.send(result);
+            context.request_repaint();
+        });
+    }
+
+    #[cfg(windows)]
+    fn poll_update(&mut self, context: &egui::Context) {
+        match self.update_pending.as_ref().map(|receiver| receiver.try_recv()) {
+            Some(Ok(result)) => {
+                self.update_pending = None;
+                match result {
+                    Ok(UpdateEvent::Checked(update)) => {
+                        self.update_status = match &update {
+                            Some(update) => format!("Update available: {}", update.name),
+                            None => "You’re up to date.".into(),
+                        };
+                        self.available_update = update;
+                    }
+                    Ok(UpdateEvent::Downloaded(path)) => {
+                        match std::process::Command::new(path).spawn() {
+                            Ok(_) => context.send_viewport_cmd(egui::ViewportCommand::Close),
+                            Err(error) => self.update_status = format!("Could not open installer: {error}"),
+                        }
+                    }
+                    Err(error) => self.update_status = format!("{error:#}"),
+                }
+            }
+            Some(Err(mpsc::TryRecvError::Disconnected)) => {
+                self.update_pending = None;
+                self.update_status = "Update check stopped unexpectedly.".into();
+            }
+            _ => {}
+        }
+    }
+
     fn host(&self) -> Result<()> {
         if self.token.len() < 24 { bail!("Use a token with at least 24 characters"); }
         let bind: std::net::SocketAddr = self.url.trim().parse().context("Enter an IP address and port")?;
@@ -121,6 +185,8 @@ impl App{
 }
 impl eframe::App for App{
     fn update(&mut self,ctx:&egui::Context,_:&mut eframe::Frame){
+        #[cfg(windows)]
+        self.poll_update(ctx);
         if self.first_frame{
             self.first_frame=false;
             if self.client_only && std::env::var("HIVE_API_URL").is_ok()&&!self.token.is_empty(){self.connect(ctx);}
@@ -173,6 +239,21 @@ impl eframe::App for App{
         });
         egui::CentralPanel::default().show(ctx,|ui|{
             egui::ScrollArea::vertical().show(ui,|ui|{
+                #[cfg(windows)]
+                if self.page == 6 {
+                    ui.group(|ui| {
+                        ui.heading("App updates");
+                        if ui.add_enabled(self.update_pending.is_none(), egui::Button::new("Check for updates")).clicked() {
+                            self.available_update = None;
+                            self.transfer_update(ctx, None);
+                        }
+                        if self.available_update.is_some() && ui.add_enabled(!busy && !self.live, egui::Button::new("Download and open installer")).clicked() {
+                            let update = self.available_update.take();
+                            self.transfer_update(ctx, update);
+                        }
+                        ui.label(&self.update_status);
+                    });
+                }
                 if self.page==0 && self.host_selected {
                     ui.heading("Host a server");
                     ui.label("Bind address (defaults to loopback)");

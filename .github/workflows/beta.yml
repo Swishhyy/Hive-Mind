@@ -20,6 +20,8 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libx11-dev libxi-dev libxcursor-dev libxrandr-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev libdbus-1-dev
       - run: cargo test --all-targets
       - run: cargo build --release --bins
+        env:
+          HIVE_BUILD_NUMBER: ${{ github.run_number }}
       - name: Build Windows installer
         if: runner.os == 'Windows'
         shell: pwsh
@@ -86,5 +88,5 @@ jobs:
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$tag" dist/Hive-Mind-Setup.exe --repo "$GITHUB_REPOSITORY" --clobber
           else
-            gh release create "$tag" dist/Hive-Mind-Setup.exe --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title "Hive-Mind Beta ${GITHUB_SHA:0:7}" --notes "Download Hive-Mind-Setup.exe to install the Windows desktop app."
+            gh release create "$tag" dist/Hive-Mind-Setup.exe --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title "Hive-Mind Beta ${GITHUB_SHA:0:7}" --notes "$(printf 'Download Hive-Mind-Setup.exe to install the Windows desktop app.\n\nHive-Mind build: %s\n' "$GITHUB_RUN_NUMBER")"
           fi
