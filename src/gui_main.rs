@@ -18,6 +18,40 @@ enum UpdateEvent {
 
 const HONEY: egui::Color32 = egui::Color32::from_rgb(248, 185, 64);
 
+const CANVAS: egui::Color32 = egui::Color32::from_rgb(22, 22, 23);
+const SIDEBAR: egui::Color32 = egui::Color32::from_rgb(27, 27, 29);
+const SURFACE: egui::Color32 = egui::Color32::from_rgb(34, 34, 36);
+const EDGE: egui::Color32 = egui::Color32::from_rgb(51, 50, 52);
+const MUTED: egui::Color32 = egui::Color32::from_rgb(169, 165, 160);
+
+fn nav_item(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Response {
+    let label = if selected { egui::RichText::new(label).color(HONEY).strong() }
+        else { egui::RichText::new(label) };
+    ui.scope(|ui| {
+        let widgets = &mut ui.style_mut().visuals.widgets;
+        widgets.inactive.weak_bg_fill = SIDEBAR;
+        widgets.hovered.weak_bg_fill = SURFACE;
+        ui.add_sized([ui.available_width(), 30.0], egui::SelectableLabel::new(selected, label))
+    }).inner
+}
+
+fn page_title(page: usize) -> &'static str {
+    match page {
+        0 => "Connection",
+        1 => "Chat",
+        2 => "Objectives",
+        3 => "Assistants",
+        4 => "Memory",
+        5 => "Tools & MCP",
+        6 => "Project",
+        7 => "AI Providers",
+        8 => "AI Connectors",
+        9 => "Skills",
+        10 => "Project instructions",
+        _ => "Workspace",
+    }
+}
+
 struct App {
     thread: Option<uuid::Uuid>,
     chats: Vec<Value>,
@@ -277,8 +311,9 @@ impl App{
         use hive_mind::vault_import::Import;
 
         ui.heading("Memory");
-        ui.label("Import notes into this project's vault so assistants can retrieve relevant passages.");
-        ui.group(|ui| {
+        ui.label(egui::RichText::new("Notes in this vault are available to your assistants as project context.").color(MUTED));
+        ui.add_space(8.0);
+        egui::Frame::new().fill(SURFACE).corner_radius(14).inner_margin(16).show(ui, |ui| {
             ui.strong("Import notes");
             ui.label("Import copies Markdown to the workspace server. Vault imports preserve folders and skip attachments, hidden files, and symlinks.");
             ui.label("Up to 500 notes and 4 MiB per import.");
@@ -299,9 +334,10 @@ impl App{
                 }
             }
         });
-        ui.separator();
+        ui.add_space(17.0);
         ui.strong("Search project memory");
-        ui.text_edit_singleline(&mut self.memory_query);
+        ui.add(egui::TextEdit::singleline(&mut self.memory_query)
+            .hint_text("Search imported notes").desired_width(420.0));
         if ui.add_enabled(!self.memory_query.trim().is_empty() && self.pending.is_none(),egui::Button::new("Search")).clicked() {
             self.start(ctx,"memory",Method::POST,self.path("memory/search"),Some(json!({"query":self.memory_query})));
         }
@@ -519,9 +555,10 @@ impl App{
                     ui.set_width(width);
                     ui.set_min_height(transcript_height);
                     if self.history.is_empty() {
-                        ui.add_space(42.0);
-                        ui.heading(egui::RichText::new("Start a conversation").color(HONEY));
-                        ui.label("Choose an assistant and send a message.");
+                        ui.add_space(transcript_height * 0.27);
+                        ui.label(egui::RichText::new("⬡").color(HONEY).size(32.0));
+                        ui.label(egui::RichText::new("Start a conversation").size(25.0).strong());
+                        ui.label(egui::RichText::new("Choose an assistant and send a message.").color(MUTED));
                     }
                     for (speaker,message) in &self.history {
                         let yours=speaker=="You";
@@ -529,21 +566,23 @@ impl App{
                             else {egui::Layout::left_to_right(egui::Align::Min)};
                         ui.with_layout(layout, |ui| {
                             egui::Frame::new()
-                                .fill(if yours {egui::Color32::from_rgb(64, 48, 25)}
-                                      else {egui::Color32::from_rgb(31, 30, 29)})
+                                .fill(if yours { egui::Color32::from_rgb(54, 43, 27) }
+                                      else { egui::Color32::TRANSPARENT })
                                 .corner_radius(14).inner_margin(12)
                                 .show(ui, |ui| {
                                     ui.vertical(|ui| {
                                         ui.set_max_width((width*0.84-24.0).max(96.0));
-                                        ui.strong(speaker);
+                                        if !yours {
+                                            ui.label(egui::RichText::new("Assistant").small().color(HONEY));
+                                        }
                                         ui.add(egui::Label::new(message.as_str()).wrap().selectable(true));
                                     });
                                 });
                         });
                     }
                 });
-            egui::Frame::new().fill(egui::Color32::from_rgb(36, 33, 29))
-                .corner_radius(16).inner_margin(12).show(ui, |ui| {
+            egui::Frame::new().fill(SURFACE).stroke(egui::Stroke::new(1.0, EDGE))
+                .corner_radius(18).inner_margin(12).show(ui, |ui| {
                     ui.set_width((width-24.0).max(120.0));
                     let editor=ui.add(egui::TextEdit::multiline(&mut self.input)
                         .hint_text("Message Hive-Mind").desired_width(f32::INFINITY).desired_rows(2).frame(false));
@@ -679,71 +718,42 @@ impl eframe::App for App{
             });
             return;
         }
-        egui::TopBottomPanel::top("header").show(ctx,|ui|{
-            ui.horizontal(|ui|{ui.heading("Hive-Mind");ui.separator();ui.label(self.project.as_str());if busy{ui.spinner();}});
-        });
-        egui::SidePanel::left("nav").exact_width(200.0).show(ctx,|ui|{
-            ui.add_space(14.0);
-            ui.strong("Workspace");
-            ui.add_space(8.0);
-            let in_settings = !matches!(self.page, 1 | 2);
-            ui.add_enabled_ui(!busy, |ui| {
-                for (page, label) in [(1, "Chat"), (2, "Objectives")] {
-                    if ui.selectable_label(self.page == page, label).clicked() {
-                        self.page = page;
+        let in_settings = !matches!(self.page, 1 | 2);
+        egui::TopBottomPanel::top("header").frame(egui::Frame::new()
+            .fill(CANVAS).inner_margin(egui::Margin::symmetric(20, 10)))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("⬡").color(HONEY).size(20.0));
+                    ui.label(egui::RichText::new("Hive-Mind").strong().size(16.0));
+                    ui.add_space(12.0);
+                    ui.label(egui::RichText::new(page_title(self.page)).color(MUTED));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if !self.project.is_empty() {
+                            ui.label(egui::RichText::new(self.project.as_str()).color(MUTED).small());
+                        }
+                        if busy { ui.spinner(); }
+                    });
+                });
+            });
+        egui::SidePanel::left("nav").exact_width(216.0)
+            .frame(egui::Frame::new().fill(SIDEBAR).inner_margin(14))
+            .show(ctx, |ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            if in_settings {
+                ui.add_enabled_ui(!busy, |ui| {
+                    if nav_item(ui, "‹  Back to workspace", false).clicked() {
+                        self.page = 1;
                         self.output.clear();
                     }
-                }
-            });
-            ui.separator();ui.label("Project");
-            let old=self.project.clone();
-            ui.add_enabled_ui(!busy,|ui|{egui::ComboBox::from_id_salt("project").selected_text(&self.project).show_ui(ui,|ui|{for p in &self.projects{ui.selectable_value(&mut self.project,p.clone(),p);}});});
-            if old!=self.project&&!busy{self.assistants.clear();self.assistant.clear();self.run.clear();self.live=false;self.task_view=None;self.run_list.clear();self.history.clear();self.chats.clear();self.mcp_result.clear();self.chat_mcp=false;self.thread=Some(uuid::Uuid::new_v4());self.objective_assistant.clear();self.objective_draft.clear();self.skill.clear();self.skills.clear();self.skill_id.clear();self.skill_body.clear();self.skill_notice.clear();self.project_instruction_body.clear();self.project_instruction_notice.clear();self.memory_query.clear();self.output.clear();self.config.clear();self.draft=None;self.start(ctx,"assistants",Method::GET,self.path("assistants"),None);}
-            ui.add_enabled_ui(!busy && !self.project.is_empty(), |ui| {
-                if ui.button("+ New chat").clicked() {
-                    self.thread=Some(uuid::Uuid::new_v4());
-                    self.history.clear();
-                    self.input.clear();
-                    self.page=1;
-                }
-                ui.weak("Recent chats");
-                egui::ScrollArea::vertical().max_height((ui.available_height()-52.0).max(40.0))
-                    .show(ui, |ui| {
-                        let mut open=None;
-                        for chat in &self.chats {
-                            let name=chat["assistant"].as_str().unwrap_or_default();
-                            let thread=chat["thread"].as_str().and_then(|id|uuid::Uuid::parse_str(id).ok());
-                            let selected=self.page==1 && self.assistant==name && self.thread==thread;
-                            let title=chat["title"].as_str().unwrap_or("Conversation");
-                            if ui.selectable_label(selected, hive_mind::memory::truncate(title,24)).clicked() {
-                                open=Some(match thread {Some(id)=>format!("{name}.{id}"),None=>name.into()});
-                            }
-                        }
-                        if let Some(key)=open {
-                            self.page=1;
-                            self.start(ctx,"chat_history",Method::GET,self.path(&format!("chats/{key}")),None);
-                        }
-                    });
-            });
-            ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-                if ui.add_enabled_ui(!busy, |ui| ui.selectable_label(in_settings, "Settings")).inner.clicked() && !in_settings {
-                    self.page = if self.project.is_empty() { 0 } else { 6 };
-                    self.output.clear();
-                }
-            });
-        });
-        egui::CentralPanel::default().show(ctx,|ui|{
-            if self.page==1 { self.chat_workspace(ui,ctx,busy); return; }
-            egui::ScrollArea::vertical().show(ui,|ui|{
-                if !matches!(self.page, 1 | 2) {
-                    ui.heading("Settings");
-                    ui.add_enabled_ui(!busy, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            for (page, label) in [
-                                (0, "Connection"), (8, "AI Connectors"), (7, "AI Providers"), (3, "Assistants"),
-                                (4, "Memory"), (9, "Skills"), (10, "Project instructions"), (5, "Tools & MCP"), (6, "Project"),
-                            ] {
-                                if ui.selectable_label(self.page == page, label).clicked() && self.page != page {
+                    ui.add_space(14.0);
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        for (group, pages) in [
+                            ("Workspace", &[0, 6, 10, 4][..]),
+                            ("AI setup", &[8, 7, 3, 9, 5][..]),
+                        ] {
+                            ui.label(egui::RichText::new(group).color(MUTED).small());
+                            for &page in pages {
+                                if nav_item(ui, page_title(page), self.page == page).clicked() && self.page != page {
                                     self.page = page;
                                     self.output.clear();
                                     if !self.project.is_empty() {
@@ -755,10 +765,67 @@ impl eframe::App for App{
                                     }
                                 }
                             }
-                        });
+                            ui.add_space(12.0);
+                        }
                     });
-                    ui.separator();
+                });
+                return;
+            }
+            ui.add_enabled_ui(!busy, |ui| {
+                if ui.add_enabled(!self.project.is_empty(), egui::Button::new(
+                    egui::RichText::new("+  New chat").color(HONEY).strong())
+                    .fill(SURFACE).min_size(egui::vec2(ui.available_width(), 36.0))).clicked()
+                {
+                    self.thread = Some(uuid::Uuid::new_v4());
+                    self.history.clear();
+                    self.input.clear();
+                    self.page = 1;
                 }
+                ui.add_space(10.0);
+                for page in [1, 2] {
+                    if nav_item(ui, page_title(page), self.page == page).clicked() {
+                        self.page = page;
+                        self.output.clear();
+                    }
+                }
+            });
+            ui.add_space(14.0);
+            ui.label(egui::RichText::new("Project").color(MUTED).small());
+            let old=self.project.clone();
+            ui.add_enabled_ui(!busy,|ui|{egui::ComboBox::from_id_salt("project").selected_text(&self.project).show_ui(ui,|ui|{for p in &self.projects{ui.selectable_value(&mut self.project,p.clone(),p);}});});
+            if old!=self.project&&!busy{self.assistants.clear();self.assistant.clear();self.run.clear();self.live=false;self.task_view=None;self.run_list.clear();self.history.clear();self.chats.clear();self.mcp_result.clear();self.chat_mcp=false;self.thread=Some(uuid::Uuid::new_v4());self.objective_assistant.clear();self.objective_draft.clear();self.skill.clear();self.skills.clear();self.skill_id.clear();self.skill_body.clear();self.skill_notice.clear();self.project_instruction_body.clear();self.project_instruction_notice.clear();self.memory_query.clear();self.output.clear();self.config.clear();self.draft=None;self.start(ctx,"assistants",Method::GET,self.path("assistants"),None);}
+            ui.add_enabled_ui(!busy && !self.project.is_empty(), |ui| {
+                ui.add_space(14.0);
+                ui.label(egui::RichText::new("Recent chats").color(MUTED).small());
+                egui::ScrollArea::vertical().max_height((ui.available_height()-52.0).max(40.0))
+                    .show(ui, |ui| {
+                        let mut open=None;
+                        for chat in &self.chats {
+                            let name=chat["assistant"].as_str().unwrap_or_default();
+                            let thread=chat["thread"].as_str().and_then(|id|uuid::Uuid::parse_str(id).ok());
+                            let selected=self.page==1 && self.assistant==name && self.thread==thread;
+                            let title=chat["title"].as_str().unwrap_or("Conversation");
+                            if nav_item(ui, &hive_mind::memory::truncate(title, 24), selected).on_hover_text(title).clicked() {
+                                open=Some(match thread {Some(id)=>format!("{name}.{id}"),None=>name.into()});
+                            }
+                        }
+                        if let Some(key)=open {
+                            self.page=1;
+                            self.start(ctx,"chat_history",Method::GET,self.path(&format!("chats/{key}")),None);
+                        }
+                    });
+            });
+            ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                if ui.add_enabled_ui(!busy, |ui| nav_item(ui, "Settings", false)).inner.clicked() && !in_settings {
+                    self.page = if self.project.is_empty() { 0 } else { 6 };
+                    self.output.clear();
+                }
+            });
+        });
+        egui::CentralPanel::default().frame(egui::Frame::new()
+            .fill(CANVAS).inner_margin(egui::Margin::symmetric(26, 18))).show(ctx,|ui|{
+            if self.page==1 { self.chat_workspace(ui,ctx,busy); return; }
+            egui::ScrollArea::vertical().show(ui,|ui|{
                 if self.page == 10 {
                     self.project_instructions_settings(ui, ctx, self.pending.is_some());
                     return;
@@ -1026,11 +1093,22 @@ fn main(){
         ..Default::default()
     };
     if let Err(e)=eframe::run_native("Hive-Mind",opts,Box::new(move|cc|{let mut visuals = egui::Visuals::dark();
-        visuals.panel_fill = egui::Color32::from_rgb(23, 22, 21);
+        visuals.panel_fill = CANVAS;
+        visuals.window_fill = SIDEBAR;
+        visuals.extreme_bg_color = CANVAS;
+        visuals.widgets.inactive.bg_fill = SURFACE;
+        visuals.widgets.inactive.weak_bg_fill = SURFACE;
+        visuals.widgets.hovered.bg_fill = EDGE;
+        visuals.widgets.hovered.weak_bg_fill = EDGE;
+        visuals.widgets.inactive.bg_stroke = egui::Stroke::NONE;
         visuals.selection.bg_fill = egui::Color32::from_rgb(104, 72, 25);
         for widget in [&mut visuals.widgets.inactive, &mut visuals.widgets.hovered, &mut visuals.widgets.active] {
             widget.corner_radius = egui::CornerRadius::same(10);
         }
         cc.egui_ctx.set_visuals(visuals);
-        cc.egui_ctx.style_mut(|style| style.spacing.item_spacing = egui::vec2(10.0, 10.0));Ok(Box::new(App::new(client_only)))})){let report=errors::record(std::path::Path::new("."),Code::Startup,&e.to_string());errors::popup(&report);std::process::exit(1);}
+        cc.egui_ctx.style_mut(|style| {
+            style.spacing.item_spacing = egui::vec2(8.0, 9.0);
+            style.spacing.button_padding = egui::vec2(10.0, 5.0);
+            style.spacing.interact_size.y = 30.0;
+        });Ok(Box::new(App::new(client_only)))})){let report=errors::record(std::path::Path::new("."),Code::Startup,&e.to_string());errors::popup(&report);std::process::exit(1);}
 }
