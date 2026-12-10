@@ -1,6 +1,9 @@
 name: Beta build
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ["src/**", "tests/**", "Cargo.toml", ".github/workflows/beta.yml"]
 permissions:
   contents: read
 jobs:

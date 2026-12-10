@@ -26,4 +26,4 @@ The desktop can remember a local connection through the OS keyring, where availa
 
 The objectives screen automatically polls run progress after execution starts. Failed/blocked tasks may be retried using POST runs/{run}/execute?retry_failed=true; successful tasks are retained. Chat now persists a bounded per-user, per-assistant history in the project. It is not shared with other users.
 
-The manually triggered Beta build GitHub Actions workflow compiles and tests Windows/Linux builds and uploads binaries. It is not automatically scheduled. Run cargo test --all-targets locally to test with the mock inference endpoint.
+The Beta build GitHub Actions workflow compiles and tests Windows/Linux builds and uploads binaries. It runs on relevant pushes to main or on manual request. Run cargo test --all-targets locally to test with the mock inference endpoint.
