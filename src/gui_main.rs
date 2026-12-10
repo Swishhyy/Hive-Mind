@@ -16,7 +16,14 @@ enum UpdateEvent {
     Downloaded(PathBuf),
 }
 
+const HONEY: egui::Color32 = egui::Color32::from_rgb(248, 185, 64);
+
 struct App {
+    thread: Option<uuid::Uuid>,
+    chats: Vec<Value>,
+    skill: String,
+    objective_assistant: String,
+    objective_draft: String,
     #[cfg(windows)]
     update_pending: Option<Receiver<Result<UpdateEvent>>>,
     #[cfg(windows)]
@@ -36,7 +43,7 @@ struct App {
 }
 impl App{
     fn new(client_only:bool)->Self{
-        Self{#[cfg(windows)] update_pending:None, #[cfg(windows)] available_update:None, #[cfg(windows)] update_status:String::new(), #[cfg(windows)] startup_update:startup_update_enabled(), #[cfg(windows)] startup_finish:None, client_only,first_frame:true,show_modes:!client_only,host_selected:false,host_status:String::new(),provider_id:"manager".into(),provider_kind:0,provider_endpoint:"http://127.0.0.1:11434".into(),provider_model:"qwen2.5:7b".into(),provider_key:String::new(),provider_role:"General assistant".into(),provider_rules:"Follow project instructions. Be concise.".into(),provider_executable:String::new(),provider_slots:1,provider_models:vec![],provider_assistant:true,provider_enable:false,team_id:"team".into(),team_coordinator:"manager".into(),team_members:"manager,researcher,reviewer".into(),live:false,last_poll:std::time::Instant::now(),task_view:None,run_list:vec![],history:vec![],draft:None,url:std::env::var("HIVE_API_URL").unwrap_or_else(|_|"http://127.0.0.1:8787".into()),token:std::env::var("HIVE_API_TOKEN").unwrap_or_default(),client:None,projects:vec![],project:String::new(),assistants:vec![],assistant:String::new(),page:0,input:String::new(),run:String::new(),output:String::new(),config:String::new(),server:String::new(),tool:String::new(),args:"{}".into(),approved:false,pending:None,error:None,root:std::env::current_dir().unwrap_or_else(|_|".".into())}
+        Self{thread:Some(uuid::Uuid::new_v4()),chats:vec![],skill:String::new(),objective_assistant:String::new(),objective_draft:String::new(),#[cfg(windows)] update_pending:None, #[cfg(windows)] available_update:None, #[cfg(windows)] update_status:String::new(), #[cfg(windows)] startup_update:startup_update_enabled(), #[cfg(windows)] startup_finish:None, client_only,first_frame:true,show_modes:!client_only,host_selected:false,host_status:String::new(),provider_id:"manager".into(),provider_kind:0,provider_endpoint:"http://127.0.0.1:11434".into(),provider_model:"qwen2.5:7b".into(),provider_key:String::new(),provider_role:"General assistant".into(),provider_rules:"Follow project instructions. Be concise.".into(),provider_executable:String::new(),provider_slots:1,provider_models:vec![],provider_assistant:true,provider_enable:false,team_id:"team".into(),team_coordinator:"manager".into(),team_members:"manager,researcher,reviewer".into(),live:false,last_poll:std::time::Instant::now(),task_view:None,run_list:vec![],history:vec![],draft:None,url:std::env::var("HIVE_API_URL").unwrap_or_else(|_|"http://127.0.0.1:8787".into()),token:std::env::var("HIVE_API_TOKEN").unwrap_or_default(),client:None,projects:vec![],project:String::new(),assistants:vec![],assistant:String::new(),page:0,input:String::new(),run:String::new(),output:String::new(),config:String::new(),server:String::new(),tool:String::new(),args:"{}".into(),approved:false,pending:None,error:None,root:std::env::current_dir().unwrap_or_else(|_|".".into())}
     }
     fn report(&mut self,e:impl std::fmt::Display){self.error=Some(errors::record(&self.root,Code::Startup,&e.to_string()));}
     fn start(&mut self,ctx:&egui::Context,tag:&str,method:Method,path:String,body:Option<Value>){
@@ -105,12 +112,25 @@ impl App{
             Some(Ok(Ok((tag,value))))=>{
                 self.pending=None;
                 match tag.as_str(){
-                    "projects"|"reconnect"=>{self.projects=value["projects"].as_array().into_iter().flatten().filter_map(|x|x.as_str().map(str::to_owned)).collect();self.project=self.projects.first().cloned().unwrap_or_default();if !self.project.is_empty(){self.start(ctx,"assistants",Method::GET,self.path("assistants"),None);}},
-                    "assistants"=>{self.assistants=value["assistants"].as_object().map(|o|o.keys().cloned().collect()).unwrap_or_default();if !self.assistants.contains(&self.assistant){self.assistant=self.assistants.first().cloned().unwrap_or_default();}if self.page==0{self.page=1;}},
+                    "projects"|"reconnect"=>{self.chats.clear();self.history.clear();self.thread=Some(uuid::Uuid::new_v4());self.projects=value["projects"].as_array().into_iter().flatten().filter_map(|x|x.as_str().map(str::to_owned)).collect();self.project=self.projects.first().cloned().unwrap_or_default();if !self.project.is_empty(){self.start(ctx,"assistants",Method::GET,self.path("assistants"),None);}},
+                    "assistants"=>{self.assistants=value["assistants"].as_object().map(|o|o.keys().cloned().collect()).unwrap_or_default();if !self.assistants.contains(&self.assistant){self.assistant=self.assistants.first().cloned().unwrap_or_default();}if self.page==0{self.page=1;}self.start(ctx,"chat_list",Method::GET,self.path("chats"),None);},
+                    "chat_list" => self.chats=value["chats"].as_array().cloned().unwrap_or_default(),
+                    "chat_history" => {
+                        self.assistant=value["assistant"].as_str().unwrap_or_default().to_owned();
+                        self.thread=value["thread"].as_str().and_then(|id|uuid::Uuid::parse_str(id).ok());
+                        self.history.clear();
+                        self.input.clear();
+                        for turn in value["turns"].as_array().into_iter().flatten() {
+                            if let (Some(question),Some(answer))=(turn[0].as_str(),turn[1].as_str()) {
+                                self.history.push(("You".into(),question.into()));
+                                self.history.push(("Assistant".into(),answer.into()));
+                            }
+                        }
+                    }
                     "provider_config"|"config"=>{self.config=serde_json::to_string_pretty(&value).unwrap_or_default();self.draft=Some(value);},
                     "provider_models"=>{self.provider_models=value["models"].as_array().into_iter().flatten().filter_map(|v|v.as_str().map(str::to_owned)).collect();self.output=serde_json::to_string_pretty(&value).unwrap_or_default();},
                     "provider_saved"=>{self.output="Provider saved. Test connection before using it.".into();self.start(ctx,"assistants",Method::GET,self.path("assistants"),None);},
-                    "chat"=>{let text=value["message"].as_str().unwrap_or("").to_string();self.history.push(("Assistant".into(),text.clone()));self.output=text;},
+                    "chat"=>{let text=value["message"].as_str().unwrap_or("").to_string();self.history.push(("Assistant".into(),text.clone()));self.output=text;self.start(ctx,"chat_list",Method::GET,self.path("chats"),None);},
                     "runs"=>{if value["tasks"].is_array(){self.run=value["id"].as_str().unwrap_or("").into();self.task_view=Some(value.clone());self.live=false;}else if let Some(runs)=value["runs"].as_array(){self.run_list=runs.clone();}self.output=serde_json::to_string_pretty(&value).unwrap_or_default();},
                     "auto_run"=>{self.run=value["id"].as_str().unwrap_or("").to_owned();self.task_view=Some(value.clone());self.live=true;self.last_poll=std::time::Instant::now();self.output="Objective planned and started.".into();},
                     "status"=>{if value["project_busy"].as_bool()==Some(false)||value["tasks"].as_array().is_some_and(|tasks|!tasks.is_empty()&&tasks.iter().all(|t|matches!(t["status"].as_str(),Some("complete"|"failed"|"blocked")))){self.live=false;}self.task_view=Some(value.clone());self.output=serde_json::to_string_pretty(&value).unwrap_or_default();},
@@ -223,6 +243,86 @@ impl App{
             .stderr(log.try_clone()?).stdout(log).spawn()?;
         Ok(())
     }
+    fn chat_workspace(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, busy: bool) {
+        if self.project.is_empty() {
+            ui.vertical_centered(|ui| {
+                ui.heading("Connect a workspace to start chatting");
+                if ui.button("Connection settings").clicked() { self.page=0; }
+            });
+            return;
+        }
+        let width=ui.available_width().min(760.0);
+        let selected_before=self.assistant.clone();
+        ui.vertical_centered(|ui| {
+            let transcript_height=(ui.available_height()-154.0).max(80.0);
+            egui::ScrollArea::vertical().id_salt(("transcript", self.thread, self.assistant.as_str())).stick_to_bottom(true)
+                .max_height(transcript_height)
+                .show(ui, |ui| {
+                    ui.set_width(width);
+                    ui.set_min_height(transcript_height);
+                    if self.history.is_empty() {
+                        ui.add_space(42.0);
+                        ui.heading(egui::RichText::new("Start a conversation").color(HONEY));
+                        ui.label("Choose an assistant and send a message.");
+                    }
+                    for (speaker,message) in &self.history {
+                        let yours=speaker=="You";
+                        let layout=if yours {egui::Layout::right_to_left(egui::Align::Min)}
+                            else {egui::Layout::left_to_right(egui::Align::Min)};
+                        ui.with_layout(layout, |ui| {
+                            egui::Frame::new()
+                                .fill(if yours {egui::Color32::from_rgb(64, 48, 25)}
+                                      else {egui::Color32::from_rgb(31, 30, 29)})
+                                .corner_radius(14).inner_margin(12)
+                                .show(ui, |ui| {
+                                    ui.vertical(|ui| {
+                                        ui.set_max_width((width*0.84-24.0).max(96.0));
+                                        ui.strong(speaker);
+                                        ui.add(egui::Label::new(message.as_str()).wrap().selectable(true));
+                                    });
+                                });
+                        });
+                    }
+                });
+            egui::Frame::new().fill(egui::Color32::from_rgb(36, 33, 29))
+                .corner_radius(16).inner_margin(12).show(ui, |ui| {
+                    ui.set_width((width-24.0).max(120.0));
+                    let editor=ui.add(egui::TextEdit::multiline(&mut self.input)
+                        .hint_text("Message Hive-Mind").desired_width(f32::INFINITY).desired_rows(2).frame(false));
+                    let keyboard=editor.has_focus() && ctx.input_mut(|i|i.consume_key(egui::Modifiers::COMMAND,egui::Key::Enter));
+                    let mut send=false;
+                    ui.add_enabled_ui(!busy, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            egui::ComboBox::from_id_salt("chat_assistant").selected_text(&self.assistant)
+                                .show_ui(ui,|ui|{for name in &self.assistants {
+                                    ui.selectable_value(&mut self.assistant,name.clone(),name);
+                                }});
+                            ui.menu_button("Skills",|ui| {
+                                ui.label("Project skill name");
+                                ui.text_edit_singleline(&mut self.skill);
+                                ui.label("skills/<name>/SKILL.md");
+                                if ui.button("Clear selection").clicked() { self.skill.clear(); }
+                            });
+                            if ui.button("MCP").clicked() { self.page=5;self.output.clear(); }
+                            let can_send=!self.input.trim().is_empty()&&!self.assistant.is_empty();
+                            send=can_send&&(ui.add_enabled(can_send,egui::Button::new(egui::RichText::new("Send").color(egui::Color32::BLACK)).fill(HONEY).shortcut_text("Ctrl+Enter")).clicked()||keyboard);
+                        });
+                    });
+                    if self.assistant!=selected_before {
+                        self.thread=Some(uuid::Uuid::new_v4());
+                        self.history.clear();
+                    }
+                    if send && !busy {
+                        let objective=std::mem::take(&mut self.input);
+                        self.history.push(("You".into(),objective.clone()));
+                        let skill=(!self.skill.trim().is_empty()).then(||self.skill.trim());
+                        self.start(ctx,"chat",Method::POST,self.path("chat"),Some(json!({
+                            "assistant":self.assistant,"objective":objective,"thread":self.thread,"skill":skill
+                        })));
+                    }
+                });
+        });
+    }
     fn path(&self,tail:&str)->String{format!("/v1/projects/{}/{}",self.project,tail)}
 }
 impl eframe::App for App{
@@ -243,7 +343,7 @@ impl eframe::App for App{
                     egui::CentralPanel::default().show(ctx, |ui| {
                         ui.vertical_centered(|ui| {
                             ui.add_space(35.0);
-                            ui.heading(egui::RichText::new("Hive-Mind").size(30.0).color(egui::Color32::from_rgb(191, 163, 255)));
+                            ui.heading(egui::RichText::new("Hive-Mind").size(30.0).color(HONEY));
                             ui.add_space(16.0);
                             let status = if self.startup_finish.is_some() { "Starting workspace…" } else { &self.update_status };
                             ui.label(status);
@@ -320,7 +420,33 @@ impl eframe::App for App{
             ui.separator();ui.label("Project");
             let old=self.project.clone();
             ui.add_enabled_ui(!busy,|ui|{egui::ComboBox::from_id_salt("project").selected_text(&self.project).show_ui(ui,|ui|{for p in &self.projects{ui.selectable_value(&mut self.project,p.clone(),p);}});});
-            if old!=self.project&&!busy{self.assistants.clear();self.assistant.clear();self.run.clear();self.live=false;self.task_view=None;self.run_list.clear();self.history.clear();self.output.clear();self.config.clear();self.draft=None;self.start(ctx,"assistants",Method::GET,self.path("assistants"),None);}
+            if old!=self.project&&!busy{self.assistants.clear();self.assistant.clear();self.run.clear();self.live=false;self.task_view=None;self.run_list.clear();self.history.clear();self.chats.clear();self.thread=Some(uuid::Uuid::new_v4());self.objective_assistant.clear();self.objective_draft.clear();self.skill.clear();self.output.clear();self.config.clear();self.draft=None;self.start(ctx,"assistants",Method::GET,self.path("assistants"),None);}
+            ui.add_enabled_ui(!busy && !self.project.is_empty(), |ui| {
+                if ui.button("+ New chat").clicked() {
+                    self.thread=Some(uuid::Uuid::new_v4());
+                    self.history.clear();
+                    self.input.clear();
+                    self.page=1;
+                }
+                ui.weak("Recent chats");
+                egui::ScrollArea::vertical().max_height((ui.available_height()-52.0).max(40.0))
+                    .show(ui, |ui| {
+                        let mut open=None;
+                        for chat in &self.chats {
+                            let name=chat["assistant"].as_str().unwrap_or_default();
+                            let thread=chat["thread"].as_str().and_then(|id|uuid::Uuid::parse_str(id).ok());
+                            let selected=self.page==1 && self.assistant==name && self.thread==thread;
+                            let title=chat["title"].as_str().unwrap_or("Conversation");
+                            if ui.selectable_label(selected, hive_mind::memory::truncate(title,24)).clicked() {
+                                open=Some(match thread {Some(id)=>format!("{name}.{id}"),None=>name.into()});
+                            }
+                        }
+                        if let Some(key)=open {
+                            self.page=1;
+                            self.start(ctx,"chat_history",Method::GET,self.path(&format!("chats/{key}")),None);
+                        }
+                    });
+            });
             ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
                 if ui.add_enabled_ui(!busy, |ui| ui.selectable_label(in_settings, "Settings")).inner.clicked() && !in_settings {
                     self.page = if self.project.is_empty() { 0 } else { 6 };
@@ -329,6 +455,7 @@ impl eframe::App for App{
             });
         });
         egui::CentralPanel::default().show(ctx,|ui|{
+            if self.page==1 { self.chat_workspace(ui,ctx,busy); return; }
             egui::ScrollArea::vertical().show(ui,|ui|{
                 if !matches!(self.page, 1 | 2) {
                     ui.heading("Settings");
@@ -396,22 +523,21 @@ impl eframe::App for App{
                 else{
                     ui.add_enabled_ui(!busy,|ui|{
                         match self.page{
-                            1|2=>{
-                                ui.heading(if self.page==1{"Assistant chat"}else{"Objectives"});
-                                egui::ComboBox::from_id_salt("assistant").selected_text(&self.assistant).show_ui(ui,|ui|{for a in &self.assistants{ui.selectable_value(&mut self.assistant,a.clone(),a);}});
-                                if self.page==1{for (who,text) in &self.history{ui.group(|ui|{ui.strong(who);ui.label(text);});}}
-                                egui::Frame::new()
-                                    .fill(egui::Color32::from_rgb(32, 33, 47))
-                                    .corner_radius(16)
-                                    .inner_margin(14)
-                                    .show(ui, |ui| {
-                                        ui.add(egui::TextEdit::multiline(&mut self.input)
-                                            .hint_text("What would you like to work on?")
-                                            .frame(false).desired_width(f32::INFINITY).desired_rows(4));
-                                    });
-                                if ui.add_enabled(!self.input.trim().is_empty() && !self.assistant.is_empty(), egui::Button::new(if self.page==1{"Send"}else{"Create plan"})).clicked(){let tail=if self.page==1{"chat"}else{"runs"};if self.page==1{self.history.push(("You".into(),self.input.clone()));}self.start(ctx,tail,Method::POST,self.path(tail),Some(json!({"assistant":self.assistant,"objective":self.input})));if self.page==1{self.input.clear();}}
-                                if self.page==2{
-                                    if ui.button("Plan and run automatically").clicked(){self.start(ctx,"auto_run",Method::POST,self.path("runs"),Some(json!({"assistant":self.assistant,"objective":self.input,"execute":true})));}
+                            2=>{
+                                ui.heading("Objectives");
+                                if !self.assistants.contains(&self.objective_assistant) {
+                                    self.objective_assistant=self.assistants.first().cloned().unwrap_or_default();
+                                }
+                                egui::ComboBox::from_id_salt("objective_assistant").selected_text(&self.objective_assistant)
+                                    .show_ui(ui,|ui|{for name in &self.assistants {
+                                        ui.selectable_value(&mut self.objective_assistant,name.clone(),name);
+                                    }});
+                                ui.add(egui::TextEdit::multiline(&mut self.objective_draft).hint_text("Describe an objective").desired_rows(4));
+                                if ui.add_enabled(!self.objective_draft.trim().is_empty() && !self.objective_assistant.is_empty(),egui::Button::new("Create plan")).clicked() {
+                                    self.start(ctx,"runs",Method::POST,self.path("runs"),Some(json!({"assistant":self.objective_assistant,"objective":self.objective_draft})));
+                                }
+                                {
+                                    if ui.button("Plan and run automatically").clicked(){self.start(ctx,"auto_run",Method::POST,self.path("runs"),Some(json!({"assistant":self.objective_assistant,"objective":self.objective_draft,"execute":true})));}
                                     ui.checkbox(&mut self.live,"Live progress");
                                     if self.live { ui.label("Watching run progress…"); }
                                     if let Some(view)=&self.task_view{
@@ -543,6 +669,24 @@ fn startup_update_enabled() -> bool {
         && !std::env::args().any(|arg| arg == "--updated")
 }
 
+fn honeycomb_icon() -> egui::IconData {
+    const SIZE: u32 = 64;
+    let mut rgba=Vec::with_capacity((SIZE*SIZE*4) as usize);
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let honey=[(32.0,18.0),(19.0,41.0),(45.0,41.0)].iter().any(|&(cx,cy)| {
+                let dx=(x as f32-cx).abs();
+                let dy=(y as f32-cy).abs();
+                let inside=|r:f32| dx<=r*0.866 && dy<=r && dy+dx*0.577<=r;
+                inside(13.0)&&!inside(8.5)
+            });
+            let pixel=if honey {[248,185,64,255]} else {[24,22,20,255]};
+            rgba.extend_from_slice(&pixel);
+        }
+    }
+    egui::IconData {rgba,width:SIZE,height:SIZE}
+}
+
 fn main(){
     if std::env::args().any(|arg|arg=="--server") {
         if let Err(error) = server::main() {
@@ -567,12 +711,13 @@ fn main(){
     let opts=eframe::NativeOptions{
         viewport:egui::ViewportBuilder::default()
             .with_inner_size(if compact {[460.,250.]} else {[1100.,760.]})
-            .with_resizable(!compact),
+            .with_resizable(!compact)
+            .with_icon(honeycomb_icon()),
         ..Default::default()
     };
     if let Err(e)=eframe::run_native("Hive-Mind",opts,Box::new(move|cc|{let mut visuals = egui::Visuals::dark();
-        visuals.panel_fill = egui::Color32::from_rgb(22, 23, 33);
-        visuals.selection.bg_fill = egui::Color32::from_rgb(98, 78, 168);
+        visuals.panel_fill = egui::Color32::from_rgb(23, 22, 21);
+        visuals.selection.bg_fill = egui::Color32::from_rgb(104, 72, 25);
         for widget in [&mut visuals.widgets.inactive, &mut visuals.widgets.hovered, &mut visuals.widgets.active] {
             widget.corner_radius = egui::CornerRadius::same(10);
         }
