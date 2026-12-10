@@ -2,6 +2,7 @@
 name = "hive-mind"
 version = "0.1.0"
 edition = "2021"
+default-run = "hive-mind"
 license = "Apache-2.0"
 description = "Local-first AI workforce orchestration and memory"
 
@@ -13,3 +14,19 @@ serde_json = "1"
 tokio = { version = "1", features = ["full"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 uuid = { version = "1", features = ["v4", "serde"] }
+eframe = { version = "0.31", optional = true, default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+rfd = { version = "0.15", optional = true }
+axum = "0.8"
+
+[features]
+default = ["desktop"]
+desktop = ["dep:eframe", "dep:rfd"]
+
+[[bin]]
+name = "hive-mind-gui"
+path = "src/gui_main.rs"
+required-features = ["desktop"]
+
+[[bin]]
+name = "hive-mind-server"
+path = "src/server_main.rs"

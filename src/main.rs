@@ -1,10 +1,4 @@
-mod model;
-mod policy;
-mod discovery;
-mod mcp;
-mod memory;
-mod provider;
-mod scheduler;
+use hive_mind::{model, discovery, mcp, memory, provider, scheduler};
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use model::*;
