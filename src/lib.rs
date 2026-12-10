@@ -7,3 +7,4 @@ pub mod provider;
 pub mod scheduler;
 pub mod errors;
 pub mod api;
+pub mod workspace;

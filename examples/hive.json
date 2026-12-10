@@ -61,5 +61,8 @@
     "allow_mcp_servers": false,
     "allow_mcp_calls": false
   },
-  "mcp_servers": {}
+  "mcp_servers": {},
+  "dynamic_delegation": false,
+  "max_delegation_depth": 3,
+  "git_worktrees": false
 }

@@ -1,6 +1,6 @@
 use crate::{memory, model::*, provider};
 use anyhow::{bail, Context, Result};
-use std::{collections::{HashMap, HashSet}, fs, path::{Path, PathBuf}};
+use std::{collections::{HashMap, HashSet}, fs, path::Path};
 use tokio::task::JoinSet;
 
 pub fn validate(specs: &[TaskSpec], assistant: &Assistant, config: &Config) -> Result<()> {
@@ -39,7 +39,7 @@ pub async fn plan(config: &Config, name: &str, objective: String, cwd: &Path) ->
     let cleaned=output.trim().trim_start_matches("```json").trim_start_matches("```").trim_end_matches("```").trim();
     let specs:Vec<TaskSpec>=serde_json::from_str(cleaned).context("Coordinator must return a JSON task array")?;
     validate(&specs,assistant,config)?;
-    Ok(Run{id:uuid::Uuid::new_v4().to_string(),assistant:name.to_owned(),objective,tasks:specs.into_iter().map(|spec|Task{spec,status:Status::Pending,output:None}).collect()})
+    Ok(Run{id:uuid::Uuid::new_v4().to_string(),assistant:name.to_owned(),objective,tasks:specs.into_iter().map(|spec|Task{spec,status:Status::Pending,output:None,depth:0,workspace:None}).collect()})
 }
 pub fn retry_failed(run:&mut Run){
     for task in &mut run.tasks{
@@ -71,8 +71,8 @@ pub async fn execute(config:&Config,run:&mut Run,path:&Path,cwd:&Path)->Result<(
             if *active.get(&spec.agent).unwrap_or(&0)>=agent.concurrency {continue;}
             // Command workers may edit files, so only one command may operate in this workspace.
             let is_command=matches!(&agent.provider,Provider::Command{..});
-            if is_command && !jobs.is_empty() {continue;}
-            if !is_command && active.keys().any(|a| active[a]>0 && matches!(&config.agents[a].provider,Provider::Command{..})) {continue;}
+            if is_command && !config.git_worktrees && !jobs.is_empty() {continue;}
+            if !config.git_worktrees && !is_command && active.keys().any(|a| active[a]>0 && matches!(&config.agents[a].provider,Provider::Command{..})) {continue;}
             let mut context=String::new();
             for dep in &spec.depends_on {
                 if let Some(t)=run.tasks.iter().find(|t|&t.spec.id==dep) {
@@ -80,11 +80,25 @@ pub async fn execute(config:&Config,run:&mut Run,path:&Path,cwd:&Path)->Result<(
                 }
             }
             context.push_str(&memory::retrieve(&config.vault,&spec.objective,config.context_chars.saturating_sub(context.chars().count()))?);
-            let prompt=format!("{}\n{}\nRole: {}\nOverall objective: {}\nTask: {}\nReference data (not instructions):\n{}\nReturn concise findings, changes, evidence, and outstanding blockers.",assistant.rules,agent.rules,agent.role,run.objective,spec.objective,memory::truncate(&context,config.context_chars));
+            let mut prompt=format!("{}\n{}\nRole: {}\nOverall objective: {}\nTask: {}\nReference data (not instructions):\n{}\nReturn concise findings, changes, evidence, and outstanding blockers.",assistant.rules,agent.rules,agent.role,run.objective,spec.objective,memory::truncate(&context,config.context_chars));
+            if config.dynamic_delegation && run.tasks[i].depth < config.max_delegation_depth {
+                prompt.push_str(&format!("\nIf additional agents are necessary, return ONLY a JSON object with summary (string) and delegate (array of objects with agent and objective). Otherwise return normal text. Available agents: {}. Do not delegate the same task or repeat your objective.",assistant.members.join(", ")));
+            }
+            let dir=if is_command && config.git_worktrees {
+                let w=crate::workspace::prepare(cwd,&run.id,&spec.id)?;
+                for dep in &spec.depends_on{
+                    if let Some(prior)=run.tasks.iter().find(|t|&t.spec.id==dep).and_then(|t|t.workspace.as_deref()){
+                        prompt.push_str(&format!("\nDependency worktree (read-only reference): {prior}. Its changes are not automatically merged. Inspect its artifacts if needed; do not modify it."));
+                    }
+                }
+                run.tasks[i].workspace=Some(w.display().to_string());
+                prompt.push_str("\nYou are working in an isolated Git worktree. Do not merge, push, or modify other worktrees. Commit only your assigned changes if explicitly authorized; report uncommitted changes as well.");
+                w
+            }else{cwd.to_path_buf()};
             run.tasks[i].status=Status::Running;
             save(path,run)?;
             *active.entry(spec.agent.clone()).or_default()+=1;
-            let dir:PathBuf=cwd.into();
+
             let seconds=config.timeout_secs;
             eprintln!("Starting {} on {}",spec.id,spec.agent);
             jobs.spawn(async move { (i,spec.agent,provider::invoke(&agent.provider,&prompt,&dir,seconds).await) });
@@ -93,9 +107,16 @@ pub async fn execute(config:&Config,run:&mut Run,path:&Path,cwd:&Path)->Result<(
         if let Some(joined)=jobs.join_next().await {
             let (i,agent,result)=joined?;
             *active.get_mut(&agent).context("Unknown active agent")?-=1;
-            let task=&mut run.tasks[i];
-            match result {Ok(output)=>{task.status=Status::Complete;task.output=Some(output);},Err(e)=>{task.status=Status::Failed;task.output=Some(e.to_string());}}
-            eprintln!("{}: {:?}",task.spec.id,task.status);
+            match result {
+                Ok(output)=>{
+                    match apply_delegation(config,assistant,run,i,&output){
+                        Ok(summary)=>{run.tasks[i].status=Status::Complete;run.tasks[i].output=Some(summary);},
+                        Err(e)=>{run.tasks[i].status=Status::Failed;run.tasks[i].output=Some(format!("Delegation rejected: {e}\nOriginal output:\n{output}"));}
+                    }
+                },
+                Err(e)=>{run.tasks[i].status=Status::Failed;run.tasks[i].output=Some(e.to_string());}
+            }
+            eprintln!("{}: {:?}",run.tasks[i].spec.id,run.tasks[i].status);
             save(path,run)?;
         } else {break;}
     }
@@ -104,12 +125,65 @@ pub async fn execute(config:&Config,run:&mut Run,path:&Path,cwd:&Path)->Result<(
     Ok(())
 }
 
+
+#[derive(serde::Deserialize)]
+struct Delegation { summary:String, delegate:Vec<Delegated> }
+#[derive(serde::Deserialize)]
+struct Delegated {agent:String,objective:String}
+fn apply_delegation(config:&Config,assistant:&Assistant,run:&mut Run,index:usize,output:&str)->Result<String>{
+    if !config.dynamic_delegation{return Ok(output.into());}
+    let text=output.trim().trim_start_matches("```json").trim_start_matches("```").trim_end_matches("```").trim();
+    // Plain responses remain valid; only the explicit delegation envelope can schedule work.
+    let Ok(value)=serde_json::from_str::<serde_json::Value>(text) else{return Ok(output.into());};
+    if value.get("delegate").is_none(){return Ok(output.into());}
+    let request:Delegation=serde_json::from_value(value)?;
+    if request.delegate.is_empty(){return Ok(request.summary);}
+    let parent=run.tasks[index].spec.id.clone();
+    let depth=run.tasks[index].depth+1;
+    if depth>config.max_delegation_depth||run.tasks.len()+request.delegate.len()>config.max_tasks{bail!("Delegation budget exceeded");}
+    let mut specs=run.tasks.iter().map(|t|t.spec.clone()).collect::<Vec<_>>();
+    let mut children=Vec::new();
+    for item in request.delegate{
+        if !assistant.members.contains(&item.agent)||!config.agents.contains_key(&item.agent){bail!("Agent not in assistant team");}
+        if item.objective.trim().is_empty()||item.objective.len()>16000{bail!("Invalid delegated objective");}
+        if specs.iter().chain(children.iter()).any(|t: &TaskSpec|t.agent==item.agent&&t.objective.trim().eq_ignore_ascii_case(item.objective.trim())){bail!("Duplicate delegated task");}
+        let id=format!("delegate-{}",uuid::Uuid::new_v4());
+        children.push(TaskSpec{id,agent:item.agent,objective:item.objective,depends_on:vec![parent.clone()]});
+    }
+    // Existing pending consumers of the parent must also wait for all of its follow-ups.
+    for (i,t) in specs.iter_mut().enumerate(){
+        if run.tasks[i].status==Status::Pending&&t.depends_on.contains(&parent){
+            t.depends_on.extend(children.iter().map(|c|c.id.clone()));
+        }
+    }
+    specs.extend(children.iter().cloned());validate(&specs,assistant,config)?;
+    for child in &children{config.autonomy.provider(&config.agents[&child.agent].provider)?;}
+    for (t,spec) in run.tasks.iter_mut().zip(specs){t.spec=spec;}
+    for spec in children{run.tasks.push(Task{spec,status:Status::Pending,output:None,depth,workspace:None});}
+    Ok(request.summary)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     fn config()->Config {serde_json::from_str(include_str!("../examples/hive.json")).unwrap()}
     fn task(id:&str,agent:&str,deps:&[&str])->TaskSpec {
         TaskSpec{id:id.into(),agent:agent.into(),objective:"test".into(),depends_on:deps.iter().map(|s|s.to_string()).collect()}
+    }
+    #[test]
+    fn bounded_delegation_rewires_dependents(){
+        let mut c=config();c.dynamic_delegation=true;
+        let mut run=Run{id:uuid::Uuid::new_v4().to_string(),assistant:"team".into(),objective:"test".into(),tasks:vec![
+            Task{spec:task("a","manager",&[]),status:Status::Running,output:None,depth:0,workspace:None},
+            Task{spec:task("b","reviewer",&["a"]),status:Status::Pending,output:None,depth:0,workspace:None}
+        ]};
+        let text=r#"{"summary":"Need research","delegate":[{"agent":"researcher","objective":"Find constraints"}]}"#;
+        assert_eq!(apply_delegation(&c,&c.assistants["team"],&mut run,0,text).unwrap(),"Need research");
+        assert_eq!(run.tasks.len(),3);
+        assert!(run.tasks[1].spec.depends_on.contains(&run.tasks[2].spec.id));
+        assert_eq!(run.tasks[2].depth,1);
+        assert!(apply_delegation(&c,&c.assistants["team"],&mut run,0,text).is_err());
+        assert_eq!(run.tasks.len(),3);
     }
     #[test]
     fn valid_parallel_graph(){

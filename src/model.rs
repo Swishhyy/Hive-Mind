@@ -30,11 +30,18 @@ pub struct Config {
     pub mcp_servers: BTreeMap<String, crate::mcp::Server>,
     pub agents: BTreeMap<String, Agent>,
     pub assistants: BTreeMap<String, Assistant>,
+    #[serde(default)]
+    pub dynamic_delegation: bool,
+    #[serde(default = "default_depth")]
+    pub max_delegation_depth: usize,
+    #[serde(default)]
+    pub git_worktrees: bool,
     pub max_parallel: usize,
     pub max_tasks: usize,
     pub timeout_secs: u64,
     pub context_chars: usize,
 }
+fn default_depth()->usize{3}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskSpec {
     pub id: String,
@@ -52,6 +59,10 @@ pub struct Task {
     pub spec: TaskSpec,
     pub status: Status,
     pub output: Option<String>,
+    #[serde(default)]
+    pub depth: usize,
+    #[serde(default)]
+    pub workspace: Option<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Run {
