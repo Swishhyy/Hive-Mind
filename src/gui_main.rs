@@ -26,6 +26,8 @@ struct App {
     skill_id: String,
     skill_body: String,
     skill_notice: String,
+    project_instruction_body: String,
+    project_instruction_notice: String,
     objective_assistant: String,
     objective_draft: String,
     chat_mcp: bool,
@@ -49,7 +51,7 @@ struct App {
 }
 impl App{
     fn new(client_only:bool)->Self{
-        Self{thread:Some(uuid::Uuid::new_v4()),chats:vec![],skill:String::new(),skills:vec![],skill_id:String::new(),skill_body:String::new(),skill_notice:String::new(),objective_assistant:String::new(),objective_draft:String::new(),chat_mcp:false,mcp_result:String::new(),#[cfg(windows)] update_pending:None, #[cfg(windows)] available_update:None, #[cfg(windows)] update_status:String::new(), #[cfg(windows)] startup_update:startup_update_enabled(), #[cfg(windows)] startup_finish:None, client_only,first_frame:true,show_modes:!client_only,host_selected:false,host_status:String::new(),provider_id:"manager".into(),provider_kind:0,provider_endpoint:"http://127.0.0.1:11434".into(),provider_model:"qwen2.5:7b".into(),provider_key:String::new(),provider_role:"General assistant".into(),provider_rules:"Follow project instructions. Be concise.".into(),provider_executable:String::new(),provider_slots:1,provider_models:vec![],provider_assistant:true,provider_enable:false,team_id:"team".into(),team_coordinator:"manager".into(),team_members:"manager,researcher,reviewer".into(),live:false,last_poll:std::time::Instant::now(),task_view:None,run_list:vec![],history:vec![],draft:None,url:std::env::var("HIVE_API_URL").unwrap_or_else(|_|"http://127.0.0.1:8787".into()),token:std::env::var("HIVE_API_TOKEN").unwrap_or_default(),client:None,projects:vec![],project:String::new(),assistants:vec![],assistant:String::new(),page:0,input:String::new(),run:String::new(),output:String::new(),config:String::new(),server:String::new(),tool:String::new(),args:"{}".into(),approved:false,pending:None,error:None,root:std::env::current_dir().unwrap_or_else(|_|".".into())}
+        Self{thread:Some(uuid::Uuid::new_v4()),chats:vec![],skill:String::new(),skills:vec![],skill_id:String::new(),skill_body:String::new(),skill_notice:String::new(),project_instruction_body:String::new(),project_instruction_notice:String::new(),objective_assistant:String::new(),objective_draft:String::new(),chat_mcp:false,mcp_result:String::new(),#[cfg(windows)] update_pending:None, #[cfg(windows)] available_update:None, #[cfg(windows)] update_status:String::new(), #[cfg(windows)] startup_update:startup_update_enabled(), #[cfg(windows)] startup_finish:None, client_only,first_frame:true,show_modes:!client_only,host_selected:false,host_status:String::new(),provider_id:"manager".into(),provider_kind:0,provider_endpoint:"http://127.0.0.1:11434".into(),provider_model:"qwen2.5:7b".into(),provider_key:String::new(),provider_role:"General assistant".into(),provider_rules:"Follow project instructions. Be concise.".into(),provider_executable:String::new(),provider_slots:1,provider_models:vec![],provider_assistant:true,provider_enable:false,team_id:"team".into(),team_coordinator:"manager".into(),team_members:"manager,researcher,reviewer".into(),live:false,last_poll:std::time::Instant::now(),task_view:None,run_list:vec![],history:vec![],draft:None,url:std::env::var("HIVE_API_URL").unwrap_or_else(|_|"http://127.0.0.1:8787".into()),token:std::env::var("HIVE_API_TOKEN").unwrap_or_default(),client:None,projects:vec![],project:String::new(),assistants:vec![],assistant:String::new(),page:0,input:String::new(),run:String::new(),output:String::new(),config:String::new(),server:String::new(),tool:String::new(),args:"{}".into(),approved:false,pending:None,error:None,root:std::env::current_dir().unwrap_or_else(|_|".".into())}
     }
     fn report(&mut self,e:impl std::fmt::Display){self.error=Some(errors::record(&self.root,Code::Startup,&e.to_string()));}
     fn start(&mut self,ctx:&egui::Context,tag:&str,method:Method,path:String,body:Option<Value>){
@@ -118,9 +120,14 @@ impl App{
             Some(Ok(Ok((tag,value))))=>{
                 self.pending=None;
                 match tag.as_str(){
-                    "projects"|"reconnect"=>{self.skill.clear();self.skills.clear();self.skill_id.clear();self.skill_body.clear();self.skill_notice.clear();self.chats.clear();self.history.clear();self.mcp_result.clear();self.chat_mcp=false;self.thread=Some(uuid::Uuid::new_v4());self.projects=value["projects"].as_array().into_iter().flatten().filter_map(|x|x.as_str().map(str::to_owned)).collect();self.project=self.projects.first().cloned().unwrap_or_default();if !self.project.is_empty(){self.start(ctx,"assistants",Method::GET,self.path("assistants"),None);}},
+                    "projects"|"reconnect"=>{self.skill.clear();self.skills.clear();self.skill_id.clear();self.skill_body.clear();self.skill_notice.clear();self.project_instruction_body.clear();self.project_instruction_notice.clear();self.chats.clear();self.history.clear();self.mcp_result.clear();self.chat_mcp=false;self.thread=Some(uuid::Uuid::new_v4());self.projects=value["projects"].as_array().into_iter().flatten().filter_map(|x|x.as_str().map(str::to_owned)).collect();self.project=self.projects.first().cloned().unwrap_or_default();if !self.project.is_empty(){self.start(ctx,"assistants",Method::GET,self.path("assistants"),None);}},
                     "assistants"=>{self.assistants=value["assistants"].as_object().map(|o|o.keys().cloned().collect()).unwrap_or_default();if !self.assistants.contains(&self.assistant){self.assistant=self.assistants.first().cloned().unwrap_or_default();}if self.page==0{self.page=1;}self.start(ctx,"chat_list",Method::GET,self.path("chats"),None);},
                     "mcp" => self.mcp_result=serde_json::to_string_pretty(&value).unwrap_or_default(),
+                    "project_instructions" => {
+                        self.project_instruction_body=value["body"].as_str().unwrap_or_default().to_owned();
+                        self.project_instruction_notice=value["imported"].as_str()
+                            .map(|name|format!("Imported {name}")).unwrap_or_default();
+                    }
                     "skills" => self.skills=value["skills"].as_array().cloned().unwrap_or_default(),
                     "skill_open" => {
                         self.skill_id=value["id"].as_str().unwrap_or_default().to_owned();
@@ -260,6 +267,47 @@ impl App{
             .stderr(log.try_clone()?).stdout(log).spawn()?;
         Ok(())
     }
+    fn project_instructions_settings(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, busy: bool) {
+        ui.heading("Project instructions");
+        if self.project.is_empty() {
+            ui.label("Connect a workspace to view its instruction file.");
+            return;
+        }
+        ui.label("Edit hive-mind.md at the project root to set shared rules. Import a Markdown file to add it to that file's sub-agent index.");
+        ui.label("Match the filename to an existing agent ID. For example, reviewer.md supplies instructions for the reviewer agent.");
+        ui.add_enabled_ui(!busy, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Refresh hive-mind.md").clicked() {
+                    self.start(ctx,"project_instructions",Method::GET,self.path("instructions"),None);
+                }
+                if ui.button("Import sub-agent Markdown").clicked() {
+                    if let Some(path) = rfd::FileDialog::new().add_filter("Markdown", &["md"]).pick_file() {
+                        let result = (|| -> Result<(String,String)> {
+                            let filename = path.file_name().and_then(|name|name.to_str())
+                                .context("Use a UTF-8 Markdown filename")?.to_owned();
+                            if std::fs::metadata(&path)?.len() > 128_000 {
+                                bail!("Agent instruction file exceeds 128 KB");
+                            }
+                            Ok((filename,std::fs::read_to_string(path)?))
+                        })();
+                        match result {
+                            Ok((filename,body)) => self.start(ctx,"project_instructions",Method::POST,
+                                self.path("instructions"),Some(json!({"filename": filename, "body": body}))),
+                            Err(error) => self.report(error),
+                        }
+                    }
+                }
+            });
+        });
+        if !self.project_instruction_notice.is_empty() {
+            ui.label(&self.project_instruction_notice);
+        }
+        if !self.project_instruction_body.is_empty() {
+            ui.add(egui::TextEdit::multiline(&mut self.project_instruction_body).code_editor()
+                .desired_width(f32::INFINITY).desired_rows(14).interactive(false));
+        }
+    }
+
     fn skills_settings(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, busy: bool) {
         ui.heading("Skills");
         ui.label("Reusable Markdown instructions for your assistants. Choose a skill in Chat to apply it.");
@@ -610,7 +658,7 @@ impl eframe::App for App{
             ui.separator();ui.label("Project");
             let old=self.project.clone();
             ui.add_enabled_ui(!busy,|ui|{egui::ComboBox::from_id_salt("project").selected_text(&self.project).show_ui(ui,|ui|{for p in &self.projects{ui.selectable_value(&mut self.project,p.clone(),p);}});});
-            if old!=self.project&&!busy{self.assistants.clear();self.assistant.clear();self.run.clear();self.live=false;self.task_view=None;self.run_list.clear();self.history.clear();self.chats.clear();self.mcp_result.clear();self.chat_mcp=false;self.thread=Some(uuid::Uuid::new_v4());self.objective_assistant.clear();self.objective_draft.clear();self.skill.clear();self.skills.clear();self.skill_id.clear();self.skill_body.clear();self.skill_notice.clear();self.output.clear();self.config.clear();self.draft=None;self.start(ctx,"assistants",Method::GET,self.path("assistants"),None);}
+            if old!=self.project&&!busy{self.assistants.clear();self.assistant.clear();self.run.clear();self.live=false;self.task_view=None;self.run_list.clear();self.history.clear();self.chats.clear();self.mcp_result.clear();self.chat_mcp=false;self.thread=Some(uuid::Uuid::new_v4());self.objective_assistant.clear();self.objective_draft.clear();self.skill.clear();self.skills.clear();self.skill_id.clear();self.skill_body.clear();self.skill_notice.clear();self.project_instruction_body.clear();self.project_instruction_notice.clear();self.output.clear();self.config.clear();self.draft=None;self.start(ctx,"assistants",Method::GET,self.path("assistants"),None);}
             ui.add_enabled_ui(!busy && !self.project.is_empty(), |ui| {
                 if ui.button("+ New chat").clicked() {
                     self.thread=Some(uuid::Uuid::new_v4());
@@ -653,19 +701,27 @@ impl eframe::App for App{
                         ui.horizontal_wrapped(|ui| {
                             for (page, label) in [
                                 (0, "Connection"), (8, "AI Connectors"), (7, "AI Providers"), (3, "Assistants"),
-                                (4, "Memory"), (9, "Skills"), (5, "Tools & MCP"), (6, "Project"),
+                                (4, "Memory"), (9, "Skills"), (10, "Project instructions"), (5, "Tools & MCP"), (6, "Project"),
                             ] {
                                 if ui.selectable_label(self.page == page, label).clicked() && self.page != page {
                                     self.page = page;
                                     self.output.clear();
-                                    if page == 9 && !self.project.is_empty() {
-                                        self.start(ctx,"skills",Method::GET,self.path("skills"),None);
+                                    if !self.project.is_empty() {
+                                        match page {
+                                            9 => self.start(ctx,"skills",Method::GET,self.path("skills"),None),
+                                            10 => self.start(ctx,"project_instructions",Method::GET,self.path("instructions"),None),
+                                            _ => {}
+                                        }
                                     }
                                 }
                             }
                         });
                     });
                     ui.separator();
+                }
+                if self.page == 10 {
+                    self.project_instructions_settings(ui, ctx, self.pending.is_some());
+                    return;
                 }
                 if self.page == 9 {
                     self.skills_settings(ui, ctx, self.pending.is_some());

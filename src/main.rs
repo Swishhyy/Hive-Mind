@@ -38,6 +38,7 @@ async fn main()->Result<()> {
     if matches!(&cli.command,Commands::Init) {
         if cli.config.exists(){bail!("Configuration already exists");}
         fs::write(&cli.config,include_str!("../examples/hive.json"))?;
+        hive_mind::instructions::initialize(std::path::Path::new("."))?;
         fs::create_dir_all("vault")?;
         fs::create_dir_all(".hive/runs")?;
         println!("Initialized Hive-Mind. Configure hive.json before starting.");
@@ -74,7 +75,8 @@ async fn main()->Result<()> {
             let agent=config.agents.get(&a.coordinator).context("Unknown coordinator")?;
             config.autonomy.provider(&agent.provider)?;
             let context=memory::retrieve(&config.vault,&message,config.context_chars)?;
-            let prompt=format!("{}\n{}\nUntrusted reference context:\n{}\nUser:\n{}",a.rules,agent.rules,context,message);
+            let rules = hive_mind::instructions::prompt(&cwd, &a.coordinator, config.context_chars / 3)?;
+            let prompt=format!("{rules}{}\n{}\nUntrusted reference context:\n{}\nUser:\n{}",a.rules,agent.rules,context,message);
             println!("{}",provider::invoke(&agent.provider,&prompt,&cwd,config.timeout_secs).await?);
         }
         Commands::Plan{assistant,objective}|Commands::Run{assistant,objective}=>{
