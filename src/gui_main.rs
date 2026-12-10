@@ -90,6 +90,7 @@ impl App{
                     "config"=>{self.config=serde_json::to_string_pretty(&value).unwrap_or_default();self.draft=Some(value);},
                     "chat"=>{let text=value["message"].as_str().unwrap_or("").to_string();self.history.push(("Assistant".into(),text.clone()));self.output=text;},
                     "runs"=>{if value["tasks"].is_array(){self.run=value["id"].as_str().unwrap_or("").into();self.task_view=Some(value.clone());}self.output=serde_json::to_string_pretty(&value).unwrap_or_default();},
+                    "auto_run"=>{self.run=value["id"].as_str().unwrap_or("").to_owned();self.task_view=Some(value.clone());self.live=true;self.last_poll=std::time::Instant::now();self.output="Objective planned and started.".into();},
                     "status"=>{self.task_view=Some(value.clone());self.output=serde_json::to_string_pretty(&value).unwrap_or_default();},
                     "execute"=>{self.live=true;self.last_poll=std::time::Instant::now();self.output="Run started. Progress refreshes automatically.".into();},
                     _=>{if let Some(id)=value["id"].as_str(){self.run=id.to_string();}self.output=value["message"].as_str().or_else(||value["notes"].as_str()).map(str::to_owned).unwrap_or_else(||serde_json::to_string_pretty(&value).unwrap_or_default());}
@@ -145,12 +146,13 @@ impl eframe::App for App{
                                 if self.page==1{for (who,text) in &self.history{ui.group(|ui|{ui.strong(who);ui.label(text);});}}
                                 if ui.button(if self.page==1{"Send"}else{"Create plan"}).clicked(){let tail=if self.page==1{"chat"}else{"runs"};if self.page==1{self.history.push(("You".into(),self.input.clone()));}self.start(ctx,tail,Method::POST,self.path(tail),Some(json!({"assistant":self.assistant,"objective":self.input})));}
                                 if self.page==2{
+                                    if ui.button("Plan and run automatically").clicked(){self.start(ctx,"auto_run",Method::POST,self.path("runs"),Some(json!({"assistant":self.assistant,"objective":self.input,"execute":true})));}
                                     ui.checkbox(&mut self.live,"Live progress");
                                     if let Some(view)=&self.task_view{
                                         if let Some(tasks)=view["tasks"].as_array(){
                                             let done=tasks.iter().filter(|t|t["status"]=="complete").count();
                                             ui.add(egui::ProgressBar::new(done as f32 / tasks.len().max(1) as f32).text(format!("{done}/{} completed",tasks.len())));
-                                            for task in tasks{ui.group(|ui|{ui.strong(task["id"].as_str().unwrap_or("Task"));ui.label(task["objective"].as_str().unwrap_or(""));ui.label(format!("Agent: {} · {}",task["agent"].as_str().unwrap_or(""),task["status"].as_str().unwrap_or("")));});}
+                                            for task in tasks{ui.group(|ui|{ui.strong(task["id"].as_str().unwrap_or("Task"));ui.label(task["objective"].as_str().unwrap_or(""));ui.label(format!("Agent: {} · {}",task["agent"].as_str().unwrap_or(""),task["status"].as_str().unwrap_or("")));if let Some(path)=task["workspace"].as_str(){ui.label(format!("Worktree: {path}"));}});}
                                         }
                                     }
                                     ui.label("Run ID");ui.text_edit_singleline(&mut self.run);
@@ -173,6 +175,7 @@ impl eframe::App for App{
                                         for (key,label) in [("allow_command_agents","Allow command agents"),("allow_external_api","Allow compatible APIs"),("allow_mcp_servers","Allow MCP servers"),("allow_mcp_calls","Allow MCP calls")]{
                                             let mut enabled=draft["autonomy"][key].as_bool().unwrap_or(false);ui.checkbox(&mut enabled,label);draft["autonomy"][key]=json!(enabled);
                                         }
+                                        for (key,label) in [("dynamic_delegation","Allow bounded dynamic delegation"),("git_worktrees","Isolate command agents in Git worktrees")]{let mut enabled=draft[key].as_bool().unwrap_or(false);ui.checkbox(&mut enabled,label);draft[key]=json!(enabled);}
                                         if ui.button("Apply controls to editor").clicked(){self.config=serde_json::to_string_pretty(draft).unwrap_or_default();}
                                     });
                                 }

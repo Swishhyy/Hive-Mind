@@ -85,7 +85,10 @@ pub async fn execute(config:&Config,run:&mut Run,path:&Path,cwd:&Path)->Result<(
                 prompt.push_str(&format!("\nIf additional agents are necessary, return ONLY a JSON object with summary (string) and delegate (array of objects with agent and objective). Otherwise return normal text. Available agents: {}. Do not delegate the same task or repeat your objective.",assistant.members.join(", ")));
             }
             let dir=if is_command && config.git_worktrees {
-                let w=crate::workspace::prepare(cwd,&run.id,&spec.id)?;
+                let w=match crate::workspace::prepare(cwd,&run.id,&spec.id){
+                    Ok(w)=>w,
+                    Err(e)=>{run.tasks[i].status=Status::Failed;run.tasks[i].output=Some(format!("Workspace setup failed: {e}"));save(path,run)?;continue;}
+                };
                 for dep in &spec.depends_on{
                     if let Some(prior)=run.tasks.iter().find(|t|&t.spec.id==dep).and_then(|t|t.workspace.as_deref()){
                         prompt.push_str(&format!("\nDependency worktree (read-only reference): {prior}. Its changes are not automatically merged. Inspect its artifacts if needed; do not modify it."));
@@ -118,7 +121,10 @@ pub async fn execute(config:&Config,run:&mut Run,path:&Path,cwd:&Path)->Result<(
             }
             eprintln!("{}: {:?}",run.tasks[i].spec.id,run.tasks[i].status);
             save(path,run)?;
-        } else {break;}
+        } else {
+            if run.tasks.iter().any(|t|t.status==Status::Pending) && run.tasks.iter().any(|t|t.status==Status::Failed){continue;}
+            break;
+        }
     }
     memory::archive(&config.vault,run)?;
     if run.tasks.iter().any(|t|t.status!=Status::Complete) {bail!("Run incomplete; inspect the checkpoint");}

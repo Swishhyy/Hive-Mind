@@ -54,7 +54,7 @@ fn audit(p:&Project,user:&Identity,event:&str){
     }
 }
 #[derive(Deserialize)]
-struct Objective{assistant:String,objective:String}
+struct Objective{assistant:String,objective:String,#[serde(default)] execute:bool}
 async fn health()->Json<Value>{Json(json!({"status":"ok","api":1}))}
 async fn list_projects(State(a):State<App>,h:HeaderMap)->Reply{
     let u=auth(&a,&h)?;
@@ -109,12 +109,20 @@ async fn chat(State(a):State<App>,h:HeaderMap,Path(id):Path<String>,Json(req):Js
 }
 async fn plan(State(a):State<App>,h:HeaderMap,Path(id):Path<String>,Json(req):Json<Objective>)->Reply{
     let(u,p)=access(&a,&h,&id,true,false)?;
-    let _guard=p.gate.try_lock().map_err(|_|err(StatusCode::CONFLICT,Code::Task,"Project busy"))?;
-    let _slot=a.slots.try_acquire().map_err(|_|err(StatusCode::CONFLICT,Code::Task,"Server capacity reached"))?;
+    let guard=p.gate.clone().try_lock_owned().map_err(|_|err(StatusCode::CONFLICT,Code::Task,"Project busy"))?;
+    let slot=a.slots.clone().try_acquire_owned().map_err(|_|err(StatusCode::CONFLICT,Code::Task,"Server capacity reached"))?;
     let c=config(&p).map_err(task_error)?;restrict(&u,&c)?;
-    let r=scheduler::plan(&c,&req.assistant,req.objective,&p.root).await.map_err(task_error)?;
+    if req.execute{c.autonomy.run(false).map_err(task_error)?;}
+    let mut r=scheduler::plan(&c,&req.assistant,req.objective,&p.root).await.map_err(task_error)?;
     scheduler::save(&checkpoint(&p.root,&r.id).map_err(task_error)?,&r).map_err(task_error)?;
-    audit(&p,&u,&format!("plan {}",r.id));Ok(Json(json!(r)))
+    audit(&p,&u,&format!("plan {}",r.id));
+    let response=json!(r);
+    if req.execute{
+        let path=checkpoint(&p.root,&r.id).map_err(task_error)?;
+        audit(&p,&u,&format!("auto_execute {}",r.id));
+        tokio::spawn(async move{let(_guard,_slot)=(guard,slot);if let Err(e)=scheduler::execute(&c,&mut r,&path,&p.root).await{errors::record(&p.root,Code::Task,&format!("{e:#}"));}});
+    }
+    Ok(Json(response))
 }
 async fn runs(State(a):State<App>,h:HeaderMap,Path(id):Path<String>)->Reply{
     let(_,p)=access(&a,&h,&id,false,false)?;
