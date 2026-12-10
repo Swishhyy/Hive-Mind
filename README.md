@@ -16,7 +16,9 @@ Ollama is the easiest way to get started. OpenAI-compatible APIs and official CL
 
 Multi-account collaboration, interactive prompt refinement, and automatic vault organization are still in development.
 
-## Startup flags
+## How to use
+
+### Startup flags
 
 - `--server`
   - Run the server / API for clients to connect to.
@@ -24,3 +26,7 @@ Multi-account collaboration, interactive prompt refinement, and automatic vault 
   - Run the GUI without a local API; requires a server connection.
 - No flag
   - Run both the GUI and API locally.
+
+## License
+
+[Apache License 2.0](LICENSE)
