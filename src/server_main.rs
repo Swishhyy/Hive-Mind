@@ -130,13 +130,108 @@ async fn chat_history(State(a):State<App>,h:HeaderMap,Path((id,key)):Path<(Strin
     Ok(Json(json!({"assistant":assistant,"thread":thread,"turns":turns})))
 }
 
+const STARTER_SKILLS: &[(&str, &str, &str)] = &[
+    ("feature-planning", "Feature planning", "Turn the request into acceptance criteria. Identify dependencies and unknowns. Propose a small sequence of deliverable steps and a verification plan."),
+    ("code-review", "Code review", "Review for correctness, regressions, and missing tests. Prioritize findings by impact and cite the relevant file and line when available. Distinguish observed bugs from hypotheses."),
+    ("debugging", "Debugging", "Summarize the symptoms and expected behavior. Trace the relevant code path, isolate the likely cause, and propose a minimal fix with a reproducible verification step. State what you verified."),
+    ("research", "Research and synthesis", "Identify the question and constraints. Prefer primary sources when tools are available. Separate sourced facts from assumptions and include links for claims you verify."),
+    ("documentation", "Documentation", "Write for the intended reader. Cover prerequisites, the shortest working example, and common failures. Verify commands and avoid claiming support for untested features."),
+    ("qa-checklist", "QA checklist", "Turn acceptance criteria into test cases with expected results. Cover the normal path, edge cases, and failure recovery. Report what was actually run and what remains untested."),
+    ("project-handoff", "Project handoff", "Summarize decisions, changed files, verification, open issues, and the next concrete step. Keep facts separate from plans so another person or agent can resume."),
+];
+const MAX_SKILL_BYTES: usize = 256_000;
+
+fn skill_path(root: &FsPath, name: &str) -> Result<PathBuf> {
+    if !valid_id(name) { bail!("Use letters, digits, hyphens, or underscores for the skill ID"); }
+    Ok(root.join("skills").join(name).join("SKILL.md"))
+}
+
 fn selected_skill(root: &FsPath, name: &str, budget: usize) -> Result<String> {
-    if !valid_id(name) { bail!("Invalid skill name"); }
-    let path=root.join("skills").join(name).join("SKILL.md").canonicalize()?;
-    if !path.starts_with(root.canonicalize()?) || fs::metadata(&path)?.len()>256_000 {
-        bail!("Skill must be inside the project and at most 256 KB");
+    let path = skill_path(root, name)?;
+    match fs::symlink_metadata(&path) {
+        Ok(meta) => {
+            if !meta.is_file() || meta.len() > MAX_SKILL_BYTES as u64
+                || !path.canonicalize()?.starts_with(root.canonicalize()?)
+            {
+                bail!("Skill must be a project Markdown file of at most 256 KB");
+            }
+            Ok(memory::truncate(&fs::read_to_string(path)?, budget))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let (_, title, body) = STARTER_SKILLS.iter().find(|(id, _, _)| *id == name)
+                .context("Skill not found")?;
+            Ok(memory::truncate(&format!("---\nname: {name}\ndescription: {title}\n---\n\n# {title}\n\n{body}\n"), budget))
+        }
+        Err(error) => Err(error.into()),
     }
-    Ok(memory::truncate(&fs::read_to_string(path)?,budget))
+}
+
+async fn list_skills(State(a): State<App>, h: HeaderMap, Path(id): Path<String>) -> Reply {
+    let (_, project) = access(&a, &h, &id, false, false)?;
+    let mut skills: BTreeMap<String, Value> = STARTER_SKILLS.iter().map(|(id, title, _)| {
+        (id.to_string(), json!({"id": id, "title": title, "built_in": true}))
+    }).collect();
+    let folder = project.root.join("skills");
+    if let Ok(entries) = fs::read_dir(folder) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if selected_skill(&project.root, &name, 0).is_ok()
+                && entry.path().join("SKILL.md").is_file()
+            {
+                skills.insert(name.clone(), json!({"id": name, "title": name, "built_in": false}));
+            }
+        }
+    }
+    Ok(Json(json!({"skills": skills.into_values().collect::<Vec<_>>()})))
+}
+
+async fn get_skill(State(a): State<App>, h: HeaderMap, Path((id, name)): Path<(String, String)>) -> Reply {
+    let (_, project) = access(&a, &h, &id, false, false)?;
+    let body = selected_skill(&project.root, &name, MAX_SKILL_BYTES).map_err(task_error)?;
+    Ok(Json(json!({"id": name, "body": body})))
+}
+
+#[derive(Deserialize)]
+struct SkillBody { body: String }
+
+fn write_skill(root: &FsPath, name: &str, body: &str) -> Result<()> {
+    if body.trim().is_empty() || body.len() > MAX_SKILL_BYTES {
+        bail!("Skill must contain Markdown and be at most 256 KB");
+    }
+    let path = skill_path(root, name)?;
+    let parent = path.parent().context("Missing skill directory")?;
+    let canonical_root = root.canonicalize()?;
+    let mut folder = canonical_root.clone();
+    for component in ["skills", name] {
+        folder.push(component);
+        match fs::create_dir(&folder) {
+            Ok(()) => {},
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {},
+            Err(error) => return Err(error.into()),
+        }
+        if !fs::symlink_metadata(&folder)?.is_dir() || !folder.canonicalize()?.starts_with(&canonical_root) {
+            bail!("Skill directory must be inside the project and cannot be redirected");
+        }
+    }
+    if let Ok(meta) = fs::symlink_metadata(&path) {
+        if !meta.is_file() { bail!("Skill path must be a regular file"); }
+    }
+    let tmp = parent.join(format!(".{}.tmp", uuid::Uuid::new_v4()));
+    fs::write(&tmp, body)?;
+    if let Err(error) = fs::rename(&tmp, &path) {
+        let _ = fs::remove_file(tmp);
+        return Err(error.into());
+    }
+    Ok(())
+}
+
+async fn put_skill(State(a): State<App>, h: HeaderMap, Path((id, name)): Path<(String, String)>,
+    Json(req): Json<SkillBody>) -> Reply {
+    let (user, project) = access(&a, &h, &id, true, true)?;
+    let _guard = project.gate.try_lock().map_err(|_|err(StatusCode::CONFLICT,Code::Task,"Project busy"))?;
+    write_skill(&project.root, &name, &req.body).map_err(task_error)?;
+    audit(&project, &user, &format!("skill_saved {name}"));
+    Ok(Json(json!({"id": name, "saved": true})))
 }
 
 async fn chat(State(a):State<App>,h:HeaderMap,Path(id):Path<String>,Json(req):Json<Objective>)->Reply{
@@ -290,6 +385,8 @@ pub async fn main()->Result<()>{
         .route("/v1/projects/{id}/config",get(get_config).put(put_config))
         .route("/v1/projects/{id}/chat",post(chat))
         .route("/v1/projects/{id}/chats",get(chats))
+        .route("/v1/projects/{id}/skills",get(list_skills))
+        .route("/v1/projects/{id}/skills/{name}",get(get_skill).put(put_skill))
         .route("/v1/projects/{id}/chats/{key}",get(chat_history))
         .route("/v1/projects/{id}/providers/test",post(provider_test))
         .route("/v1/projects/{id}/providers/models",post(provider_models))
@@ -319,6 +416,18 @@ mod tests {
         assert!(access(&a,&h,"beta",false,false).is_err());
         assert!(auth(&a,&HeaderMap::new()).is_err());
     }
+    #[test]
+    fn project_skill_can_customize_a_starter() {
+        let root = std::env::temp_dir().join(format!("hive-skills-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        assert!(selected_skill(&root, "code-review", 500).unwrap().contains("Code review"));
+        write_skill(&root, "code-review", "# Custom review").unwrap();
+        write_skill(&root, "code-review", "# Updated review").unwrap();
+        assert_eq!(selected_skill(&root, "code-review", 500).unwrap(), "# Updated review");
+        assert!(write_skill(&root, "../outside", "ignored").is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn rejects_unsafe_project_ids(){assert!(!valid_id("../other"));assert!(valid_id("roblox-01"));}
 }
