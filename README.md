@@ -53,3 +53,9 @@ cargo run -- mcp-call my-server my-tool '{"example":true}' --approve
 ```
 
 Tool discovery scans PATH without executing binaries. MCP servers are individually configured and tools are allowlisted. See [comfort settings and tools](docs/tools.md).
+
+## Launch scripts
+
+On Windows: `run.bat`. On Linux/macOS: `./run.sh`.
+
+Both scripts initialize the default configuration on first launch without arguments, then display available commands. Pass any CLI arguments directly, for example `./run.sh assistants` or `run.bat chat general "Hello"`. Rust and Cargo must already be installed.
