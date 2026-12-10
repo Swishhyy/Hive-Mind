@@ -34,3 +34,22 @@ The command adapter is not a sandbox. Only configure executable adapters you tru
 - [Configuration example](examples/hive.json)
 
 Licensed under Apache-2.0.
+
+## Orchestrator backends and comfort settings
+
+Ollama is the recommended default. BionicGPT and other OpenAI-compatible inference services can be configured as any agent, including an assistant's coordinator:
+
+```json
+{"kind":"open_ai_compatible","endpoint":"http://localhost/v1","model":"your-model","api_key_env":"BIONIC_API_KEY"}
+```
+
+Enable `allow_external_api` in autonomy settings before using a compatible endpoint. Explicit API usage may incur fees. Never put credentials into the vault or configuration.
+
+```sh
+cargo run -- tools
+cargo run -- permissions
+cargo run -- mcp-list my-server --approve
+cargo run -- mcp-call my-server my-tool '{"example":true}' --approve
+```
+
+Tool discovery scans PATH without executing binaries. MCP servers are individually configured and tools are allowlisted. See [comfort settings and tools](docs/tools.md).

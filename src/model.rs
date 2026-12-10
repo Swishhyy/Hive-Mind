@@ -5,6 +5,7 @@ use std::{collections::BTreeMap, path::PathBuf};
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Provider {
     Ollama { endpoint: String, model: String },
+    OpenAiCompatible { endpoint: String, model: String, api_key_env: Option<String> },
     Command { program: String, args: Vec<String> },
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -23,6 +24,10 @@ pub struct Assistant {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     pub vault: PathBuf,
+    #[serde(default)]
+    pub autonomy: crate::policy::Policy,
+    #[serde(default)]
+    pub mcp_servers: BTreeMap<String, crate::mcp::Server>,
     pub agents: BTreeMap<String, Agent>,
     pub assistants: BTreeMap<String, Assistant>,
     pub max_parallel: usize,

@@ -8,24 +8,58 @@
     "manager": {
       "role": "Project manager",
       "rules": "Plan bounded objectives. Prefer concise messages. Never invent completed work.",
-      "provider": {"kind":"ollama","endpoint":"http://127.0.0.1:11434","model":"qwen2.5:7b"},
+      "provider": {
+        "kind": "ollama",
+        "endpoint": "http://127.0.0.1:11434",
+        "model": "qwen2.5:7b"
+      },
       "concurrency": 1
     },
     "researcher": {
       "role": "Research and analysis",
       "rules": "Distinguish evidence from speculation. Report concise findings.",
-      "provider": {"kind":"ollama","endpoint":"http://127.0.0.1:11434","model":"qwen2.5:7b"},
+      "provider": {
+        "kind": "ollama",
+        "endpoint": "http://127.0.0.1:11434",
+        "model": "qwen2.5:7b"
+      },
       "concurrency": 2
     },
     "reviewer": {
       "role": "Independent reviewer",
       "rules": "Identify errors and missing verification. Do not assert tests passed without evidence.",
-      "provider": {"kind":"ollama","endpoint":"http://127.0.0.1:11434","model":"qwen2.5:7b"},
+      "provider": {
+        "kind": "ollama",
+        "endpoint": "http://127.0.0.1:11434",
+        "model": "qwen2.5:7b"
+      },
       "concurrency": 1
     }
   },
   "assistants": {
-    "general": {"rules":"Help the user directly.", "coordinator":"manager","members":["manager"]},
-    "team": {"rules":"Coordinate a team; preserve requirements and evidence.", "coordinator":"manager","members":["manager","researcher","reviewer"]}
-  }
+    "general": {
+      "rules": "Help the user directly.",
+      "coordinator": "manager",
+      "members": [
+        "manager"
+      ]
+    },
+    "team": {
+      "rules": "Coordinate a team; preserve requirements and evidence.",
+      "coordinator": "manager",
+      "members": [
+        "manager",
+        "researcher",
+        "reviewer"
+      ]
+    }
+  },
+  "autonomy": {
+    "mode": "cautious",
+    "allow_command_agents": false,
+    "allow_external_api": false,
+    "allow_mcp_servers": false,
+    "allow_mcp_calls": false
+  },
+  "mcp_servers": {}
 }

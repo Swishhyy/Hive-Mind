@@ -15,6 +15,25 @@ pub async fn invoke(provider: &Provider, prompt: &str, cwd: &Path, seconds: u64)
                 response["message"]["content"].as_str().map(str::to_owned)
                     .context("Missing Ollama message content")
             }
+            Provider::OpenAiCompatible { endpoint, model, api_key_env } => {
+                let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build()?;
+                let url = format!("{}/chat/completions", endpoint.trim_end_matches('/'));
+                let parsed = reqwest::Url::parse(&url)?;
+                if !parsed.username().is_empty() || parsed.password().is_some() { bail!("Do not embed credentials in endpoint URLs"); }
+                let mut request = client.post(parsed.clone()).json(&json!({
+                    "model":model,"stream":false,"messages":[{"role":"user","content":prompt}]
+                }));
+                if let Some(name) = api_key_env {
+                    if parsed.scheme() != "https" && !matches!(parsed.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")) {
+                        bail!("API credentials require HTTPS or loopback");
+                    }
+                    let key = std::env::var(name).context("Configured API credential is missing")?;
+                    request = request.bearer_auth(key);
+                }
+                let response: Value = request.send().await?.error_for_status()?.json().await?;
+                response["choices"][0]["message"]["content"].as_str().map(str::to_owned)
+                    .context("Missing compatible API message content")
+            }
             Provider::Command { program, args } => {
                 // Explicit user-owned adapter only. Never invoke a shell or extract tokens.
                 let mut child = Command::new(program).args(args).current_dir(cwd)
