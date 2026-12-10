@@ -14,7 +14,7 @@ error() {
 if ! command -v cargo >/dev/null 2>&1; then error HM-1001 "Rust/Cargo not found. Install from https://rustup.rs/."; exit 1; fi
 if [ "$#" -gt 0 ]; then exec cargo run --release --no-default-features --bin hive-mind -- "$@"; fi
 mkdir -p .hive
-if ! cargo build --release --bin hive-mind-gui >.hive/build.log 2>&1; then error HM-1001 "Build failed. See .hive/build.log."; exit 1; fi
+if ! cargo build --release --bin hive-mind-gui --bin hive-mind-server >.hive/build.log 2>&1; then error HM-1001 "Build failed. See .hive/build.log."; exit 1; fi
 target/release/hive-mind-gui
 result=$?
 if [ "$result" -ne 0 ]; then error HM-1001 "Application exited with code $result. See .hive/errors.log."; fi

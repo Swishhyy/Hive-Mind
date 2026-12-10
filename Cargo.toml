@@ -17,6 +17,7 @@ uuid = { version = "1", features = ["v4", "serde"] }
 eframe = { version = "0.31", optional = true, default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
 rfd = { version = "0.15", optional = true }
 axum = "0.8"
+fs2 = "0.4"
 
 [features]
 default = ["desktop"]
@@ -30,3 +31,7 @@ required-features = ["desktop"]
 [[bin]]
 name = "hive-mind-server"
 path = "src/server_main.rs"
+
+[[bin]]
+name = "hive-mind-api"
+path = "src/api_main.rs"

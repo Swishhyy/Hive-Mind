@@ -6,3 +6,4 @@ pub mod memory;
 pub mod provider;
 pub mod scheduler;
 pub mod errors;
+pub mod api;

@@ -26,3 +26,5 @@ rustc-ice-*.txt
 /.hive/
 /vault/
 /hive.json
+/server.json
+/projects/

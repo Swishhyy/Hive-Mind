@@ -3,3 +3,5 @@ target
 .hive
 vault
 hive.json
+server.json
+projects

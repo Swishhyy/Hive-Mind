@@ -1,0 +1,21 @@
+# API-first architecture
+
+Desktop clients communicate with the same authenticated HTTP service as remote clients. The desktop can start a sibling server executable on loopback with a generated token or connect to a remote HTTPS endpoint. The hive-mind-api binary is an API client; the existing hive-mind CLI remains a direct-engine debugging tool. Do not use it against a live server's data.
+
+The server reads server.json if present (see examples/server.json). User tokens come from environment variables; admin uses HIVE_API_TOKEN. Project roles are owner, developer and viewer. Only the server administrator can change executable/provider configuration or directly invoke MCP. The default project uses the server working directory; named projects use projects/<id>. Project locks serialize writes/execution in each project; a global semaphore bounds simultaneous project operations. This is logical separation, not an operating-system sandbox. Do not grant untrusted users access to projects with command-based agents or tools.
+
+All endpoints except GET /health require a bearer token. GET /v1/projects lists permitted projects. Below are relative to /v1/projects/{id}:
+
+- GET assistants
+- GET/PUT config (write: administrator)
+- POST chat: assistant, objective
+- GET runs; POST runs: assistant, objective
+- GET runs/{run}
+- POST runs/{run}/execute: explicit approval, background execution
+- POST memory/search: query
+- GET tools (owner)
+- POST mcp: server, optional tool, arguments, approved (administrator)
+
+For remote users configure TLS via a reverse proxy. Tokens are not persisted by the desktop yet. Local server lifecycle/reconnect, account management UI, distributed worker protocol remain unfinished. Multiple server processes must never use the same workspace concurrently.
+
+The server acquires an OS file lock so a second server cannot open the same workspace. Non-admin users cannot execute projects configured with command agents; those require additional isolation before sharing.

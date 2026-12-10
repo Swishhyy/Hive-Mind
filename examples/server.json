@@ -1,0 +1,10 @@
+{
+  "projects": ["default", "roblox", "homelab"],
+  "max_active_projects": 2,
+  "users": {
+    "developer": {
+      "token_env": "HIVE_DEVELOPER_TOKEN",
+      "projects": {"roblox": "developer", "homelab": "viewer"}
+    }
+  }
+}

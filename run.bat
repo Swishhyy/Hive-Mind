@@ -11,7 +11,7 @@ if not "%~1"=="" (
     cargo run --release --no-default-features --bin hive-mind -- %*
     exit /b
 )
-cargo build --release --bin hive-mind-gui >.hive\build.log 2>&1
+cargo build --release --bin hive-mind-gui --bin hive-mind-server >.hive\build.log 2>&1
 if errorlevel 1 (
     set "HIVE_ERROR=HM-1001: Build failed. See .hive/build.log."
     goto fail
