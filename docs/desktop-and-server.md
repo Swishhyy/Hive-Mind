@@ -28,3 +28,7 @@ Run: docker run --rm -p 127.0.0.1:8787:8787 -e HIVE_API_TOKEN -v hive-data:/data
 Configure inference endpoints in /data/hive.json. Container localhost is not the host; use an appropriate reachable Ollama endpoint or network service. Do not bake API credentials into images. The container intentionally ships no external agent binaries.
 
 The desktop currently supports chat, plans, execution and resume, assistant inspection, memory searches, tool discovery and approved MCP calls, and a JSON configuration editor. It is not yet a full production UI with live per-agent messaging, account setup, remote-server desktop client or automatic conflict resolution.
+
+## Automatic dependency checks
+
+Source launchers check Rust/Cargo and offer to install missing prerequisites with explicit yes/no confirmation. Windows uses winget for Rustup and Visual C++ Build Tools. Linux supports apt, dnf and pacman desktop development packages; macOS offers the Apple Command Line Tools installer. Git and Ollama are optional and may be declined if connecting to a remote server. Required installs declined or unsuccessful end with HM-1001 and diagnostic logs. No dependency is installed without confirmation. On unattended launches missing required dependencies fail instead of installing silently.
