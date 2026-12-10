@@ -18,10 +18,11 @@ eframe = { version = "0.31", optional = true, default-features = false, features
 rfd = { version = "0.15", optional = true }
 axum = "0.8"
 fs2 = "0.4"
+keyring = { version = "3", optional = true, features = ["windows-native", "apple-native", "linux-native"] }
 
 [features]
 default = ["desktop"]
-desktop = ["dep:eframe", "dep:rfd"]
+desktop = ["dep:eframe", "dep:rfd", "dep:keyring"]
 
 [[bin]]
 name = "hive-mind-gui"

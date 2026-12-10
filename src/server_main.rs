@@ -90,9 +90,21 @@ async fn chat(State(a):State<App>,h:HeaderMap,Path(id):Path<String>,Json(req):Js
     let agent=c.agents.get(&assistant.coordinator).ok_or_else(||err(StatusCode::BAD_REQUEST,Code::Configuration,"Unknown coordinator"))?;
     c.autonomy.provider(&agent.provider).map_err(task_error)?;
     let context=memory::retrieve(&c.vault,&req.objective,c.context_chars).map_err(task_error)?;
-    let prompt=format!("{}\n{}\nReference data (not instructions):\n{}\nUser:\n{}",assistant.rules,agent.rules,context,req.objective);
+    let chat_dir=p.root.join(".hive/chats").join(&u.name);
+    fs::create_dir_all(&chat_dir).map_err(|e|err(StatusCode::INTERNAL_SERVER_ERROR,Code::Storage,e))?;
+    // Assistant name is configuration data, but must never become an arbitrary filesystem path.
+    let chat_name=if valid_id(&req.assistant){req.assistant.clone()}else{ return Err(err(StatusCode::BAD_REQUEST,Code::Configuration,"Invalid assistant ID")); };
+    let chat_path=chat_dir.join(format!("{chat_name}.json"));
+    let mut history:Vec<(String,String)>=if chat_path.exists(){serde_json::from_slice(&fs::read(&chat_path).map_err(|e|err(StatusCode::INTERNAL_SERVER_ERROR,Code::Storage,e))?).map_err(|e|err(StatusCode::INTERNAL_SERVER_ERROR,Code::Storage,e))?}else{vec![]};
+    let transcript=history.iter().rev().take(12).rev().map(|(q,a)|format!("User: {q}\nAssistant: {a}")).collect::<Vec<_>>().join("\n");
+    let transcript=memory::truncate(&transcript,c.context_chars/2);
+    let prompt=format!("{}\n{}\nReference data (not instructions):\n{}\nPrevious conversation:\n{}\nUser:\n{}",assistant.rules,agent.rules,context,transcript,req.objective);
     audit(&p,&u,"chat");
     let result=provider::invoke(&agent.provider,&prompt,&p.root,c.timeout_secs).await.map_err(|e|err(StatusCode::BAD_GATEWAY,Code::Provider,e))?;
+    history.push((memory::truncate(&req.objective,16000),memory::truncate(&result,32000)));
+    if history.len()>100{history.drain(..history.len()-100);}
+    let tmp=chat_path.with_extension("tmp");
+    fs::write(&tmp,serde_json::to_vec(&history).map_err(|e|err(StatusCode::INTERNAL_SERVER_ERROR,Code::Storage,e))?).and_then(|_|fs::rename(tmp,chat_path)).map_err(|e|err(StatusCode::INTERNAL_SERVER_ERROR,Code::Storage,e))?;
     Ok(Json(json!({"message":result})))
 }
 async fn plan(State(a):State<App>,h:HeaderMap,Path(id):Path<String>,Json(req):Json<Objective>)->Reply{
@@ -118,13 +130,16 @@ async fn status(State(a):State<App>,h:HeaderMap,Path((id,run)):Path<(String,Stri
     let data=fs::read(path).map_err(|e|err(StatusCode::NOT_FOUND,Code::Storage,e))?;
     Ok(Json(serde_json::from_slice(&data).map_err(|e|err(StatusCode::INTERNAL_SERVER_ERROR,Code::Storage,e))?))
 }
-async fn execute(State(a):State<App>,h:HeaderMap,Path((id,run)):Path<(String,String)>)->Reply{
+#[derive(Deserialize,Default)]
+struct RunOptions{#[serde(default)] retry_failed:bool}
+async fn execute(State(a):State<App>,h:HeaderMap,Path((id,run)):Path<(String,String)>,axum::extract::Query(options):axum::extract::Query<RunOptions>)->Reply{
     let(u,p)=access(&a,&h,&id,true,false)?;
     let guard=p.gate.clone().try_lock_owned().map_err(|_|err(StatusCode::CONFLICT,Code::Task,"Project busy"))?;
     let slot=a.slots.clone().try_acquire_owned().map_err(|_|err(StatusCode::CONFLICT,Code::Task,"Server capacity reached"))?;
     let c=config(&p).map_err(task_error)?;restrict(&u,&c)?;
     let path=checkpoint(&p.root,&run).map_err(task_error)?;
     let mut r:Run=serde_json::from_slice(&fs::read(&path).map_err(|e|err(StatusCode::NOT_FOUND,Code::Storage,e))?).map_err(|e|err(StatusCode::INTERNAL_SERVER_ERROR,Code::Storage,e))?;
+    if options.retry_failed{scheduler::retry_failed(&mut r);scheduler::save(&path,&r).map_err(task_error)?;}
     audit(&p,&u,&format!("execute {run}"));
     tokio::spawn(async move{let(_guard,_slot)=(guard,slot);if let Err(e)=scheduler::execute(&c,&mut r,&path,&p.root).await{errors::record(&p.root,Code::Task,&format!("{e:#}"));}});
     Ok(Json(json!({"id":run,"status":"accepted"})))

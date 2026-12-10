@@ -41,6 +41,11 @@ pub async fn plan(config: &Config, name: &str, objective: String, cwd: &Path) ->
     validate(&specs,assistant,config)?;
     Ok(Run{id:uuid::Uuid::new_v4().to_string(),assistant:name.to_owned(),objective,tasks:specs.into_iter().map(|spec|Task{spec,status:Status::Pending,output:None}).collect()})
 }
+pub fn retry_failed(run:&mut Run){
+    for task in &mut run.tasks{
+        if matches!(task.status,Status::Failed|Status::Blocked){task.status=Status::Pending;task.output=None;}
+    }
+}
 pub async fn execute(config:&Config,run:&mut Run,path:&Path,cwd:&Path)->Result<()> {
     let assistant=config.assistants.get(&run.assistant).context("Unknown assistant")?;
     validate(&run.tasks.iter().map(|t|t.spec.clone()).collect::<Vec<_>>(),assistant,config)?;

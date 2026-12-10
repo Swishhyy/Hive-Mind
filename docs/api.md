@@ -19,3 +19,11 @@ All endpoints except GET /health require a bearer token. GET /v1/projects lists 
 For remote users configure TLS via a reverse proxy. Tokens are not persisted by the desktop yet. Local server lifecycle/reconnect, account management UI, distributed worker protocol remain unfinished. Multiple server processes must never use the same workspace concurrently.
 
 The server acquires an OS file lock so a second server cannot open the same workspace. Non-admin users cannot execute projects configured with command agents; those require additional isolation before sharing.
+
+## Beta testing
+
+The desktop can remember a local connection through the OS keyring, where available. If unavailable, manually copy the connection details. Local processes remain active when the GUI closes. For a stale saved connection, use Start new local session after confirming the old server is stopped. The server log is .hive/server.log.
+
+The objectives screen automatically polls run progress after execution starts. Failed/blocked tasks may be retried using POST runs/{run}/execute?retry_failed=true; successful tasks are retained. Chat now persists a bounded per-user, per-assistant history in the project. It is not shared with other users.
+
+The manually triggered Beta build GitHub Actions workflow compiles and tests Windows/Linux builds and uploads binaries. It is not automatically scheduled. Run cargo test --all-targets locally to test with the mock inference endpoint.

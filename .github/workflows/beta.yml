@@ -1,0 +1,26 @@
+name: Beta build
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libx11-dev libxi-dev libxcursor-dev libxrandr-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev libdbus-1-dev
+      - run: cargo test --all-targets
+      - run: cargo build --release --bins
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hive-mind-beta-${{ matrix.os }}
+          path: |
+            target/release/hive-mind-gui*
+            target/release/hive-mind-server*
+            target/release/hive-mind-api*
