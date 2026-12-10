@@ -246,6 +246,67 @@ impl App{
             .stderr(log.try_clone()?).stdout(log).spawn()?;
         Ok(())
     }
+    fn ai_connectors(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, busy: bool) {
+        ui.heading("AI Connectors");
+        ui.label("Install and sign in as the OS user running Hive-Mind's server. For a remote workspace, do this on the server.");
+        ui.label("The official tools manage their own sign-in. Hive-Mind runs them to send prompts and read replies.");
+
+        let connectors = [
+            ("Claude Code", "claude", 3, "claude auth login", "claude auth status",
+             "https://code.claude.com/docs/en/overview",
+             "Use your own Claude account. Check the authentication method before testing if an API key is also configured."),
+            ("ChatGPT via Codex", "codex", 2, "codex login", "codex login status",
+             "https://developers.openai.com/codex/cli",
+             "Sign in with your own ChatGPT account through the Codex CLI."),
+            ("Grok Build", "grok", 4, "grok login", "",
+             "https://docs.grok.com/build/overview",
+             "On a remote host, you can also use grok login --device-auth."),
+            ("Gemini API", "gemini", 1, "", "",
+             "https://aistudio.google.com/apikey",
+             "Create an API key and set GEMINI_API_KEY in the server's environment before starting it. Enter a Gemini model ID in the provider form."),
+        ];
+
+        for (name, id, kind, login, status, docs, description) in connectors {
+            ui.group(|ui| {
+                ui.strong(name);
+                ui.label(description);
+                ui.hyperlink_to(if login.is_empty() { "Open Google AI Studio" } else { "Official setup guide" }, docs);
+                for command in [login, status].into_iter().filter(|command| !command.is_empty()) {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.monospace(command);
+                        if ui.button("Copy command").clicked() {
+                            ctx.copy_text(command.to_owned());
+                        }
+                    });
+                }
+                if ui.add_enabled(!busy && !self.project.is_empty(), egui::Button::new("Set up in Hive-Mind")).clicked() {
+                    self.provider_kind = kind;
+                    self.provider_id = id.into();
+                    self.provider_role = format!("{name} assistant");
+                    self.provider_rules = "Follow project instructions. Be concise.".into();
+                    self.provider_executable.clear();
+                    self.provider_models.clear();
+                    self.provider_model.clear();
+                    self.provider_slots = 1;
+                    self.provider_assistant = true;
+                    self.provider_enable = false;
+                    self.provider_endpoint = if kind == 1 {
+                        "https://generativelanguage.googleapis.com/v1beta/openai".into()
+                    } else {
+                        String::new()
+                    };
+                    self.provider_key = if kind == 1 { "GEMINI_API_KEY".into() } else { String::new() };
+                    self.output.clear();
+                    self.page = 7;
+                    self.start(ctx, "provider_config", Method::GET, self.path("config"), None);
+                }
+            });
+        }
+        if self.project.is_empty() {
+            ui.label("Connect a Hive-Mind workspace to save and test a provider.");
+        }
+    }
+
     fn mcp_controls(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.label("Configured MCP server");
         ui.text_edit_singleline(&mut self.server);
@@ -492,7 +553,7 @@ impl eframe::App for App{
                     ui.add_enabled_ui(!busy, |ui| {
                         ui.horizontal_wrapped(|ui| {
                             for (page, label) in [
-                                (0, "Connection"), (7, "AI Providers"), (3, "Assistants"),
+                                (0, "Connection"), (8, "AI Connectors"), (7, "AI Providers"), (3, "Assistants"),
                                 (4, "Memory"), (5, "Tools & MCP"), (6, "Project"),
                             ] {
                                 if ui.selectable_label(self.page == page, label).clicked() && self.page != page {
@@ -503,6 +564,10 @@ impl eframe::App for App{
                         });
                     });
                     ui.separator();
+                }
+                if self.page == 8 {
+                    self.ai_connectors(ui, ctx, busy);
+                    return;
                 }
                 #[cfg(windows)]
                 if self.page == 6 {
@@ -638,7 +703,7 @@ impl eframe::App for App{
                                 }
                                 if ui.button("Load").clicked(){self.start(ctx,"config",Method::GET,self.path("config"),None);}ui.add(egui::TextEdit::multiline(&mut self.config).code_editor().desired_width(f32::INFINITY).desired_rows(18));if ui.button("Save").clicked(){match serde_json::from_str::<Value>(&self.config){Ok(v)=>self.start(ctx,"saved",Method::PUT,self.path("config"),Some(v)),Err(e)=>self.report(e)}}}
                             7=>{
-                                ui.heading("Connect AI providers");
+                                ui.heading("Configure an AI provider");
                                 ui.label("Models run on the Hive-Mind server, not necessarily on this desktop.");
                                 if ui.button("Load project settings").clicked(){self.start(ctx,"provider_config",Method::GET,self.path("config"),None);}
                                 if self.draft.is_none(){ui.label("Load project settings (server administrator required).");}
@@ -661,7 +726,7 @@ impl eframe::App for App{
                                     ui.add(egui::Slider::new(&mut self.provider_slots,1..=8).text("Concurrency"));
                                     ui.checkbox(&mut self.provider_assistant,"Create a standalone assistant for this agent");
                                     if self.provider_kind>0{ui.checkbox(&mut self.provider_enable,if self.provider_kind==1{"Authorize compatible API usage (may incur fees)"}else{"Authorize command agents (native tools may execute commands)"});}
-                                    if ui.button("Save provider").clicked(){
+                                    if ui.add_enabled(self.provider_kind > 1 || !self.provider_model.trim().is_empty(), egui::Button::new("Save provider")).clicked(){
                                         let id=self.provider_id.trim().to_string();
                                         if id.is_empty()||id.len()>64||!id.chars().all(|c|c.is_ascii_alphanumeric()||c=='_'||c=='-'){self.report("Invalid agent ID");}
                                         else{
