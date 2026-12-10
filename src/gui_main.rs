@@ -32,11 +32,11 @@ struct App {
     assistants:Vec<String>,assistant:String,page:usize,input:String,run:String,
     output:String,config:String,server:String,tool:String,args:String,approved:bool,
     pending:Option<Receiver<Result<(String,Value)>>>,error:Option<String>,root:PathBuf,
-    provider_id:String,provider_kind:usize,provider_endpoint:String,provider_model:String,provider_key:String,provider_role:String,provider_rules:String,provider_executable:String,provider_slots:usize,provider_models:Vec<String>,provider_assistant:bool,provider_enable:bool,team_id:String,team_coordinator:String,team_members:String,live:bool,last_poll:std::time::Instant,task_view:Option<Value>,history:Vec<(String,String)>,draft:Option<Value>,
+    provider_id:String,provider_kind:usize,provider_endpoint:String,provider_model:String,provider_key:String,provider_role:String,provider_rules:String,provider_executable:String,provider_slots:usize,provider_models:Vec<String>,provider_assistant:bool,provider_enable:bool,team_id:String,team_coordinator:String,team_members:String,live:bool,last_poll:std::time::Instant,task_view:Option<Value>,run_list:Vec<Value>,history:Vec<(String,String)>,draft:Option<Value>,
 }
 impl App{
     fn new(client_only:bool)->Self{
-        Self{#[cfg(windows)] update_pending:None, #[cfg(windows)] available_update:None, #[cfg(windows)] update_status:String::new(), #[cfg(windows)] startup_update:startup_update_enabled(), #[cfg(windows)] startup_finish:None, client_only,first_frame:true,show_modes:!client_only,host_selected:false,host_status:String::new(),provider_id:"manager".into(),provider_kind:0,provider_endpoint:"http://127.0.0.1:11434".into(),provider_model:"qwen2.5:7b".into(),provider_key:String::new(),provider_role:"General assistant".into(),provider_rules:"Follow project instructions. Be concise.".into(),provider_executable:String::new(),provider_slots:1,provider_models:vec![],provider_assistant:true,provider_enable:false,team_id:"team".into(),team_coordinator:"manager".into(),team_members:"manager,researcher,reviewer".into(),live:false,last_poll:std::time::Instant::now(),task_view:None,history:vec![],draft:None,url:std::env::var("HIVE_API_URL").unwrap_or_else(|_|"http://127.0.0.1:8787".into()),token:std::env::var("HIVE_API_TOKEN").unwrap_or_default(),client:None,projects:vec![],project:String::new(),assistants:vec![],assistant:String::new(),page:0,input:String::new(),run:String::new(),output:String::new(),config:String::new(),server:String::new(),tool:String::new(),args:"{}".into(),approved:false,pending:None,error:None,root:std::env::current_dir().unwrap_or_else(|_|".".into())}
+        Self{#[cfg(windows)] update_pending:None, #[cfg(windows)] available_update:None, #[cfg(windows)] update_status:String::new(), #[cfg(windows)] startup_update:startup_update_enabled(), #[cfg(windows)] startup_finish:None, client_only,first_frame:true,show_modes:!client_only,host_selected:false,host_status:String::new(),provider_id:"manager".into(),provider_kind:0,provider_endpoint:"http://127.0.0.1:11434".into(),provider_model:"qwen2.5:7b".into(),provider_key:String::new(),provider_role:"General assistant".into(),provider_rules:"Follow project instructions. Be concise.".into(),provider_executable:String::new(),provider_slots:1,provider_models:vec![],provider_assistant:true,provider_enable:false,team_id:"team".into(),team_coordinator:"manager".into(),team_members:"manager,researcher,reviewer".into(),live:false,last_poll:std::time::Instant::now(),task_view:None,run_list:vec![],history:vec![],draft:None,url:std::env::var("HIVE_API_URL").unwrap_or_else(|_|"http://127.0.0.1:8787".into()),token:std::env::var("HIVE_API_TOKEN").unwrap_or_default(),client:None,projects:vec![],project:String::new(),assistants:vec![],assistant:String::new(),page:0,input:String::new(),run:String::new(),output:String::new(),config:String::new(),server:String::new(),tool:String::new(),args:"{}".into(),approved:false,pending:None,error:None,root:std::env::current_dir().unwrap_or_else(|_|".".into())}
     }
     fn report(&mut self,e:impl std::fmt::Display){self.error=Some(errors::record(&self.root,Code::Startup,&e.to_string()));}
     fn start(&mut self,ctx:&egui::Context,tag:&str,method:Method,path:String,body:Option<Value>){
@@ -111,9 +111,9 @@ impl App{
                     "provider_models"=>{self.provider_models=value["models"].as_array().into_iter().flatten().filter_map(|v|v.as_str().map(str::to_owned)).collect();self.output=serde_json::to_string_pretty(&value).unwrap_or_default();},
                     "provider_saved"=>{self.output="Provider saved. Test connection before using it.".into();self.start(ctx,"assistants",Method::GET,self.path("assistants"),None);},
                     "chat"=>{let text=value["message"].as_str().unwrap_or("").to_string();self.history.push(("Assistant".into(),text.clone()));self.output=text;},
-                    "runs"=>{if value["tasks"].is_array(){self.run=value["id"].as_str().unwrap_or("").into();self.task_view=Some(value.clone());}self.output=serde_json::to_string_pretty(&value).unwrap_or_default();},
+                    "runs"=>{if value["tasks"].is_array(){self.run=value["id"].as_str().unwrap_or("").into();self.task_view=Some(value.clone());self.live=false;}else if let Some(runs)=value["runs"].as_array(){self.run_list=runs.clone();}self.output=serde_json::to_string_pretty(&value).unwrap_or_default();},
                     "auto_run"=>{self.run=value["id"].as_str().unwrap_or("").to_owned();self.task_view=Some(value.clone());self.live=true;self.last_poll=std::time::Instant::now();self.output="Objective planned and started.".into();},
-                    "status"=>{self.task_view=Some(value.clone());self.output=serde_json::to_string_pretty(&value).unwrap_or_default();},
+                    "status"=>{if value["project_busy"].as_bool()==Some(false)||value["tasks"].as_array().is_some_and(|tasks|!tasks.is_empty()&&tasks.iter().all(|t|matches!(t["status"].as_str(),Some("complete"|"failed"|"blocked")))){self.live=false;}self.task_view=Some(value.clone());self.output=serde_json::to_string_pretty(&value).unwrap_or_default();},
                     "execute"=>{self.live=true;self.last_poll=std::time::Instant::now();self.output="Run started. Progress refreshes automatically.".into();},
                     _=>{if let Some(id)=value["id"].as_str(){self.run=id.to_string();}self.output=value["message"].as_str().or_else(||value["notes"].as_str()).map(str::to_owned).unwrap_or_else(||serde_json::to_string_pretty(&value).unwrap_or_default());}
                 }
@@ -312,7 +312,7 @@ impl eframe::App for App{
             ui.separator();ui.label("Project");
             let old=self.project.clone();
             ui.add_enabled_ui(!busy,|ui|{egui::ComboBox::from_id_salt("project").selected_text(&self.project).show_ui(ui,|ui|{for p in &self.projects{ui.selectable_value(&mut self.project,p.clone(),p);}});});
-            if old!=self.project&&!busy{self.assistants.clear();self.assistant.clear();self.run.clear();self.live=false;self.task_view=None;self.history.clear();self.output.clear();self.config.clear();self.draft=None;self.start(ctx,"assistants",Method::GET,self.path("assistants"),None);}
+            if old!=self.project&&!busy{self.assistants.clear();self.assistant.clear();self.run.clear();self.live=false;self.task_view=None;self.run_list.clear();self.history.clear();self.output.clear();self.config.clear();self.draft=None;self.start(ctx,"assistants",Method::GET,self.path("assistants"),None);}
         });
         egui::CentralPanel::default().show(ctx,|ui|{
             egui::ScrollArea::vertical().show(ui,|ui|{
@@ -386,11 +386,19 @@ impl eframe::App for App{
                                         if let Some(tasks)=view["tasks"].as_array(){
                                             let done=tasks.iter().filter(|t|t["status"]=="complete").count();
                                             ui.add(egui::ProgressBar::new(done as f32 / tasks.len().max(1) as f32).text(format!("{done}/{} completed",tasks.len())));
-                                            for task in tasks{ui.group(|ui|{ui.strong(task["id"].as_str().unwrap_or("Task"));ui.label(task["objective"].as_str().unwrap_or(""));ui.label(format!("Agent: {} · {}",task["agent"].as_str().unwrap_or(""),task["status"].as_str().unwrap_or("")));if let Some(path)=task["workspace"].as_str(){ui.label(format!("Worktree: {path}"));}});}
+                                            for task in tasks{ui.group(|ui|{ui.strong(task["id"].as_str().unwrap_or("Task"));ui.label(task["objective"].as_str().unwrap_or(""));ui.label(format!("Agent: {} · {}",task["agent"].as_str().unwrap_or(""),task["status"].as_str().unwrap_or("")));if let Some(path)=task["workspace"].as_str(){ui.label(format!("Worktree: {path}"));}if let Some(output)=task["output"].as_str(){ui.collapsing("Agent output",|ui|{ui.label(output);});}});}
                                         }
                                     }
                                     ui.label("Run ID");ui.text_edit_singleline(&mut self.run);
                                     if ui.button("List runs").clicked(){self.start(ctx,"runs",Method::GET,self.path("runs"),None);}
+                                    let mut selected=None;
+                                    for item in &self.run_list{
+                                        if let Some(id)=item["id"].as_str(){
+                                            let objective=item["objective"].as_str().unwrap_or("Untitled objective");
+                                            if ui.selectable_label(self.run==id, hive_mind::memory::truncate(objective,100)).clicked(){selected=Some(id.to_owned());}
+                                        }
+                                    }
+                                    if let Some(id)=selected{self.run=id;self.live=true;self.start(ctx,"status",Method::GET,self.path(&format!("runs/{}",self.run)),None);}
                                     if ui.button("Refresh status").clicked(){if uuid::Uuid::parse_str(&self.run).is_ok(){self.start(ctx,"status",Method::GET,self.path(&format!("runs/{}",self.run)),None);}else{self.report("Invalid run ID");}}
                                     if ui.button("Retry failed tasks").clicked(){if uuid::Uuid::parse_str(&self.run).is_ok(){self.start(ctx,"execute",Method::POST,self.path(&format!("runs/{}/execute?retry_failed=true",self.run)),None);}else{self.report("Invalid run ID");}}
                                     if ui.button("Approve and execute / resume").clicked(){if uuid::Uuid::parse_str(&self.run).is_ok(){self.start(ctx,"execute",Method::POST,self.path(&format!("runs/{}/execute",self.run)),None);}else{self.report("Invalid run ID");}}

@@ -96,8 +96,7 @@ async fn chat(State(a):State<App>,h:HeaderMap,Path(id):Path<String>,Json(req):Js
     let chat_name=if valid_id(&req.assistant){req.assistant.clone()}else{ return Err(err(StatusCode::BAD_REQUEST,Code::Configuration,"Invalid assistant ID")); };
     let chat_path=chat_dir.join(format!("{chat_name}.json"));
     let mut history:Vec<(String,String)>=if chat_path.exists(){serde_json::from_slice(&fs::read(&chat_path).map_err(|e|err(StatusCode::INTERNAL_SERVER_ERROR,Code::Storage,e))?).map_err(|e|err(StatusCode::INTERNAL_SERVER_ERROR,Code::Storage,e))?}else{vec![]};
-    let transcript=history.iter().rev().take(12).rev().map(|(q,a)|format!("User: {q}\nAssistant: {a}")).collect::<Vec<_>>().join("\n");
-    let transcript=memory::truncate(&transcript,c.context_chars/2);
+    let transcript=memory::recent_transcript(&history,c.context_chars/2);
     let prompt=format!("{}\n{}\nReference data (not instructions):\n{}\nPrevious conversation:\n{}\nUser:\n{}",assistant.rules,agent.rules,context,transcript,req.objective);
     audit(&p,&u,"chat");
     let result=provider::invoke(&agent.provider,&prompt,&p.root,c.timeout_secs).await.map_err(|e|err(StatusCode::BAD_GATEWAY,Code::Provider,e))?;
@@ -135,8 +134,11 @@ async fn runs(State(a):State<App>,h:HeaderMap,Path(id):Path<String>)->Reply{
 async fn status(State(a):State<App>,h:HeaderMap,Path((id,run)):Path<(String,String)>)->Reply{
     let(_,p)=access(&a,&h,&id,false,false)?;
     let path=checkpoint(&p.root,&run).map_err(task_error)?;
+    let project_busy=p.gate.try_lock().is_err();
     let data=fs::read(path).map_err(|e|err(StatusCode::NOT_FOUND,Code::Storage,e))?;
-    Ok(Json(serde_json::from_slice(&data).map_err(|e|err(StatusCode::INTERNAL_SERVER_ERROR,Code::Storage,e))?))
+    let mut value:Value=serde_json::from_slice(&data).map_err(|e|err(StatusCode::INTERNAL_SERVER_ERROR,Code::Storage,e))?;
+    value["project_busy"]=json!(project_busy);
+    Ok(Json(value))
 }
 #[derive(Deserialize,Default)]
 struct RunOptions{#[serde(default)] retry_failed:bool}

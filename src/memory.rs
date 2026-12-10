@@ -14,6 +14,20 @@ fn collect(root: &Path, files: &mut Vec<PathBuf>, depth: usize) -> Result<()> {
     Ok(())
 }
 pub fn truncate(s: &str, max: usize) -> String { s.chars().take(max).collect() }
+/// Keep recent turns first when allocating the context budget, then restore chronology.
+pub fn recent_transcript(history: &[(String,String)], budget: usize) -> String {
+    let mut turns=Vec::new();
+    let mut remaining=budget;
+    for (q,a) in history.iter().rev().take(12) {
+        if remaining==0 { break; }
+        let turn=format!("User: {q}\nAssistant: {a}\n");
+        let excerpt=truncate(&turn,remaining);
+        remaining-=excerpt.chars().count();
+        turns.push(excerpt);
+    }
+    turns.reverse();
+    turns.concat()
+}
 pub fn retrieve(root: &Path, query: &str, budget: usize) -> Result<String> {
     let mut files = Vec::new();
     collect(root, &mut files, 0)?;
@@ -62,6 +76,13 @@ pub fn archive(root: &Path, run: &crate::model::Run) -> Result<()> {
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn recent_turns_take_priority(){
+        let history=vec![("old".into(),"x".repeat(500)),("new question".into(),"new answer".into())];
+        let text=recent_transcript(&history,70);
+        assert!(text.contains("new answer"));
+        assert!(text.chars().count()<=70);
+    }
     #[test]
     fn unicode_budget(){assert_eq!(truncate("aé🐝z",3),"aé🐝");}
     #[test]
