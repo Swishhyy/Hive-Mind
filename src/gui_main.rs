@@ -106,7 +106,7 @@ impl App{
                 self.pending=None;
                 match tag.as_str(){
                     "projects"|"reconnect"=>{self.projects=value["projects"].as_array().into_iter().flatten().filter_map(|x|x.as_str().map(str::to_owned)).collect();self.project=self.projects.first().cloned().unwrap_or_default();if !self.project.is_empty(){self.start(ctx,"assistants",Method::GET,self.path("assistants"),None);}},
-                    "assistants"=>{self.assistants=value["assistants"].as_object().map(|o|o.keys().cloned().collect()).unwrap_or_default();self.assistant=self.assistants.first().cloned().unwrap_or_default();if self.page==0{self.page=1;}self.output=serde_json::to_string_pretty(&value).unwrap_or_default();},
+                    "assistants"=>{self.assistants=value["assistants"].as_object().map(|o|o.keys().cloned().collect()).unwrap_or_default();if !self.assistants.contains(&self.assistant){self.assistant=self.assistants.first().cloned().unwrap_or_default();}if self.page==0{self.page=1;}},
                     "provider_config"|"config"=>{self.config=serde_json::to_string_pretty(&value).unwrap_or_default();self.draft=Some(value);},
                     "provider_models"=>{self.provider_models=value["models"].as_array().into_iter().flatten().filter_map(|v|v.as_str().map(str::to_owned)).collect();self.output=serde_json::to_string_pretty(&value).unwrap_or_default();},
                     "provider_saved"=>{self.output="Provider saved. Test connection before using it.".into();self.start(ctx,"assistants",Method::GET,self.path("assistants"),None);},
@@ -308,14 +308,45 @@ impl eframe::App for App{
             ui.add_space(14.0);
             ui.strong("Workspace");
             ui.add_space(8.0);
-            for(i,n)in ["Connection","Chat","Objectives","Assistants","Memory","Tools & MCP","Settings","AI Providers"].iter().enumerate(){ui.selectable_value(&mut self.page,i,*n);}
+            let in_settings = !matches!(self.page, 1 | 2);
+            ui.add_enabled_ui(!busy, |ui| {
+                for (page, label) in [(1, "Chat"), (2, "Objectives")] {
+                    if ui.selectable_label(self.page == page, label).clicked() {
+                        self.page = page;
+                        self.output.clear();
+                    }
+                }
+            });
             ui.separator();ui.label("Project");
             let old=self.project.clone();
             ui.add_enabled_ui(!busy,|ui|{egui::ComboBox::from_id_salt("project").selected_text(&self.project).show_ui(ui,|ui|{for p in &self.projects{ui.selectable_value(&mut self.project,p.clone(),p);}});});
             if old!=self.project&&!busy{self.assistants.clear();self.assistant.clear();self.run.clear();self.live=false;self.task_view=None;self.run_list.clear();self.history.clear();self.output.clear();self.config.clear();self.draft=None;self.start(ctx,"assistants",Method::GET,self.path("assistants"),None);}
+            ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                if ui.add_enabled_ui(!busy, |ui| ui.selectable_label(in_settings, "Settings")).inner.clicked() && !in_settings {
+                    self.page = if self.project.is_empty() { 0 } else { 6 };
+                    self.output.clear();
+                }
+            });
         });
         egui::CentralPanel::default().show(ctx,|ui|{
             egui::ScrollArea::vertical().show(ui,|ui|{
+                if !matches!(self.page, 1 | 2) {
+                    ui.heading("Settings");
+                    ui.add_enabled_ui(!busy, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            for (page, label) in [
+                                (0, "Connection"), (7, "AI Providers"), (3, "Assistants"),
+                                (4, "Memory"), (5, "Tools & MCP"), (6, "Project"),
+                            ] {
+                                if ui.selectable_label(self.page == page, label).clicked() && self.page != page {
+                                    self.page = page;
+                                    self.output.clear();
+                                }
+                            }
+                        });
+                    });
+                    ui.separator();
+                }
                 #[cfg(windows)]
                 if self.page == 6 {
                     ui.group(|ui| {
@@ -368,6 +399,7 @@ impl eframe::App for App{
                             1|2=>{
                                 ui.heading(if self.page==1{"Assistant chat"}else{"Objectives"});
                                 egui::ComboBox::from_id_salt("assistant").selected_text(&self.assistant).show_ui(ui,|ui|{for a in &self.assistants{ui.selectable_value(&mut self.assistant,a.clone(),a);}});
+                                if self.page==1{for (who,text) in &self.history{ui.group(|ui|{ui.strong(who);ui.label(text);});}}
                                 egui::Frame::new()
                                     .fill(egui::Color32::from_rgb(32, 33, 47))
                                     .corner_radius(16)
@@ -377,11 +409,11 @@ impl eframe::App for App{
                                             .hint_text("What would you like to work on?")
                                             .frame(false).desired_width(f32::INFINITY).desired_rows(4));
                                     });
-                                if self.page==1{for (who,text) in &self.history{ui.group(|ui|{ui.strong(who);ui.label(text);});}}
-                                if ui.button(if self.page==1{"Send"}else{"Create plan"}).clicked(){let tail=if self.page==1{"chat"}else{"runs"};if self.page==1{self.history.push(("You".into(),self.input.clone()));}self.start(ctx,tail,Method::POST,self.path(tail),Some(json!({"assistant":self.assistant,"objective":self.input})));}
+                                if ui.add_enabled(!self.input.trim().is_empty() && !self.assistant.is_empty(), egui::Button::new(if self.page==1{"Send"}else{"Create plan"})).clicked(){let tail=if self.page==1{"chat"}else{"runs"};if self.page==1{self.history.push(("You".into(),self.input.clone()));}self.start(ctx,tail,Method::POST,self.path(tail),Some(json!({"assistant":self.assistant,"objective":self.input})));if self.page==1{self.input.clear();}}
                                 if self.page==2{
                                     if ui.button("Plan and run automatically").clicked(){self.start(ctx,"auto_run",Method::POST,self.path("runs"),Some(json!({"assistant":self.assistant,"objective":self.input,"execute":true})));}
                                     ui.checkbox(&mut self.live,"Live progress");
+                                    if self.live { ui.label("Watching run progress…"); }
                                     if let Some(view)=&self.task_view{
                                         if let Some(tasks)=view["tasks"].as_array(){
                                             let done=tasks.iter().filter(|t|t["status"]=="complete").count();
@@ -493,7 +525,11 @@ impl eframe::App for App{
                             _=>{}
                         }
                     });
-                    ui.separator();ui.heading("Output");ui.add(egui::TextEdit::multiline(&mut self.output).desired_width(f32::INFINITY).desired_rows(15).interactive(false));
+                    if !matches!(self.page, 1 | 2) && !self.output.is_empty() {
+                        ui.separator();
+                        ui.add(egui::TextEdit::multiline(&mut self.output)
+                            .desired_width(f32::INFINITY).interactive(false));
+                    }
                 }
             });
         });
