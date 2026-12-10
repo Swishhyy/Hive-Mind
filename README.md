@@ -18,13 +18,15 @@ Multi-account collaboration, interactive prompt refinement, and automatic vault 
 
 ## How to use
 
-### Startup flags
+Download and extract the beta archive for your platform from [GitHub Actions](https://github.com/Swishhyy/Hive-Mind/actions). Keep the GUI and server binaries in the same folder. On Windows, double-click `hive-mind-gui.exe` to run locally.
 
-- `--server`
+### Startup modes
+
+- `hive-mind-server`
   - Run the server / API for clients to connect to.
-- `--client`
+- `hive-mind-gui --client`
   - Run the GUI without a local API; requires a server connection.
-- No flag
+- `hive-mind-gui` with no flag
   - Run both the GUI and API locally.
 
 ## License

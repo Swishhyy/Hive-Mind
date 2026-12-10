@@ -52,7 +52,7 @@ impl App{
     fn spawn_local(&mut self,ctx:&egui::Context){
         let result=(||->Result<()>{
             let binary=std::env::current_exe()?.with_file_name(if cfg!(windows){"hive-mind-server.exe"}else{"hive-mind-server"});
-            if !binary.is_file(){bail!("Bundled server executable missing. Use run.bat or run.sh to build both binaries.");}
+            if !binary.is_file(){bail!("Bundled server executable missing. Keep the GUI and server binaries in the same folder.");}
             let root=self.root.clone();
             let token=format!("{}{}",uuid::Uuid::new_v4(),uuid::Uuid::new_v4());
             // An ephemeral port and token avoid interfering with another local server.
