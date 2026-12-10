@@ -17,7 +17,7 @@ pub fn truncate(s: &str, max: usize) -> String { s.chars().take(max).collect() }
 pub fn retrieve(root: &Path, query: &str, budget: usize) -> Result<String> {
     let mut files = Vec::new();
     collect(root, &mut files, 0)?;
-    let terms: Vec<_> = query.split(|c: char| !c.is_alphanumeric()).filter(|w| w.len()>2).map(str::to_lowercase).collect();
+    let terms: std::collections::BTreeSet<_> = query.split(|c: char| !c.is_alphanumeric()).filter(|w| w.len()>2).map(str::to_lowercase).collect();
     let mut notes = Vec::new();
     for path in files {
         if fs::metadata(&path)?.len() > 1_000_000 { continue; }
@@ -32,7 +32,19 @@ pub fn retrieve(root: &Path, query: &str, budget: usize) -> Result<String> {
     for (_, name, body) in notes {
         let remaining = budget.saturating_sub(result.chars().count());
         if remaining == 0 { break; }
-        result.push_str(&truncate(&format!("\n--- Source: {name} ---\n{body}\n"), remaining.min(4000)));
+        let header = format!("\n--- Source: {name} ---\n");
+        let limit = remaining.min(4000);
+        if header.chars().count() >= limit { continue; }
+        let available = limit - header.chars().count();
+        // Choose a relevant passage rather than always cutting off the beginning of a long note.
+        let lines: Vec<_> = body.lines().collect();
+        let best = lines.iter().enumerate().max_by_key(|(index, line)| {
+            let lower = line.to_lowercase();
+            (terms.iter().filter(|term| lower.contains(term.as_str())).count(), std::cmp::Reverse(*index))
+        }).map(|(i, _)| i).unwrap_or(0);
+        let passage = lines.iter().skip(best).copied().collect::<Vec<_>>().join("\n");
+        result.push_str(&header);
+        result.push_str(&truncate(&passage, available));
     }
     Ok(result)
 }
@@ -52,6 +64,16 @@ mod tests{
     use super::*;
     #[test]
     fn unicode_budget(){assert_eq!(truncate("aé🐝z",3),"aé🐝");}
+    #[test]
+    fn relevant_passage_after_long_intro(){
+        let root=std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("notes.md"),format!("{}\n\n\nImportant zebra detail", "irrelevant ".repeat(800))).unwrap();
+        let result=retrieve(&root,"zebra zebra",200).unwrap();
+        assert!(result.contains("Important zebra detail"));
+        assert!(result.chars().count()<=200);
+        fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn relevant_notes(){
         let root=std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());

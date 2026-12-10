@@ -5,11 +5,14 @@ use tokio::task::JoinSet;
 
 pub fn validate(specs: &[TaskSpec], assistant: &Assistant, config: &Config) -> Result<()> {
     if specs.is_empty() || specs.len()>config.max_tasks { bail!("Invalid task count"); }
+    if config.max_parallel == 0 { bail!("Maximum parallel tasks must be positive"); }
     let ids: HashSet<_> = specs.iter().map(|t| t.id.as_str()).collect();
     if ids.len()!=specs.len() { bail!("Duplicate task IDs"); }
     for t in specs {
+        if t.objective.trim().is_empty() { bail!("Task objective is empty"); }
         if t.id.is_empty() || t.id.len()>80 || !t.id.chars().all(|c| c.is_ascii_alphanumeric() || c=='-' || c=='_') { bail!("Invalid task ID"); }
         if !assistant.members.contains(&t.agent) || !config.agents.contains_key(&t.agent) { bail!("Unauthorized agent: {}",t.agent); }
+        if config.agents[&t.agent].concurrency == 0 { bail!("Agent concurrency must be positive: {}", t.agent); }
         if t.depends_on.iter().any(|d| !ids.contains(d.as_str())) { bail!("Unknown dependency"); }
     }
     let mut visited = HashSet::new();
@@ -64,6 +67,7 @@ pub async fn execute(config:&Config,run:&mut Run,path:&Path,cwd:&Path)->Result<(
             if !changed {break states;}
         };
         let ready:Vec<usize>=run.tasks.iter().enumerate().filter(|(_,t)|t.status==Status::Pending && t.spec.depends_on.iter().all(|d|states.get(d)==Some(&Status::Complete))).map(|(i,_)|i).collect();
+        let mut setup_failed = false;
         for i in ready {
             if jobs.len()>=config.max_parallel {break;}
             let spec=run.tasks[i].spec.clone();
@@ -87,7 +91,7 @@ pub async fn execute(config:&Config,run:&mut Run,path:&Path,cwd:&Path)->Result<(
             let dir=if is_command && config.git_worktrees {
                 let w=match crate::workspace::prepare(cwd,&run.id,&spec.id){
                     Ok(w)=>w,
-                    Err(e)=>{run.tasks[i].status=Status::Failed;run.tasks[i].output=Some(format!("Workspace setup failed: {e}"));save(path,run)?;continue;}
+                    Err(e)=>{setup_failed=true;run.tasks[i].status=Status::Failed;run.tasks[i].output=Some(format!("Workspace setup failed: {e}"));save(path,run)?;continue;}
                 };
                 for dep in &spec.depends_on{
                     if let Some(prior)=run.tasks.iter().find(|t|&t.spec.id==dep).and_then(|t|t.workspace.as_deref()){
@@ -122,7 +126,8 @@ pub async fn execute(config:&Config,run:&mut Run,path:&Path,cwd:&Path)->Result<(
             eprintln!("{}: {:?}",run.tasks[i].spec.id,run.tasks[i].status);
             save(path,run)?;
         } else {
-            if run.tasks.iter().any(|t|t.status==Status::Pending) && run.tasks.iter().any(|t|t.status==Status::Failed){continue;}
+            // Propagate newly failed workspace setup once, then stop if no progress is possible.
+            if setup_failed { continue; }
             break;
         }
     }
@@ -175,6 +180,16 @@ mod tests {
     fn config()->Config {serde_json::from_str(include_str!("../examples/hive.json")).unwrap()}
     fn task(id:&str,agent:&str,deps:&[&str])->TaskSpec {
         TaskSpec{id:id.into(),agent:agent.into(),objective:"test".into(),depends_on:deps.iter().map(|s|s.to_string()).collect()}
+    }
+    #[test]
+    fn rejects_zero_worker_capacity(){
+        let mut c=config();
+        let specs=vec![task("a","researcher",&[])];
+        c.max_parallel=0;
+        assert!(validate(&specs,&c.assistants["team"],&c).is_err());
+        c.max_parallel=1;
+        c.agents.get_mut("researcher").unwrap().concurrency=0;
+        assert!(validate(&specs,&c.assistants["team"],&c).is_err());
     }
     #[test]
     fn bounded_delegation_rewires_dependents(){
