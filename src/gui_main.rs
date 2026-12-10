@@ -53,6 +53,7 @@ fn page_title(page: usize) -> &'static str {
 }
 
 struct App {
+    local_server_lifetime: Option<std::process::ChildStdin>,
     thread: Option<uuid::Uuid>,
     chats: Vec<Value>,
     skill: String,
@@ -86,7 +87,7 @@ struct App {
 }
 impl App{
     fn new(client_only:bool)->Self{
-        Self{thread:Some(uuid::Uuid::new_v4()),chats:vec![],skill:String::new(),skills:vec![],skill_id:String::new(),skill_body:String::new(),skill_notice:String::new(),memory_query:String::new(),project_instruction_body:String::new(),project_instruction_notice:String::new(),objective_assistant:String::new(),objective_draft:String::new(),chat_mcp:false,mcp_result:String::new(),#[cfg(windows)] update_pending:None, #[cfg(windows)] available_update:None, #[cfg(windows)] update_status:String::new(), #[cfg(windows)] startup_update:startup_update_enabled(), #[cfg(windows)] startup_finish:None, client_only,first_frame:true,show_modes:!client_only,host_selected:false,host_status:String::new(),provider_id:"manager".into(),provider_kind:0,provider_endpoint:"http://127.0.0.1:11434".into(),provider_model:"qwen2.5:7b".into(),provider_key:String::new(),provider_role:"General assistant".into(),provider_rules:"Follow project instructions. Be concise.".into(),provider_executable:String::new(),provider_slots:1,provider_models:vec![],provider_assistant:true,provider_enable:false,team_id:"team".into(),team_coordinator:"manager".into(),team_members:"manager,researcher,reviewer".into(),live:false,last_poll:std::time::Instant::now(),task_view:None,run_list:vec![],history:vec![],draft:None,url:std::env::var("HIVE_API_URL").unwrap_or_else(|_|"http://127.0.0.1:8787".into()),token:std::env::var("HIVE_API_TOKEN").unwrap_or_default(),client:None,projects:vec![],project:String::new(),assistants:vec![],assistant:String::new(),page:0,input:String::new(),run:String::new(),output:String::new(),config:String::new(),server:String::new(),tool:String::new(),args:"{}".into(),approved:false,pending:None,error:None,root:std::env::current_dir().unwrap_or_else(|_|".".into())}
+        Self{local_server_lifetime:None,thread:Some(uuid::Uuid::new_v4()),chats:vec![],skill:String::new(),skills:vec![],skill_id:String::new(),skill_body:String::new(),skill_notice:String::new(),memory_query:String::new(),project_instruction_body:String::new(),project_instruction_notice:String::new(),objective_assistant:String::new(),objective_draft:String::new(),chat_mcp:false,mcp_result:String::new(),#[cfg(windows)] update_pending:None, #[cfg(windows)] available_update:None, #[cfg(windows)] update_status:String::new(), #[cfg(windows)] startup_update:startup_update_enabled(), #[cfg(windows)] startup_finish:None, client_only,first_frame:true,show_modes:!client_only,host_selected:false,host_status:String::new(),provider_id:"manager".into(),provider_kind:0,provider_endpoint:"http://127.0.0.1:11434".into(),provider_model:"qwen2.5:7b".into(),provider_key:String::new(),provider_role:"General assistant".into(),provider_rules:"Follow project instructions. Be concise.".into(),provider_executable:String::new(),provider_slots:1,provider_models:vec![],provider_assistant:true,provider_enable:false,team_id:"team".into(),team_coordinator:"manager".into(),team_members:"manager,researcher,reviewer".into(),live:false,last_poll:std::time::Instant::now(),task_view:None,run_list:vec![],history:vec![],draft:None,url:std::env::var("HIVE_API_URL").unwrap_or_else(|_|"http://127.0.0.1:8787".into()),token:std::env::var("HIVE_API_TOKEN").unwrap_or_default(),client:None,projects:vec![],project:String::new(),assistants:vec![],assistant:String::new(),page:0,input:String::new(),run:String::new(),output:String::new(),config:String::new(),server:String::new(),tool:String::new(),args:"{}".into(),approved:false,pending:None,error:None,root:std::env::current_dir().unwrap_or_else(|_|".".into())}
     }
     fn report(&mut self,e:impl std::fmt::Display){self.error=Some(errors::record(&self.root,Code::Startup,&e.to_string()));}
     fn start(&mut self,ctx:&egui::Context,tag:&str,method:Method,path:String,body:Option<Value>){
@@ -131,9 +132,12 @@ impl App{
             std::fs::create_dir_all(root.join(".hive"))?;
             let log=std::fs::OpenOptions::new().create(true).append(true).open(root.join(".hive/server.log"))?;
             let stderr=log.try_clone()?;
-            cmd.arg("--server").current_dir(root).env("HIVE_API_TOKEN",&token).env("HIVE_BIND",format!("127.0.0.1:{port}")).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::from(log)).stderr(std::process::Stdio::from(stderr));
+            cmd.args(["--server", "--desktop-owned"]).current_dir(root).env("HIVE_API_TOKEN",&token).env("HIVE_BIND",format!("127.0.0.1:{port}")).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::from(log)).stderr(std::process::Stdio::from(stderr));
             #[cfg(windows)] {use std::os::windows::process::CommandExt;cmd.creation_flags(0x08000000);}
-            cmd.spawn()?;
+            let mut child = cmd.spawn()?;
+            self.local_server_lifetime = child.stdin.take();
+            // Reap the child after it finishes draining active requests.
+            thread::spawn(move || { let _ = child.wait(); });
             self.url=format!("http://127.0.0.1:{port}");self.token=token;
             let client=Client::new(&self.url,&self.token)?;self.client=Some(client.clone());
             // If keyring is unavailable, keep the session usable and let the user copy details.
@@ -882,7 +886,7 @@ impl eframe::App for App{
                     });
                     ui.label("Remote servers require HTTPS. Local loopback supports HTTP.");
                     if ui.button("Copy connection details").clicked(){ui.ctx().copy_text(format!("Server: {}\nToken: {}",self.url,self.token));}
-                    ui.label("Keep connection details private. A started local server stays running after the GUI closes; reconnect with its URL and token.");
+                    ui.label("Keep connection details private. A local server started here shuts down after the window closes and active work finishes.");
                     if !self.projects.is_empty(){ui.label(format!("Connected: {}",self.projects.join(", ")));}
                 }else if self.project.is_empty(){ui.label("Connect to a server and choose a project.");}
                 else{

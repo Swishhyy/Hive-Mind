@@ -411,6 +411,7 @@ pub async fn main()->Result<()>{
         let p=Project{root:path,gate:Arc::new(Mutex::new(()))};config(&p)?;projects.insert(id,p);
     }
     let state=App{users:Arc::new(users),projects:Arc::new(projects),slots:Arc::new(Semaphore::new(sc.max_active_projects))};
+    let slots = state.slots.clone();
     let app=Router::new().route("/health",get(health)).route("/v1/projects",get(list_projects))
         .route("/v1/projects/{id}/assistants",get(assistants))
         .route("/v1/projects/{id}/config",get(get_config).put(put_config))
@@ -432,7 +433,21 @@ pub async fn main()->Result<()>{
         .route("/v1/projects/{id}/mcp",post(mcp))
         .with_state(state);
     let bind=std::env::var("HIVE_BIND").unwrap_or_else(|_|"127.0.0.1:8787".into());
-    let listener=tokio::net::TcpListener::bind(&bind).await?;println!("Hive-Mind API listening on {bind}");axum::serve(listener,app).await?;Ok(())
+    let listener = tokio::net::TcpListener::bind(&bind).await?;
+    println!("Hive-Mind API listening on {bind}");
+    if std::env::args().any(|arg| arg == "--desktop-owned") {
+        // The desktop keeps its end of this pipe open for the life of the window.
+        axum::serve(listener, app).with_graceful_shutdown(async {
+            let _ = tokio::task::spawn_blocking(|| {
+                std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink())
+            }).await;
+        }).await?;
+        // Background objectives hold permits even after their HTTP requests return.
+        let _drained = slots.acquire_many(sc.max_active_projects as u32).await?;
+    } else {
+        axum::serve(listener, app).await?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
