@@ -10,3 +10,5 @@ pub mod api;
 pub mod workspace;
 
 pub mod instructions;
+
+pub mod vault_import;

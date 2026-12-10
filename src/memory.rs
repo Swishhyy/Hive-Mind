@@ -8,7 +8,7 @@ fn collect(root: &Path, files: &mut Vec<PathBuf>, depth: usize) -> Result<()> {
         let kind = item.file_type()?;
         if kind.is_symlink() || item.file_name().to_string_lossy().starts_with('.') { continue; }
         if kind.is_dir() { collect(&item.path(), files, depth+1)?; }
-        else if item.path().extension().and_then(|s| s.to_str()) == Some("md") { files.push(item.path()); }
+        else if item.path().extension().and_then(|s| s.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("md")) { files.push(item.path()); }
         if files.len() >= 5000 { break; }
     }
     Ok(())

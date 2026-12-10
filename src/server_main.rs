@@ -337,6 +337,15 @@ async fn search(State(a):State<App>,h:HeaderMap,Path(id):Path<String>,Json(req):
     let(_,p)=access(&a,&h,&id,false,false)?;let c=config(&p).map_err(task_error)?;
     Ok(Json(json!({"notes":memory::retrieve(&c.vault,&req.query,c.context_chars).map_err(task_error)?})))
 }
+async fn import_memory(State(a): State<App>, h: HeaderMap, Path(id): Path<String>,
+    Json(import): Json<hive_mind::vault_import::Import>) -> Reply {
+    let (user, project) = access(&a, &h, &id, true, true)?;
+    let _guard = project.gate.try_lock().map_err(|_|err(StatusCode::CONFLICT,Code::Task,"Project busy"))?;
+    let config = config(&project).map_err(task_error)?;
+    let (folder, count) = import.save(&config.vault).map_err(task_error)?;
+    audit(&project, &user, &format!("memory_imported {count}"));
+    Ok(Json(json!({"folder": folder, "count": count})))
+}
 #[derive(Deserialize)]
 struct McpRequest{server:String,tool:Option<String>,#[serde(default)] arguments:Value,#[serde(default)] approved:bool}
 async fn mcp(State(a):State<App>,h:HeaderMap,Path(id):Path<String>,Json(req):Json<McpRequest>)->Reply{
@@ -418,6 +427,8 @@ pub async fn main()->Result<()>{
         .route("/v1/projects/{id}/runs/{run}/execute",post(execute))
         .route("/v1/projects/{id}/tools",get(tools))
         .route("/v1/projects/{id}/memory/search",post(search))
+        .route("/v1/projects/{id}/memory/import",post(import_memory)
+            .layer(axum::extract::DefaultBodyLimit::max(hive_mind::vault_import::MAX_REQUEST_BYTES)))
         .route("/v1/projects/{id}/mcp",post(mcp))
         .with_state(state);
     let bind=std::env::var("HIVE_BIND").unwrap_or_else(|_|"127.0.0.1:8787".into());
