@@ -23,6 +23,37 @@ Filename: "{app}\Hive-Mind.exe"; Parameters: "--installed"; Description: "Open H
 Filename: "{app}\Hive-Mind.exe"; Parameters: "--installed --updated"; Flags: nowait; Check: IsAutomaticUpdate
 
 [Code]
+function OpenProcess(Access: LongWord; InheritHandle: Boolean; ProcessId: LongWord): LongWord;
+  external 'OpenProcess@kernel32.dll stdcall';
+function WaitForSingleObject(Handle: LongWord; Milliseconds: LongWord): LongWord;
+  external 'WaitForSingleObject@kernel32.dll stdcall';
+function CloseHandle(Handle: LongWord): Boolean;
+  external 'CloseHandle@kernel32.dll stdcall';
+
+function InitializeSetup: Boolean;
+var
+  ProcessId: Integer;
+  ProcessHandle: LongWord;
+begin
+  Result := True;
+  ProcessId := StrToIntDef(ExpandConstant('{param:HIVEWAITPID|0}'), 0);
+  if ProcessId <= 0 then
+    Exit;
+
+  ProcessHandle := OpenProcess($00100000, False, ProcessId);
+  if ProcessHandle = 0 then
+    Exit;
+
+  try
+    Result := WaitForSingleObject(ProcessHandle, 15000) = 0;
+  finally
+    CloseHandle(ProcessHandle);
+  end;
+
+  if not Result then
+    Log('Hive-Mind is still running. The update did not replace any files.');
+end;
+
 function IsAutomaticUpdate: Boolean;
 var
   Index: Integer;

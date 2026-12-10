@@ -263,17 +263,18 @@ impl App{
                         }
                     }
                     Ok(UpdateEvent::Downloaded(path)) => {
-                        if self.startup_update && !self.local_server_is_idle() {
+                        if !self.local_server_is_idle() {
                             self.update_status = "Update deferred while the local server is running.".into();
                             self.finish_startup();
                             return;
                         }
                         let mut installer = std::process::Command::new(path);
+                        installer.arg(format!("/HIVEWAITPID={}", std::process::id())).arg("/LOG");
                         if self.startup_update {
                             installer.args(["/VERYSILENT", "/NORESTART", "/HIVEAUTO"]);
                         }
                         match installer.spawn() {
-                            Ok(_) => context.send_viewport_cmd(egui::ViewportCommand::Close),
+                            Ok(_) => std::process::exit(0),
                             Err(error) => {
                                 self.update_status = format!("Could not open installer: {error}");
                                 self.finish_startup();
