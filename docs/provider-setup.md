@@ -1,0 +1,16 @@
+# Connecting real AI providers
+
+1. Start the desktop and connect to the bundled server (or a remote server as administrator).
+2. Open AI Providers and load project settings.
+3. Select an agent ID, provider, role, model/endpoint and rules. Save the provider. To use it independently, create its standalone assistant.
+4. List models for Ollama or compatible APIs, and select a model if needed; save again.
+5. Test AI connection. This sends a real prompt and may consume plan usage or API credits. A response confirms end-to-end access.
+6. Open Chat and select the new assistant. For teams, open Assistants and enter coordinator/member IDs, then save.
+
+Ollama: install on the server, start Ollama, pull qwen2.5:7b (or your preferred model), use http://127.0.0.1:11434. For remote Ollama use its reachable address. No API key needed.
+
+OpenAI-compatible: configure endpoint including /v1, model ID, and optional API key environment variable name. Supply the environment variable to the server process and restart it if needed. Explicitly enable compatible API usage; may incur fees. BionicGPT is supported via compatible endpoints.
+
+Codex: install/authenticate the official Codex CLI on the server, then use codex exec --skip-git-repo-check - (stdin). Claude Code: install/authenticate the official CLI, use claude -p with stdin only where the applicable provider terms permit. Grok Build: install/authenticate official grok, use grok -p with prompt argument and read-only/research tool allowlist. Command profiles may execute native tools and require explicit enablement. Never share provider credentials or use unauthorized subscription bridging. Grok prompt arguments may be visible to local processes; avoid sensitive content. On Windows long arguments are limited; use shorter prompts or a stdin adapter. These are official CLI invocations, not a replacement authentication flow.
+
+All provider connections are server-side. Native clients must be installed and authenticated on the server host. Local CLI command adapters are not available to non-admin project users. No automatic account switching or credential extraction. The provider test itself does not enforce read-only OS sandboxing; use only trusted clients and project permissions.

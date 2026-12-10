@@ -36,18 +36,40 @@ pub async fn invoke(provider: &Provider, prompt: &str, cwd: &Path, seconds: u64)
             }
             Provider::Command { program, args } => {
                 // Explicit user-owned adapter only. Never invoke a shell or extract tokens.
+                let uses_arg=args.iter().any(|arg|arg=="{prompt}");
+                let args=args.iter().map(|arg|if arg=="{prompt}"{prompt}else{arg.as_str()});
+                if uses_arg && cfg!(windows) && prompt.encode_utf16().count()>24000 {bail!("Prompt too long for Windows command argument; use a stdin adapter or reduce context");}
                 let mut child = Command::new(program).args(args).current_dir(cwd)
                     .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
                     .kill_on_drop(true).spawn()?;
                 let mut stdin = child.stdin.take().context("Missing child stdin")?;
-                stdin.write_all(prompt.as_bytes()).await?;
+                if !uses_arg {stdin.write_all(prompt.as_bytes()).await?;}
                 drop(stdin);
                 let output = child.wait_with_output().await?;
                 if !output.status.success() {
-                    bail!("Adapter exited {}: {}", output.status, String::from_utf8_lossy(&output.stderr));
+                    bail!("Adapter exited {}: {}", output.status, crate::memory::truncate(&String::from_utf8_lossy(&output.stderr),2000));
                 }
                 Ok(String::from_utf8(output.stdout)?)
             }
         }
     }).await.context("Agent timed out")?
+}
+
+pub async fn models(provider:&Provider)->Result<Vec<String>>{
+    let (url,key)=match provider {
+        Provider::Ollama{endpoint,..}=>(format!("{}/api/tags",endpoint.trim_end_matches('/')),None),
+        Provider::OpenAiCompatible{endpoint,api_key_env,..}=>(format!("{}/models",endpoint.trim_end_matches('/')),api_key_env.as_deref()),
+        Provider::Command{..}=>bail!("Model listing unsupported for command providers"),
+    };
+    let parsed=reqwest::Url::parse(&url)?;
+    if !parsed.username().is_empty()||parsed.password().is_some(){bail!("Do not include credentials in URLs");}
+    let client=reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(15)).build()?;
+    let mut request=client.get(parsed.clone());
+    if let Some(name)=key{
+        if parsed.scheme()!="https"&&!matches!(parsed.host_str(),Some("localhost"|"127.0.0.1"|"[::1]")){bail!("API credentials require HTTPS or loopback");}
+        request=request.bearer_auth(std::env::var(name).context("API key environment variable missing")?);
+    }
+    let data:Value=request.send().await?.error_for_status()?.json().await?;
+    let (items,key)=if matches!(provider,Provider::Ollama{..}){(&data["models"],"name")}else{(&data["data"],"id")};
+    Ok(items.as_array().context("Invalid model list")?.iter().filter_map(|m|m[key].as_str().map(str::to_owned)).collect())
 }

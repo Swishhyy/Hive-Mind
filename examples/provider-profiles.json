@@ -2,13 +2,42 @@
   "codex": {
     "role": "Developer",
     "rules": "Follow project instructions. Work only in assigned directory. Report results and tests.",
-    "provider": {"kind":"command","program":"codex","args":["exec","-"]},
+    "provider": {
+      "kind": "command",
+      "program": "codex",
+      "args": [
+        "exec",
+        "--skip-git-repo-check",
+        "-"
+      ]
+    },
     "concurrency": 2
   },
   "claude": {
     "role": "Lead developer",
     "rules": "Use only authorized project tools. Report evidence and implementation limitations.",
-    "provider": {"kind":"command","program":"claude","args":["-p"]},
+    "provider": {
+      "kind": "command",
+      "program": "claude",
+      "args": [
+        "-p"
+      ]
+    },
+    "concurrency": 1
+  },
+  "grok": {
+    "role": "Research specialist",
+    "rules": "Research and report concise evidence. Do not modify files.",
+    "provider": {
+      "kind": "command",
+      "program": "grok",
+      "args": [
+        "-p",
+        "{prompt}",
+        "--tools",
+        "read_file,grep,list_dir,web_search,web_fetch"
+      ]
+    },
     "concurrency": 1
   }
 }

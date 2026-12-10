@@ -11,11 +11,11 @@ struct App {
     assistants:Vec<String>,assistant:String,page:usize,input:String,run:String,
     output:String,config:String,server:String,tool:String,args:String,approved:bool,
     pending:Option<Receiver<Result<(String,Value)>>>,error:Option<String>,root:PathBuf,
-    live:bool,last_poll:std::time::Instant,task_view:Option<Value>,history:Vec<(String,String)>,draft:Option<Value>,
+    provider_id:String,provider_kind:usize,provider_endpoint:String,provider_model:String,provider_key:String,provider_role:String,provider_rules:String,provider_executable:String,provider_slots:usize,provider_models:Vec<String>,provider_assistant:bool,provider_enable:bool,team_id:String,team_coordinator:String,team_members:String,live:bool,last_poll:std::time::Instant,task_view:Option<Value>,history:Vec<(String,String)>,draft:Option<Value>,
 }
 impl App{
     fn new()->Self{
-        Self{live:false,last_poll:std::time::Instant::now(),task_view:None,history:vec![],draft:None,url:std::env::var("HIVE_API_URL").unwrap_or_else(|_|"http://127.0.0.1:8787".into()),token:std::env::var("HIVE_API_TOKEN").unwrap_or_default(),client:None,projects:vec![],project:String::new(),assistants:vec![],assistant:String::new(),page:0,input:String::new(),run:String::new(),output:String::new(),config:String::new(),server:String::new(),tool:String::new(),args:"{}".into(),approved:false,pending:None,error:None,root:std::env::current_dir().unwrap_or_else(|_|".".into())}
+        Self{provider_id:"manager".into(),provider_kind:0,provider_endpoint:"http://127.0.0.1:11434".into(),provider_model:"qwen2.5:7b".into(),provider_key:String::new(),provider_role:"General assistant".into(),provider_rules:"Follow project instructions. Be concise.".into(),provider_executable:String::new(),provider_slots:1,provider_models:vec![],provider_assistant:true,provider_enable:false,team_id:"team".into(),team_coordinator:"manager".into(),team_members:"manager,researcher,reviewer".into(),live:false,last_poll:std::time::Instant::now(),task_view:None,history:vec![],draft:None,url:std::env::var("HIVE_API_URL").unwrap_or_else(|_|"http://127.0.0.1:8787".into()),token:std::env::var("HIVE_API_TOKEN").unwrap_or_default(),client:None,projects:vec![],project:String::new(),assistants:vec![],assistant:String::new(),page:0,input:String::new(),run:String::new(),output:String::new(),config:String::new(),server:String::new(),tool:String::new(),args:"{}".into(),approved:false,pending:None,error:None,root:std::env::current_dir().unwrap_or_else(|_|".".into())}
     }
     fn report(&mut self,e:impl std::fmt::Display){self.error=Some(errors::record(&self.root,Code::Startup,&e.to_string()));}
     fn start(&mut self,ctx:&egui::Context,tag:&str,method:Method,path:String,body:Option<Value>){
@@ -87,7 +87,9 @@ impl App{
                 match tag.as_str(){
                     "projects"|"reconnect"=>{self.projects=value["projects"].as_array().into_iter().flatten().filter_map(|x|x.as_str().map(str::to_owned)).collect();self.project=self.projects.first().cloned().unwrap_or_default();if !self.project.is_empty(){self.start(ctx,"assistants",Method::GET,self.path("assistants"),None);}},
                     "assistants"=>{self.assistants=value["assistants"].as_object().map(|o|o.keys().cloned().collect()).unwrap_or_default();self.assistant=self.assistants.first().cloned().unwrap_or_default();self.output=serde_json::to_string_pretty(&value).unwrap_or_default();},
-                    "config"=>{self.config=serde_json::to_string_pretty(&value).unwrap_or_default();self.draft=Some(value);},
+                    "provider_config"|"config"=>{self.config=serde_json::to_string_pretty(&value).unwrap_or_default();self.draft=Some(value);},
+                    "provider_models"=>{self.provider_models=value["models"].as_array().into_iter().flatten().filter_map(|v|v.as_str().map(str::to_owned)).collect();self.output=serde_json::to_string_pretty(&value).unwrap_or_default();},
+                    "provider_saved"=>{self.output="Provider saved. Test connection before using it.".into();self.start(ctx,"assistants",Method::GET,self.path("assistants"),None);},
                     "chat"=>{let text=value["message"].as_str().unwrap_or("").to_string();self.history.push(("Assistant".into(),text.clone()));self.output=text;},
                     "runs"=>{if value["tasks"].is_array(){self.run=value["id"].as_str().unwrap_or("").into();self.task_view=Some(value.clone());}self.output=serde_json::to_string_pretty(&value).unwrap_or_default();},
                     "auto_run"=>{self.run=value["id"].as_str().unwrap_or("").to_owned();self.task_view=Some(value.clone());self.live=true;self.last_poll=std::time::Instant::now();self.output="Objective planned and started.".into();},
@@ -114,7 +116,7 @@ impl eframe::App for App{
         if busy{ctx.request_repaint_after(std::time::Duration::from_millis(200));}
         egui::TopBottomPanel::top("header").show(ctx,|ui|{ui.horizontal(|ui|{ui.heading("Hive-Mind");ui.label("API workspace");if busy{ui.spinner();}});});
         egui::SidePanel::left("nav").show(ctx,|ui|{
-            for(i,n)in ["Connection","Chat","Objectives","Assistants","Memory","Tools & MCP","Settings"].iter().enumerate(){ui.selectable_value(&mut self.page,i,*n);}
+            for(i,n)in ["Connection","Chat","Objectives","Assistants","Memory","Tools & MCP","Settings","AI Providers"].iter().enumerate(){ui.selectable_value(&mut self.page,i,*n);}
             ui.separator();ui.label("Project");
             let old=self.project.clone();
             ui.add_enabled_ui(!busy,|ui|{egui::ComboBox::from_id_salt("project").selected_text(&self.project).show_ui(ui,|ui|{for p in &self.projects{ui.selectable_value(&mut self.project,p.clone(),p);}});});
@@ -162,7 +164,28 @@ impl eframe::App for App{
                                     if ui.button("Approve and execute / resume").clicked(){if uuid::Uuid::parse_str(&self.run).is_ok(){self.start(ctx,"execute",Method::POST,self.path(&format!("runs/{}/execute",self.run)),None);}else{self.report("Invalid run ID");}}
                                 }
                             }
-                            3=>{ui.heading("Assistants");if ui.button("Refresh").clicked(){self.start(ctx,"assistants",Method::GET,self.path("assistants"),None);}}
+                            3=>{
+                                ui.heading("Assistants and teams");if ui.button("Refresh").clicked(){self.start(ctx,"assistants",Method::GET,self.path("assistants"),None);}
+                                if ui.button("Load project configuration").clicked(){self.start(ctx,"provider_config",Method::GET,self.path("config"),None);}
+                                if let Some(raw)=&self.draft {
+                                    ui.label("Assistant ID");ui.text_edit_singleline(&mut self.team_id);
+                                    ui.label("Coordinator agent ID");ui.text_edit_singleline(&mut self.team_coordinator);
+                                    ui.label("Team member IDs, comma-separated");ui.text_edit_singleline(&mut self.team_members);
+                                    if let Some(agents)=raw["agents"].as_object(){ui.label(format!("Available agents: {}",agents.keys().cloned().collect::<Vec<_>>().join(", ")));}
+                                    if ui.button("Save team").clicked(){
+                                        let mut config=raw.clone();
+                                        let mut members=self.team_members.split(',').map(str::trim).filter(|s|!s.is_empty()).map(str::to_owned).collect::<Vec<_>>();
+                                        members.sort();members.dedup();
+                                        let id=self.team_id.trim().to_owned();
+                                        if id.is_empty()||id.len()>64||!id.chars().all(|c|c.is_ascii_alphanumeric()||c=='_'||c=='-')||members.is_empty()||config["agents"].get(self.team_coordinator.as_str()).is_none()||members.iter().any(|m|config["agents"].get(m.as_str()).is_none()){
+                                            self.report("Invalid assistant ID, coordinator or member list");
+                                        }else{
+                                            config["assistants"][id.as_str()]=json!({"rules":"Coordinate the team and follow project rules.","coordinator":self.team_coordinator,"members":members});
+                                            self.draft=Some(config.clone());self.config=serde_json::to_string_pretty(&config).unwrap_or_default();self.start(ctx,"provider_saved",Method::PUT,self.path("config"),Some(config));
+                                        }
+                                    }
+                                }
+                            }
                             4=>{ui.heading("Memory vault");ui.text_edit_singleline(&mut self.input);if ui.button("Search").clicked(){self.start(ctx,"memory",Method::POST,self.path("memory/search"),Some(json!({"query":self.input})));}}
                             5=>{ui.heading("Tools & MCP");if ui.button("Discover tools").clicked(){self.start(ctx,"tools",Method::GET,self.path("tools"),None);}ui.label("Server");ui.text_edit_singleline(&mut self.server);ui.label("Tool (empty to list)");ui.text_edit_singleline(&mut self.tool);ui.text_edit_multiline(&mut self.args);ui.checkbox(&mut self.approved,"Approve MCP operation");if ui.button("Invoke").clicked(){match serde_json::from_str::<Value>(&self.args){Ok(args)=>{let tool=if self.tool.is_empty(){None}else{Some(self.tool.clone())};self.start(ctx,"mcp",Method::POST,self.path("mcp"),Some(json!({"server":self.server,"tool":tool,"arguments":args,"approved":self.approved})));self.approved=false;},Err(e)=>self.report(e)}}}
                             6=>{ui.heading("Project configuration");
@@ -180,6 +203,53 @@ impl eframe::App for App{
                                     });
                                 }
                                 if ui.button("Load").clicked(){self.start(ctx,"config",Method::GET,self.path("config"),None);}ui.add(egui::TextEdit::multiline(&mut self.config).code_editor().desired_width(f32::INFINITY).desired_rows(18));if ui.button("Save").clicked(){match serde_json::from_str::<Value>(&self.config){Ok(v)=>self.start(ctx,"saved",Method::PUT,self.path("config"),Some(v)),Err(e)=>self.report(e)}}}
+                            7=>{
+                                ui.heading("Connect AI providers");
+                                ui.label("Models run on the Hive-Mind server, not necessarily on this desktop.");
+                                if ui.button("Load project settings").clicked(){self.start(ctx,"provider_config",Method::GET,self.path("config"),None);}
+                                if self.draft.is_none(){ui.label("Load project settings (server administrator required).");}
+                                else {
+                                    ui.label("Agent ID (existing ID updates that agent)");ui.text_edit_singleline(&mut self.provider_id);
+                                    egui::ComboBox::from_id_salt("provider_kind").selected_text(["Ollama","OpenAI-compatible / Bionic","Codex CLI","Claude Code CLI","Grok Build CLI"][self.provider_kind]).show_ui(ui,|ui|{
+                                        for(i,name)in ["Ollama","OpenAI-compatible / Bionic","Codex CLI","Claude Code CLI","Grok Build CLI"].iter().enumerate(){let old=self.provider_kind;if ui.selectable_value(&mut self.provider_kind,i,*name).clicked()&&old!=i{self.provider_endpoint=if i==0{"http://127.0.0.1:11434".into()}else if i==1{"https://api.openai.com/v1".into()}else{String::new()};self.provider_model=if i==0{"qwen2.5:7b".into()}else{String::new()};self.provider_executable=String::new();self.provider_models.clear();}}
+                                    });
+                                    if self.provider_kind<=1 {
+                                        ui.label("Endpoint");ui.text_edit_singleline(&mut self.provider_endpoint);
+                                        ui.label("Model ID");ui.text_edit_singleline(&mut self.provider_model);
+                                        if !self.provider_models.is_empty(){egui::ComboBox::from_id_salt("available_models").selected_text(&self.provider_model).show_ui(ui,|ui|{for model in &self.provider_models{ui.selectable_value(&mut self.provider_model,model.clone(),model);}});}
+                                        if self.provider_kind==1{ui.label("API key environment variable (not the key itself; restart server after setting it)");ui.text_edit_singleline(&mut self.provider_key);}
+                                    }else{
+                                        ui.label("Optional executable path override");ui.text_edit_singleline(&mut self.provider_executable);
+                                        ui.label("Install and authenticate the official client on the server first. Use only a subscription or API access authorized for this integration. Command agents can use their native tools.");
+                                    }
+                                    ui.label("Role");ui.text_edit_singleline(&mut self.provider_role);
+                                    ui.label("Rules");ui.text_edit_multiline(&mut self.provider_rules);
+                                    ui.add(egui::Slider::new(&mut self.provider_slots,1..=8).text("Concurrency"));
+                                    ui.checkbox(&mut self.provider_assistant,"Create a standalone assistant for this agent");
+                                    if self.provider_kind>0{ui.checkbox(&mut self.provider_enable,if self.provider_kind==1{"Authorize compatible API usage (may incur fees)"}else{"Authorize command agents (native tools may execute commands)"});}
+                                    if ui.button("Save provider").clicked(){
+                                        let id=self.provider_id.trim().to_string();
+                                        if id.is_empty()||id.len()>64||!id.chars().all(|c|c.is_ascii_alphanumeric()||c=='_'||c=='-'){self.report("Invalid agent ID");}
+                                        else{
+                                            let mut raw=self.draft.clone().unwrap();
+                                            let provider=match self.provider_kind{
+                                                0=>json!({"kind":"ollama","endpoint":self.provider_endpoint,"model":self.provider_model}),
+                                                1=>json!({"kind":"open_ai_compatible","endpoint":self.provider_endpoint,"model":self.provider_model,"api_key_env":if self.provider_key.is_empty(){None}else{Some(self.provider_key.clone())}}),
+                                                kind=>{let (default,args)=match kind{2=>("codex",vec!["exec","--skip-git-repo-check","-"]),3=>("claude",vec!["-p"]),_=>("grok",vec!["-p","{prompt}","--tools","read_file,grep,list_dir,web_search,web_fetch"])};json!({"kind":"command","program":if self.provider_executable.is_empty(){default}else{self.provider_executable.as_str()},"args":args})}
+                                            };
+                                            raw["agents"][id.as_str()]=json!({"role":self.provider_role,"rules":self.provider_rules,"provider":provider,"concurrency":self.provider_slots});
+                                            if self.provider_assistant{raw["assistants"][id.as_str()]=json!({"rules":"Follow the user's request.","coordinator":id,"members":[id]});}
+                                            if self.provider_kind==1&&self.provider_enable{raw["autonomy"]["allow_external_api"]=json!(true);}
+                                            if self.provider_kind>=2&&self.provider_enable{raw["autonomy"]["allow_command_agents"]=json!(true);}
+                                            self.draft=Some(raw.clone());self.config=serde_json::to_string_pretty(&raw).unwrap_or_default();
+                                            self.start(ctx,"provider_saved",Method::PUT,self.path("config"),Some(raw));
+                                        }
+                                    }
+                                    ui.separator();ui.label("Tests use the saved agent ID. Listing does not generate tokens; a connection test sends a real prompt and may consume usage.");
+                                    if ui.button("List available models").clicked(){self.start(ctx,"provider_models",Method::POST,self.path("providers/models"),Some(json!({"agent":self.provider_id})));}
+                                    if ui.button("Test AI connection").clicked(){self.start(ctx,"provider_test",Method::POST,self.path("providers/test"),Some(json!({"agent":self.provider_id})));}
+                                }
+                            }
                             _=>{}
                         }
                     });

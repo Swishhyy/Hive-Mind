@@ -170,6 +170,29 @@ async fn mcp(State(a):State<App>,h:HeaderMap,Path(id):Path<String>,Json(req):Jso
     let call=req.tool.as_deref().map(|n|(n,req.arguments.clone()));if call.as_ref().is_some_and(|(_,v)|!v.is_object()){return Err(err(StatusCode::BAD_REQUEST,Code::Tool,"Arguments must be an object"));}
     audit(&p,&u,"mcp_operation");Ok(Json(hive_mind::mcp::operation(s,&p.root,call,c.timeout_secs).await.map_err(task_error)?))
 }
+
+#[derive(Deserialize)]
+struct AgentRequest{agent:String}
+async fn provider_test(State(a):State<App>,h:HeaderMap,Path(id):Path<String>,Json(req):Json<AgentRequest>)->Reply{
+    let(u,p)=access(&a,&h,&id,true,true)?;
+    if !u.admin{return Err(err(StatusCode::FORBIDDEN,Code::Configuration,"Administrator required"));}
+    let _guard=p.gate.try_lock().map_err(|_|err(StatusCode::CONFLICT,Code::Task,"Project busy"))?;
+    let c=config(&p).map_err(task_error)?;
+    let agent=c.agents.get(&req.agent).ok_or_else(||err(StatusCode::BAD_REQUEST,Code::Configuration,"Unknown agent"))?;
+    c.autonomy.provider(&agent.provider).map_err(task_error)?;
+    audit(&p,&u,"provider_test");
+    let output=provider::invoke(&agent.provider,"Connection test. Reply with HIVE_OK only. Do not use tools, edit files, or execute commands.",&p.root,c.timeout_secs.min(120)).await.map_err(|e|err(StatusCode::BAD_GATEWAY,Code::Provider,e))?;
+    Ok(Json(json!({"agent":req.agent,"message":output})))
+}
+async fn provider_models(State(a):State<App>,h:HeaderMap,Path(id):Path<String>,Json(req):Json<AgentRequest>)->Reply{
+    let(u,p)=access(&a,&h,&id,true,true)?;
+    if !u.admin{return Err(err(StatusCode::FORBIDDEN,Code::Configuration,"Administrator required"));}
+    let c=config(&p).map_err(task_error)?;
+    let agent=c.agents.get(&req.agent).ok_or_else(||err(StatusCode::BAD_REQUEST,Code::Configuration,"Unknown agent"))?;
+    c.autonomy.provider(&agent.provider).map_err(task_error)?;
+    Ok(Json(json!({"models":provider::models(&agent.provider).await.map_err(|e|err(StatusCode::BAD_GATEWAY,Code::Provider,e))?})))
+}
+
 #[derive(Deserialize)]
 struct ServerConfig{#[serde(default)] users:BTreeMap<String,User>,#[serde(default="default_projects")] projects:Vec<String>,#[serde(default="default_capacity")] max_active_projects:usize}
 fn default_projects()->Vec<String>{vec!["default".into()]}
@@ -204,6 +227,8 @@ async fn main()->Result<()>{
         .route("/v1/projects/{id}/assistants",get(assistants))
         .route("/v1/projects/{id}/config",get(get_config).put(put_config))
         .route("/v1/projects/{id}/chat",post(chat))
+        .route("/v1/projects/{id}/providers/test",post(provider_test))
+        .route("/v1/projects/{id}/providers/models",post(provider_models))
         .route("/v1/projects/{id}/runs",get(runs).post(plan))
         .route("/v1/projects/{id}/runs/{run}",get(status))
         .route("/v1/projects/{id}/runs/{run}/execute",post(execute))
