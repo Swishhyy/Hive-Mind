@@ -19,3 +19,19 @@ Name: "{autoprograms}\Hive-Mind"; Filename: "{app}\Hive-Mind.exe"; Parameters: "
 
 [Run]
 Filename: "{app}\Hive-Mind.exe"; Parameters: "--installed"; Description: "Open Hive-Mind"; Flags: nowait postinstall skipifsilent
+
+Filename: "{app}\Hive-Mind.exe"; Parameters: "--installed --updated"; Flags: nowait; Check: IsAutomaticUpdate
+
+[Code]
+function IsAutomaticUpdate: Boolean;
+var
+  Index: Integer;
+begin
+  Result := False;
+  for Index := 1 to ParamCount do
+    if CompareText(ParamStr(Index), '/HIVEAUTO') = 0 then
+    begin
+      Result := True;
+      Exit;
+    end;
+end;

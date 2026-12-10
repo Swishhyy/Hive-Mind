@@ -39,7 +39,7 @@ pub async fn check() -> Result<Option<Update>> {
     let current: u64 = option_env!("HIVE_BUILD_NUMBER")
         .context("Update checks require a GitHub-built installer")?
         .parse()?;
-    let releases: Vec<Release> = client()?.get(RELEASES).send().await?.error_for_status()?.json().await?;
+    let releases: Vec<Release> = client()?.get(RELEASES).timeout(std::time::Duration::from_secs(8)).send().await?.error_for_status()?.json().await?;
     let latest = releases.into_iter().filter_map(|release| {
         if release.draft || !release.tag_name.starts_with("beta-") {
             return None;

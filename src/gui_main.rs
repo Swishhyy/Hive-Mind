@@ -23,6 +23,10 @@ struct App {
     available_update: Option<updater::Update>,
     #[cfg(windows)]
     update_status: String,
+    #[cfg(windows)]
+    startup_update: bool,
+    #[cfg(windows)]
+    startup_finish: Option<std::time::Instant>,
     client_only:bool, first_frame:bool, show_modes:bool, host_selected:bool, host_status:String,
     url:String,token:String,client:Option<Client>,projects:Vec<String>,project:String,
     assistants:Vec<String>,assistant:String,page:usize,input:String,run:String,
@@ -32,7 +36,7 @@ struct App {
 }
 impl App{
     fn new(client_only:bool)->Self{
-        Self{#[cfg(windows)] update_pending:None, #[cfg(windows)] available_update:None, #[cfg(windows)] update_status:String::new(), client_only,first_frame:true,show_modes:!client_only,host_selected:false,host_status:String::new(),provider_id:"manager".into(),provider_kind:0,provider_endpoint:"http://127.0.0.1:11434".into(),provider_model:"qwen2.5:7b".into(),provider_key:String::new(),provider_role:"General assistant".into(),provider_rules:"Follow project instructions. Be concise.".into(),provider_executable:String::new(),provider_slots:1,provider_models:vec![],provider_assistant:true,provider_enable:false,team_id:"team".into(),team_coordinator:"manager".into(),team_members:"manager,researcher,reviewer".into(),live:false,last_poll:std::time::Instant::now(),task_view:None,history:vec![],draft:None,url:std::env::var("HIVE_API_URL").unwrap_or_else(|_|"http://127.0.0.1:8787".into()),token:std::env::var("HIVE_API_TOKEN").unwrap_or_default(),client:None,projects:vec![],project:String::new(),assistants:vec![],assistant:String::new(),page:0,input:String::new(),run:String::new(),output:String::new(),config:String::new(),server:String::new(),tool:String::new(),args:"{}".into(),approved:false,pending:None,error:None,root:std::env::current_dir().unwrap_or_else(|_|".".into())}
+        Self{#[cfg(windows)] update_pending:None, #[cfg(windows)] available_update:None, #[cfg(windows)] update_status:String::new(), #[cfg(windows)] startup_update:startup_update_enabled(), #[cfg(windows)] startup_finish:None, client_only,first_frame:true,show_modes:!client_only,host_selected:false,host_status:String::new(),provider_id:"manager".into(),provider_kind:0,provider_endpoint:"http://127.0.0.1:11434".into(),provider_model:"qwen2.5:7b".into(),provider_key:String::new(),provider_role:"General assistant".into(),provider_rules:"Follow project instructions. Be concise.".into(),provider_executable:String::new(),provider_slots:1,provider_models:vec![],provider_assistant:true,provider_enable:false,team_id:"team".into(),team_coordinator:"manager".into(),team_members:"manager,researcher,reviewer".into(),live:false,last_poll:std::time::Instant::now(),task_view:None,history:vec![],draft:None,url:std::env::var("HIVE_API_URL").unwrap_or_else(|_|"http://127.0.0.1:8787".into()),token:std::env::var("HIVE_API_TOKEN").unwrap_or_default(),client:None,projects:vec![],project:String::new(),assistants:vec![],assistant:String::new(),page:0,input:String::new(),run:String::new(),output:String::new(),config:String::new(),server:String::new(),tool:String::new(),args:"{}".into(),approved:false,pending:None,error:None,root:std::env::current_dir().unwrap_or_else(|_|".".into())}
     }
     fn report(&mut self,e:impl std::fmt::Display){self.error=Some(errors::record(&self.root,Code::Startup,&e.to_string()));}
     fn start(&mut self,ctx:&egui::Context,tag:&str,method:Method,path:String,body:Option<Value>){
@@ -140,6 +144,22 @@ impl App{
     }
 
     #[cfg(windows)]
+    fn finish_startup(&mut self) {
+        if self.startup_update {
+            self.startup_finish = Some(std::time::Instant::now() + std::time::Duration::from_millis(300));
+        }
+    }
+
+    #[cfg(windows)]
+    fn local_server_is_idle(&self) -> bool {
+        let path = self.root.join(".hive/server.lock");
+        match std::fs::OpenOptions::new().read(true).write(true).open(path) {
+            Ok(file) => fs2::FileExt::try_lock_exclusive(&file).is_ok(),
+            Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+        }
+    }
+
+    #[cfg(windows)]
     fn poll_update(&mut self, context: &egui::Context) {
         match self.update_pending.as_ref().map(|receiver| receiver.try_recv()) {
             Some(Ok(result)) => {
@@ -151,19 +171,41 @@ impl App{
                             None => "You’re up to date.".into(),
                         };
                         self.available_update = update;
-                    }
-                    Ok(UpdateEvent::Downloaded(path)) => {
-                        match std::process::Command::new(path).spawn() {
-                            Ok(_) => context.send_viewport_cmd(egui::ViewportCommand::Close),
-                            Err(error) => self.update_status = format!("Could not open installer: {error}"),
+                        if self.startup_update && self.available_update.is_some() && self.local_server_is_idle() {
+                            let update = self.available_update.take();
+                            self.transfer_update(context, update);
+                        } else {
+                            self.finish_startup();
                         }
                     }
-                    Err(error) => self.update_status = format!("{error:#}"),
+                    Ok(UpdateEvent::Downloaded(path)) => {
+                        if self.startup_update && !self.local_server_is_idle() {
+                            self.update_status = "Update deferred while the local server is running.".into();
+                            self.finish_startup();
+                            return;
+                        }
+                        let mut installer = std::process::Command::new(path);
+                        if self.startup_update {
+                            installer.args(["/VERYSILENT", "/NORESTART", "/HIVEAUTO"]);
+                        }
+                        match installer.spawn() {
+                            Ok(_) => context.send_viewport_cmd(egui::ViewportCommand::Close),
+                            Err(error) => {
+                                self.update_status = format!("Could not open installer: {error}");
+                                self.finish_startup();
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        self.update_status = format!("{error:#}");
+                        self.finish_startup();
+                    }
                 }
             }
             Some(Err(mpsc::TryRecvError::Disconnected)) => {
                 self.update_pending = None;
                 self.update_status = "Update check stopped unexpectedly.".into();
+                self.finish_startup();
             }
             _ => {}
         }
@@ -186,7 +228,42 @@ impl App{
 impl eframe::App for App{
     fn update(&mut self,ctx:&egui::Context,_:&mut eframe::Frame){
         #[cfg(windows)]
-        self.poll_update(ctx);
+        {
+            if self.startup_update && self.first_frame && self.update_pending.is_none() && self.startup_finish.is_none() {
+                self.transfer_update(ctx, None);
+            }
+            self.poll_update(ctx);
+            if self.startup_update {
+                let ready = self.startup_finish.is_some_and(|finish| std::time::Instant::now() >= finish);
+                if ready {
+                    self.startup_update = false;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1100.0, 760.0)));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Resizable(true));
+                } else {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.vertical_centered(|ui| {
+                            ui.add_space(35.0);
+                            ui.heading(egui::RichText::new("Hive-Mind").size(30.0).color(egui::Color32::from_rgb(191, 163, 255)));
+                            ui.add_space(16.0);
+                            let status = if self.startup_finish.is_some() { "Starting workspace…" } else { &self.update_status };
+                            ui.label(status);
+                            ui.add_space(8.0);
+                            let stage = if self.startup_finish.is_some() { 1.0 }
+                                else if self.update_status.starts_with("Downloading") { 0.66 }
+                                else { 0.33 };
+                            ui.add(egui::ProgressBar::new(stage).desired_width(300.0).animate(true));
+                            ui.add_space(12.0);
+                            if ui.button("Skip update").clicked() {
+                                self.update_pending = None;
+                                self.finish_startup();
+                            }
+                        });
+                    });
+                    ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                    return;
+                }
+            }
+        }
         if self.first_frame{
             self.first_frame=false;
             if self.client_only && std::env::var("HIVE_API_URL").is_ok()&&!self.token.is_empty(){self.connect(ctx);}
@@ -415,6 +492,13 @@ impl eframe::App for App{
         if let Some(e)=self.error.clone(){egui::Window::new("Hive-Mind error").collapsible(false).show(ctx,|ui|{ui.label(e);if ui.button("Dismiss").clicked(){self.error=None;}});}
     }
 }
+fn startup_update_enabled() -> bool {
+    cfg!(windows)
+        && option_env!("HIVE_BUILD_NUMBER").is_some()
+        && std::env::args().any(|arg| arg == "--installed")
+        && !std::env::args().any(|arg| arg == "--updated")
+}
+
 fn main(){
     if std::env::args().any(|arg|arg=="--server") {
         if let Err(error) = server::main() {
@@ -435,7 +519,13 @@ fn main(){
         }
     }
     let client_only=std::env::args().any(|arg|arg=="--client");
-    let opts=eframe::NativeOptions{viewport:egui::ViewportBuilder::default().with_inner_size([1100.,760.]),..Default::default()};
+    let compact = startup_update_enabled();
+    let opts=eframe::NativeOptions{
+        viewport:egui::ViewportBuilder::default()
+            .with_inner_size(if compact {[460.,250.]} else {[1100.,760.]})
+            .with_resizable(!compact),
+        ..Default::default()
+    };
     if let Err(e)=eframe::run_native("Hive-Mind",opts,Box::new(move|cc|{let mut visuals = egui::Visuals::dark();
         visuals.panel_fill = egui::Color32::from_rgb(22, 23, 33);
         visuals.selection.bg_fill = egui::Color32::from_rgb(98, 78, 168);
