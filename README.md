@@ -18,13 +18,13 @@ Multi-account collaboration, interactive prompt refinement, and automatic vault 
 
 ## How to use
 
-Download and run `Hive-Mind-Setup.exe` from [GitHub Releases](https://github.com/Swishhyy/Hive-Mind/releases). Open Hive-Mind from the Start menu and choose **Local workspace**, **Connect to a server**, or **Host a server**.
+Download and run `Hive-Mind-Setup.exe` from [GitHub Releases](https://github.com/Swishhyy/Hive-Mind/releases). Open Hive-Mind from the Start menu and it goes straight to chat, where you can add your first AI. To connect to a server, or host one for other devices, open **Settings** and then **Connection**.
 
 ### Startup flags
 
 - `--server` starts the headless API and uses `HIVE_API_TOKEN` for authentication.
 - `--client` opens the desktop client for an existing server.
-- No mode flag opens the startup picker.
+- No mode flag opens the desktop app with a workspace on this computer.
 
 ## License
 
