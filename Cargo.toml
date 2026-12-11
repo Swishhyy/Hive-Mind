@@ -21,6 +21,9 @@ fs2 = "0.4"
 sha2 = "0.10"
 keyring = { version = "3", optional = true, features = ["windows-native", "apple-native", "linux-native"] }
 
+[build-dependencies]
+winresource = "0.1"
+
 [features]
 default = ["desktop"]
 desktop = ["dep:eframe", "dep:rfd", "dep:keyring"]

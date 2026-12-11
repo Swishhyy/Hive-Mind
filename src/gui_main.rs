@@ -855,7 +855,7 @@ fn main() {
             .with_icon(honeycomb_icon()),
         ..Default::default()
     };
-    if let Err(error) = eframe::run_native("Hive-Mind", options, Box::new(move |cc| {
+    if let Err(error) = eframe::run_native("Hive Mind", options, Box::new(move |cc| {
         theme::apply(&cc.egui_ctx);
         Ok(Box::new(App::new(client_only)))
     })) {

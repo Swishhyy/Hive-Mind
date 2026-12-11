@@ -1,6 +1,6 @@
 [Setup]
 AppId=HiveMind.Desktop
-AppName=Hive-Mind
+AppName=Hive Mind
 AppVersion=0.1.0-beta
 DefaultDirName={localappdata}\Programs\Hive-Mind
 PrivilegesRequired=lowest
@@ -10,17 +10,24 @@ OutputBaseFilename=Hive-Mind-Setup
 Compression=lzma2
 SolidCompression=yes
 CloseApplications=yes
+SetupIconFile=hive-mind.ico
+UninstallDisplayIcon={app}\Hive Mind.exe
+
+; Earlier versions used a hyphen. Remove those so only one entry is left.
+[InstallDelete]
+Type: files; Name: "{app}\Hive-Mind.exe"
+Type: files; Name: "{autoprograms}\Hive-Mind.lnk"
 
 [Files]
-Source: "..\target\release\hive-mind-gui.exe"; DestDir: "{app}"; DestName: "Hive-Mind.exe"; Flags: ignoreversion
+Source: "..\target\release\hive-mind-gui.exe"; DestDir: "{app}"; DestName: "Hive Mind.exe"; Flags: ignoreversion
 
 [Icons]
-Name: "{autoprograms}\Hive-Mind"; Filename: "{app}\Hive-Mind.exe"; Parameters: "--installed"
+Name: "{autoprograms}\Hive Mind"; Filename: "{app}\Hive Mind.exe"; Parameters: "--installed"
 
 [Run]
-Filename: "{app}\Hive-Mind.exe"; Parameters: "--installed"; Description: "Open Hive-Mind"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\Hive Mind.exe"; Parameters: "--installed"; Description: "Open Hive Mind"; Flags: nowait postinstall skipifsilent
 
-Filename: "{app}\Hive-Mind.exe"; Parameters: "--installed --updated"; Flags: nowait; Check: IsAutomaticUpdate
+Filename: "{app}\Hive Mind.exe"; Parameters: "--installed --updated"; Flags: nowait; Check: IsAutomaticUpdate
 
 [Code]
 function OpenProcess(Access: LongWord; InheritHandle: Boolean; ProcessId: LongWord): LongWord;

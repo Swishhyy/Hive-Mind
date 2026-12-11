@@ -39,7 +39,7 @@ jobs:
           New-Item -ItemType Directory -Path $workspace | Out-Null
           $setup = Start-Process -FilePath (Resolve-Path 'dist/Hive-Mind-Setup.exe') -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', ('/DIR="' + $install + '"')) -Wait -PassThru
           if ($setup.ExitCode -ne 0) { throw "Installer exit code: $($setup.ExitCode)" }
-          $app = Join-Path $install 'Hive-Mind.exe'
+          $app = Join-Path $install 'Hive Mind.exe'
           if (!(Test-Path $app)) { throw 'Installed executable missing' }
           $env:HIVE_API_TOKEN = [Guid]::NewGuid().ToString('N')
           $env:HIVE_BIND = '127.0.0.1:18787'
