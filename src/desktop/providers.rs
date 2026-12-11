@@ -197,8 +197,13 @@ const CLAUDE_MODELS: [(&str, &str); 8] = [
 ];
 
 /// A model dropdown for the tools that sign in with an account. A name can still be typed.
-fn model_picker(ui: &mut egui::Ui, form: &mut Form, detected: &Value) {
+fn model_picker(ui: &mut egui::Ui, form: &mut Form, detected: &Value, defaults: &Value) {
     field(ui, "Model");
+    // What the tool runs when nothing is chosen, once it has said.
+    let tool = match form.kind { Kind::Claude => "claude", Kind::Codex => "codex", Kind::Grok => "grok", Kind::Gemini => "gemini", _ => "" };
+    let account = if form.separate_account { form.account.as_str() } else { "" };
+    let standard = defaults[format!("{tool}|{account}")].as_str()
+        .map_or("Default".to_owned(), |model| format!("Default (now {model})"));
     let known: Vec<(String, String)> = match form.kind {
         Kind::Claude => CLAUDE_MODELS.iter().map(|(id, name)| ((*id).into(), (*name).into())).collect(),
         Kind::Codex => detected["codex_models"].as_array().into_iter().flatten()
@@ -206,15 +211,15 @@ fn model_picker(ui: &mut egui::Ui, form: &mut Form, detected: &Value) {
         _ => Vec::new(),
     };
     if known.is_empty() {
-        ui.add(egui::TextEdit::singleline(&mut form.model).desired_width(300.0).hint_text("Leave blank for the tool's default"));
+        ui.add(egui::TextEdit::singleline(&mut form.model).desired_width(300.0).hint_text(format!("Leave blank: {standard}")));
         return;
     }
     let unlisted = !form.model.is_empty() && !known.iter().any(|(id, _)| *id == form.model);
     let typing = form.typing || unlisted;
     let shown = if typing { "Another model".to_owned() }
-        else { known.iter().find(|(id, _)| *id == form.model).map_or("Default".to_owned(), |(_, name)| name.clone()) };
+        else { known.iter().find(|(id, _)| *id == form.model).map_or(standard.clone(), |(_, name)| name.clone()) };
     egui::ComboBox::from_id_salt("cli_model").width(300.0).selected_text(shown).show_ui(ui, |ui| {
-        if ui.selectable_label(!typing && form.model.is_empty(), "Default (the tool's own setting)").clicked() {
+        if ui.selectable_label(!typing && form.model.is_empty(), &standard).clicked() {
             form.model.clear();
             form.typing = false;
         }
@@ -517,6 +522,85 @@ fn window_text(window: &Value, now: u64) -> (String, f64) {
     (format!("{label} {used:.0}% used{when}"), used)
 }
 
+/// A line of usage windows, and how old the reading is.
+pub(super) fn usage_windows(ui: &mut egui::Ui, windows: &[Value], at: Option<u64>) {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_secs());
+    ui.horizontal_wrapped(|ui| {
+        ui.label(egui::RichText::new("Usage:").color(MUTED).small());
+        for window in windows {
+            let (text, _) = window_text(window, now);
+            let color = match window["state"].as_str() { Some("out") => DANGER, Some("limit") => HONEY, _ => TEXT };
+            ui.label(egui::RichText::new(text).color(color).small());
+            ui.add_space(10.0);
+        }
+        if let Some(at) = at {
+            let minutes = now.saturating_sub(at) / 60;
+            let age = match minutes { 0 => "just now".to_owned(), m if m < 60 => format!("{m}m ago"), m => format!("{}h ago", m / 60) };
+            ui.label(egui::RichText::new(format!("(as of {age})")).color(MUTED).small());
+        }
+    });
+}
+
+/// What to pick for a built-in role: the suggested model, the least that does it well, and the
+/// effort. Families rather than versions, so it does not go stale with each release.
+fn suggestion(role: &str) -> Option<(&'static str, &'static str, &'static str)> {
+    Some(match role {
+        ORCHESTRATOR | "planner" | "reviewer" => ("Claude Opus or GPT Sol", "Sonnet or Sol", "Medium"),
+        ADVISOR => ("Claude Fable or GPT Astra", "Opus or Sol", "High"),
+        "coder" => ("Claude Opus or GPT Astra", "Sonnet or Sol", "Medium"),
+        "researcher" | "writer" | "general" => ("Claude Sonnet or GPT Sol", "Haiku or Luna", "Low"),
+        _ => return None,
+    })
+}
+
+fn suggestion_line(ui: &mut egui::Ui, title: &str, role: &str) {
+    let Some((best, least, effort)) = suggestion(role) else { return };
+    let text = format!("{title}: {best} suggested, at least {least}  ·  {effort} effort");
+    ui.add(egui::Label::new(egui::RichText::new(text).color(MUTED).small()).wrap());
+}
+
+/// "out" or "limit" while an AI cannot be used, else "ok". A state past its reset time is over,
+/// and usage nobody knows counts as available.
+pub(super) fn standing(reading: &Value, now: u64) -> &'static str {
+    let until = reading["until"].as_u64().unwrap_or(0);
+    match reading["state"].as_str() {
+        _ if until != 0 && until <= now => "ok",
+        Some("out") => "out",
+        Some("limit") => "limit",
+        _ => "ok",
+    }
+}
+
+/// The banner's words when not one of `agents` can be used, and whether the user's own limit
+/// is part of it.
+pub(super) fn none_available(agents: &[(String, String)], usage: &Value, now: u64) -> Option<(String, bool)> {
+    if agents.is_empty() { return None; }
+    let states: Vec<&str> = agents.iter().map(|(id, _)| standing(&usage[id], now)).collect();
+    if states.contains(&"ok") { return None; }
+    let limited = states.contains(&"limit");
+    let why = match (limited, states.contains(&"out")) {
+        (true, false) => "every one is past your usage limit",
+        (false, _) => "every one has used up its plan",
+        (true, true) => "every one is used up or past your usage limit",
+    };
+    let soonest = agents.iter().filter_map(|(id, _)| usage[id]["until"].as_u64()).filter(|until| *until > now).min();
+    let back = soonest.map(|until| match (until - now).div_ceil(60) {
+        m if m >= 1440 => format!(" The first is back in {}d {}h.", m / 1440, m % 1440 / 60),
+        m if m >= 60 => format!(" The first is back in {}h {}m.", m / 60, m % 60),
+        m => format!(" The first is back in {m}m."),
+    }).unwrap_or_default();
+    Some((format!("No AI is available: {why}.{back}"), limited))
+}
+
+/// The titles of the roles `held` says nobody has. The advisor is optional, and a missing
+/// orchestrator has its own notice.
+fn unfilled(roles: &[Value], held: impl Fn(&str) -> bool) -> Vec<String> {
+    roles.iter().filter_map(|role| {
+        let id = role["id"].as_str().filter(|id| !is_lead(id) && !held(id))?;
+        Some(role["title"].as_str().unwrap_or(id).to_owned())
+    }).collect()
+}
+
 impl App {
     fn taken(&self, name: &str) -> bool {
         self.config.as_ref().is_some_and(|c| c["agents"].get(name).is_some())
@@ -594,29 +678,11 @@ impl App {
         let reported = self.usage.get(name);
         let windows = reported.and_then(|value| value.as_array().or_else(|| value["windows"].as_array()));
         let Some(windows) = windows else {
-            let text = match (self.usage.is_null(), kind) {
-                (true, _) => "Usage: checking…",
-                (false, Kind::Claude) => "Usage: shows after Claude answers here. Press Test to check now.",
-                (false, _) => "Usage: not available right now",
-            };
+            let text = if self.usage.is_null() { "Usage: checking…" } else { "Usage: not available right now" };
             ui.label(egui::RichText::new(text).color(MUTED).small());
             return;
         };
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_secs());
-        ui.horizontal_wrapped(|ui| {
-            ui.label(egui::RichText::new("Usage:").color(MUTED).small());
-            for window in windows {
-                let (text, used) = window_text(window, now);
-                let color = if used >= 95.0 { DANGER } else if used >= 80.0 { HONEY } else { TEXT };
-                ui.label(egui::RichText::new(text).color(color).small());
-                ui.add_space(10.0);
-            }
-            if let Some(at) = reported.and_then(|value| value["at"].as_u64()) {
-                let minutes = now.saturating_sub(at) / 60;
-                let age = match minutes { 0 => "just now".to_owned(), m if m < 60 => format!("{m}m ago"), m => format!("{}h ago", m / 60) };
-                ui.label(egui::RichText::new(format!("(as of {age})")).color(MUTED).small());
-            }
-        });
+        usage_windows(ui, windows, reported.and_then(|value| value["at"].as_u64()));
     }
 
     pub(super) fn providers_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -631,7 +697,7 @@ impl App {
         });
         if refresh {
             self.usage = Value::Null;
-            self.get(ctx, "usage", "usage");
+            self.check_usage(ctx);
         }
         if add {
             self.provider_form = Some(self.new_form(Kind::Codex));
@@ -650,12 +716,33 @@ impl App {
         let head = self.workspace["head"].as_str().unwrap_or_default().to_owned();
         let advisor = self.workspace["advisor"].as_str().unwrap_or_default().to_owned();
         if head.is_empty() && agents.len() > 1 {
-            let how = if holders(&config, ORCHESTRATOR).len() > 1 { "Use first" } else { "Make orchestrator" };
+            let how = if holders(&config, ORCHESTRATOR).len() > 1 { "Make primary" } else { "Make orchestrator" };
             card(ui, |ui| {
                 ui.strong("No orchestrator yet");
                 ui.label(format!("Press {how} on the AI you want to talk to. It hands work to the others."));
             });
         }
+        let empty = unfilled(&self.roles, |role| !holders(&config, role).is_empty());
+        if !empty.is_empty() {
+            egui::Frame::new().fill(FIELD).stroke(Stroke::new(1.0_f32, HONEY)).corner_radius(12).inner_margin(14).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(egui::RichText::new(format!("No AI has these roles: {}", empty.join(", "))).color(HONEY).strong());
+                ui.add(egui::Label::new(egui::RichText::new(
+                    "The orchestrator gives that work to whoever it thinks fits. To choose yourself, press Edit on an AI and tick the role.")
+                    .color(MUTED)).wrap());
+            });
+            ui.add_space(8.0);
+        }
+        egui::CollapsingHeader::new("Which model for which role?").show(ui, |ui| {
+            let mut roles: Vec<(&str, &str)> = self.roles.iter()
+                .filter_map(|role| Some((role["id"].as_str()?, role["title"].as_str()?))).collect();
+            roles.sort_by_key(|(id, _)| (*id != ORCHESTRATOR, *id != ADVISOR));
+            for (id, title) in roles { suggestion_line(ui, title, id); }
+            ui.add(egui::Label::new(egui::RichText::new(
+                "Only suggestions: any AI can hold any role. Higher effort is slower and uses more of your plan. \
+                 A reviewer from a different company than your coder tends to catch more.").color(MUTED).small()).wrap());
+        });
+        ui.add_space(8.0);
         let mut promote = None;
         let mut allow = None;
         let admin = self.workspace["admin"] == true;
@@ -674,19 +761,25 @@ impl App {
                 .and_then(|a| a["detail"].as_str()).unwrap_or_default().to_owned();
             let behind = behind_in(&config, name);
             let (mut test, mut edit, mut sign_in, mut install) = (false, false, false, false);
-            card(ui, |ui| {
+            let (edge, word) = match standing(&self.usage[name.as_str()], hive_mind::usage::now()) {
+                "out" => (DANGER, "Used up"),
+                "limit" => (HONEY, "Paused at your limit"),
+                _ => (EDGE, ""),
+            };
+            edged_card(ui, edge, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new(name).strong().size(16.0));
+                    if !word.is_empty() { ui.label(egui::RichText::new(word).color(edge).strong()); }
                     if *name == head { badge(ui, "Orchestrator"); }
                     if *name == advisor { badge(ui, "Advisor"); }
-                    for role in &first { badge(ui, &format!("First {role}")); }
+                    for role in &first { badge(ui, &format!("Primary {role}")); }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         edit = ui.button("Edit").clicked();
                         let running = matches!(self.tests.get(name), Some(Test::Running));
                         test = ui.add_enabled(!running && !self.replying(), egui::Button::new("Test"))
                             .on_disabled_hover_text("Wait for the current reply to finish").clicked();
                         if !behind.is_empty() {
-                            ui.add_enabled_ui(!self.replying(), |ui| ui.menu_button("Use first", |ui| {
+                            ui.add_enabled_ui(!self.replying(), |ui| ui.menu_button("Make primary", |ui| {
                                 for role in &behind {
                                     if ui.button(format!("as {}", self.role_title(role))).clicked() {
                                         promote = Some((name.clone(), role.clone()));
@@ -784,7 +877,7 @@ impl App {
             .on_disabled_hover_text("Chats and sections are filed under this name, so it cannot change");
 
         if form.kind.command().is_some() {
-            model_picker(ui, &mut form, &self.detected);
+            model_picker(ui, &mut form, &self.detected, &self.workspace["defaults"]);
         }
         if matches!(form.kind, Kind::Codex | Kind::Claude) {
             effort_picker(ui, &mut form);
@@ -866,6 +959,14 @@ impl App {
                 if !about.is_empty() { box_.on_hover_text(about); }
             }
         });
+        for (id, title, _) in choices.iter().filter(|(id, _, _)| form.roles.contains(id)) {
+            suggestion_line(ui, title, id);
+        }
+        let empty = unfilled(&self.roles, |role| form.roles.iter().any(|held| held == role)
+            || self.config.as_ref().is_some_and(|config| holders(config, role).iter().any(|name| *name != form.name)));
+        if !empty.is_empty() {
+            ui.add(egui::Label::new(egui::RichText::new(format!("Still no AI for: {}", empty.join(", "))).color(HONEY).small()).wrap());
+        }
         let mut shared = false;
         for (id, title, _) in &choices {
             if !form.roles.contains(id) { continue; }
@@ -877,13 +978,13 @@ impl App {
             // Say who stays in front if this is left unticked.
             let now = self.config.as_ref().and_then(|config| chosen(config, id)).filter(|name| *name != form.name)
                 .map_or_else(|| format!("also: {}", others.join(", ")), |name| format!("now {name}"));
-            if ui.checkbox(&mut on, format!("Use this one first as {title} ({now})")).changed() {
+            if ui.checkbox(&mut on, format!("Primary {title} ({now})")).changed() {
                 form.first.retain(|role| role != id);
                 if on { form.first.push(id.clone()); }
             }
         }
         if shared {
-            ui.label(egui::RichText::new("If one fails, the next takes over and uses its own allowance.").color(MUTED).small());
+            ui.label(egui::RichText::new("The primary goes first. If it fails or reaches your usage limit, the next takes over and uses its own allowance.").color(MUTED).small());
         }
 
         field(ui, "Rules");
@@ -1022,7 +1123,7 @@ impl App {
                 self.test(ctx, name);
             }
         }
-        self.get(ctx, "usage", "usage");
+        self.check_usage(ctx);
     }
 
     fn remove_provider(&mut self, ctx: &egui::Context, name: &str) {
@@ -1091,7 +1192,7 @@ impl App {
             .filter(|id| !works(id) && *id != form.head && *id != form.advisor).collect();
         ui.label(format!("Can be handed tasks: {}", if specialists.is_empty() { "nobody".into() } else { specialists.join(", ") }));
         if !waiting.is_empty() {
-            ui.label(egui::RichText::new(format!("Backups, used if the one in front fails: {}", waiting.join(", "))).color(MUTED));
+            ui.label(egui::RichText::new(format!("Backups, used if the primary cannot answer: {}", waiting.join(", "))).color(MUTED));
         }
         ui.add_space(8.0);
         let replying = self.turn.as_ref().is_some_and(|turn| turn.view["state"] == "working");
@@ -1124,6 +1225,27 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_built_in_role_has_a_suggested_model() {
+        for role in [ORCHESTRATOR, ADVISOR, "general", "coder", "reviewer", "researcher", "writer", "planner"] {
+            assert!(suggestion(role).is_some(), "{role}");
+        }
+        assert!(suggestion("something-of-your-own").is_none());
+    }
+
+    #[test]
+    fn the_banner_shows_only_when_not_one_ai_can_be_used() {
+        let agents = vec![("claude".to_owned(), String::new()), ("codex".to_owned(), String::new())];
+        let usage = json!({"claude": {"state": "out", "until": 8200}, "codex": {"state": "limit", "until": 9000}});
+        let (text, limited) = none_available(&agents, &usage, 1000).unwrap();
+        assert_eq!(text, "No AI is available: every one is used up or past your usage limit. The first is back in 2h 0m.");
+        assert!(limited);
+        // Once one has reset, or its usage is unknown, there is somebody to ask.
+        assert!(none_available(&agents, &usage, 8200).is_none());
+        assert!(none_available(&agents, &json!({"claude": {"state": "out"}}), 1000).is_none());
+        assert!(none_available(&[], &usage, 1000).is_none());
+    }
 
     #[test]
     fn an_ai_keeps_its_other_roles_when_it_becomes_orchestrator() {

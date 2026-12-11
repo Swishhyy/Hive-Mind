@@ -1,5 +1,6 @@
 //! The folder being worked on: its files, Git, instructions and notes.
 
+pub mod attachments;
 pub mod folder;
 pub mod git;
 pub mod github;

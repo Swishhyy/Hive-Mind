@@ -107,8 +107,14 @@ pub async fn operation(server: &Server, cwd: &Path, call: Option<(&str, Value)>,
         return timeout(Duration::from_secs(seconds), over_http(server, call)).await.context("MCP operation timed out")?;
     }
     timeout(Duration::from_secs(seconds), async {
-        let mut child = Command::new(&server.program).args(&server.args).envs(&server.env).current_dir(cwd)
-            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).kill_on_drop(true).spawn()?;
+        let mut command = Command::new(&server.program);
+        command.args(&server.args).envs(&server.env).current_dir(cwd)
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).kill_on_drop(true);
+        // The desktop's local server has no console; keep the editor's bridge from opening one.
+        #[cfg(windows)]
+        command.creation_flags(0x0800_0000);
+        let mut child = command.spawn()
+            .with_context(|| format!("Could not start {}. Is it installed?", server.program))?;
         let input = child.stdin.take().context("Missing MCP stdin")?;
         let output = BufReader::new(child.stdout.take().context("Missing MCP stdout")?);
         let mut client = Client { _child: child, input, output, id: 0 };
@@ -133,6 +139,27 @@ pub async fn operation(server: &Server, cwd: &Path, call: Option<(&str, Value)>,
             }
         }
     }).await.context("MCP operation timed out")?
+}
+
+/// Whether a server can be talked to right now, with why: "connected", "disconnected" (nothing
+/// answers, usually because the editor is closed), "error" (it or its settings are wrong) or
+/// "unknown" (a kind this app cannot check, though the AIs can use it).
+pub async fn status(server: &Server, cwd: &Path, seconds: u64) -> (&'static str, String) {
+    if let Err(error) = server.check() { return ("error", error.to_string()); }
+    if server.sse { return ("unknown", "This kind of address cannot be checked here. The AIs can still use it".into()); }
+    match operation(server, cwd, None, seconds).await {
+        Ok(found) => ("connected", format!("{} tools", found["tools"].as_array().map_or(0, Vec::len))),
+        Err(error) => {
+            let gone = error.chain().any(|cause| {
+                cause.downcast_ref::<reqwest::Error>().is_some_and(|e| e.is_connect() || e.is_timeout())
+                    || cause.downcast_ref::<tokio::time::error::Elapsed>().is_some()
+                    // It quit before it could be spoken to.
+                    || cause.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::BrokenPipe)
+                    || cause.to_string() == "MCP server closed stdout"
+            });
+            (if gone { "disconnected" } else { "error" }, format!("{error:#}"))
+        }
+    }
 }
 
 /// One message to a listening server, and its answer to it. The answer may arrive as plain
@@ -214,6 +241,22 @@ mod tests {
         let found = operation(&server, Path::new("."), None, 20).await.unwrap();
         assert_eq!(found["tools"][0]["name"], "open");
         task.abort();
+    }
+
+    #[tokio::test]
+    async fn a_closed_editor_is_disconnected_and_a_bad_entry_is_an_error() {
+        // A port nothing listens on.
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let closed = Server { url: Some(format!("http://127.0.0.1:{port}/mcp")), ..Server::default() };
+        assert_eq!(status(&closed, Path::new("."), 10).await.0, "disconnected");
+        let older = Server { url: closed.url.clone(), sse: true, ..Server::default() };
+        assert_eq!(status(&older, Path::new("."), 10).await.0, "unknown");
+        let missing = Server { program: "no-such-program-here".into(), ..Server::default() };
+        let (state, why) = status(&missing, Path::new("."), 10).await;
+        assert!(state == "error" && why.contains("Is it installed?"), "{why}");
+        let silent = Server { program: if cfg!(windows) { "cmd.exe" } else { "true" }.into(),
+            args: if cfg!(windows) { vec!["/c".into(), "exit".into()] } else { Vec::new() }, ..Server::default() };
+        assert_eq!(status(&silent, Path::new("."), 10).await.0, "disconnected");
     }
 
     #[test]

@@ -15,6 +15,8 @@ All endpoints except GET /health require a bearer token. GET /v1/projects lists 
 - POST memory/search: query
 - GET tools (owner)
 - POST mcp: server, optional tool, arguments, approved (administrator)
+- POST mcp/status: approved; whether each added server answers: connected, disconnected, error, or unknown for a kind that cannot be checked (administrator)
+- POST turns: with, message, thread, and optionally files, a list of name and base64 data (pictures or text, up to 5, 8 MB each, 15 MB together)
 
 For remote users configure TLS via a reverse proxy. Tokens are not persisted by the desktop yet. Local server lifecycle/reconnect, account management UI, distributed worker protocol remain unfinished. Multiple server processes must never use the same workspace concurrently.
 

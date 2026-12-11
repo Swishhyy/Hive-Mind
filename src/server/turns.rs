@@ -1,11 +1,21 @@
 //! A chat message handled in the background, so the app can show who is working and stop it.
 
+use hive_mind::attachments::{self, Attached, Upload};
 use super::*;
+use hive_mind::activity;
 use std::path::Path as FsPath;
 use team::{Assignment, Plan, Progress, Step};
 use tokio::task::AbortHandle;
 
 const KEPT: usize = 50;
+/// How many of the latest steps the app is shown.
+const SHOWN: usize = 4;
+
+#[derive(Clone, Serialize)]
+struct Doing {
+    who: String,
+    what: String,
+}
 
 pub(super) type Turns = Arc<std::sync::Mutex<BTreeMap<String, Turn>>>;
 
@@ -16,8 +26,22 @@ pub(super) struct View {
     state: String,
     phase: String,
     steps: Vec<Step>,
+    /// What the AIs are doing right now, oldest first. Only some tools report it.
+    activity: Vec<Doing>,
     answer: String,
     error: String,
+    /// Set when a usage limit stopped the reply and the user may allow it once: "other" lets
+    /// another AI do it, "anyway" goes past the limit.
+    offer: String,
+}
+
+impl View {
+    fn noted(&mut self, who: &str, what: &str) {
+        if self.activity.last().is_some_and(|last| last.who == who && last.what == what) { return; }
+        if self.activity.last().is_some_and(|last| last.who == who && last.what == "Thinking") { self.activity.pop(); }
+        self.activity.push(Doing { who: who.to_owned(), what: what.to_owned() });
+        if self.activity.len() > SHOWN { self.activity.remove(0); }
+    }
 }
 
 #[derive(Clone, Deserialize)]
@@ -31,6 +55,26 @@ pub(super) struct Request {
     /// The imported vaults this chat reads, by folder name.
     #[serde(default)]
     vaults: Vec<String>,
+    /// The user allowed this one reply past a usage limit.
+    #[serde(default)]
+    any_ai: bool,
+    /// Pictures and text files sent with the message.
+    #[serde(default)]
+    files: Vec<Upload>,
+    /// The server's copies of them, once saved.
+    #[serde(skip)]
+    attached: Vec<Attached>,
+    /// The message as the history keeps it, naming what was attached.
+    #[serde(skip)]
+    said: String,
+}
+
+/// Removes a turn's attached files when its work ends, however it ends.
+struct Copies(Option<(std::path::PathBuf, String)>);
+impl Drop for Copies {
+    fn drop(&mut self) {
+        if let Some((root, turn)) = &self.0 { attachments::remove(root, turn); }
+    }
 }
 
 pub(super) struct Turn {
@@ -115,7 +159,7 @@ fn change(turns: &Turns, id: &str, update: impl FnOnce(&mut Turn)) {
 }
 
 /// Checks everything that can fail at once, then runs the turn in the background.
-fn launch(app: &App, user: &Identity, project: &Project, id: String, request: Request,
+fn launch(app: &App, user: &Identity, project: &Project, id: String, mut request: Request,
     approved: Option<(Vec<Assignment>, Progress)>) -> Result<(), ApiError> {
     let guard = project.gate.clone().try_lock_owned()
         .map_err(|_| err(StatusCode::CONFLICT, Code::Task, "Another reply is still being written in this project"))?;
@@ -133,8 +177,18 @@ fn launch(app: &App, user: &Identity, project: &Project, id: String, request: Re
         .and_then(|wanted| read_sections(project, &user.name).sections.into_iter().find(|s| s.id == *wanted))
         .map(|section| section.members).unwrap_or_default();
     let lead = lead(&config, &request.with, section_members).map_err(task_error)?;
+    // Refused before the message is kept, so a bad file leaves no unanswered message behind.
+    let uploads = std::mem::take(&mut request.files);
+    let checked = attachments::check(&uploads).map_err(task_error)?;
     let history_path = history_path(&project.root, &user.name, &request.with, request.thread);
-    let history = begin_history(&history_path, &request.message).map_err(task_error)?;
+    // History names what was attached; the files themselves are not kept.
+    if request.said.is_empty() {
+        request.said = if uploads.is_empty() { request.message.clone() } else {
+            format!("{}\n\n[attached: {}]", request.message,
+                uploads.iter().map(|file| file.name.as_str()).collect::<Vec<_>>().join(", "))
+        };
+    }
+    let history = begin_history(&history_path, &request.said).map_err(task_error)?;
     let first = match &lead { Lead::Team { head, .. } => head, Lead::Direct(agent) => agent };
     let provider = &config.agents.get(first)
         .ok_or_else(|| err(StatusCode::BAD_REQUEST, Code::Configuration, "That AI is no longer set up"))?.provider;
@@ -152,15 +206,28 @@ fn launch(app: &App, user: &Identity, project: &Project, id: String, request: Re
     let folder = config.work_folder.as_ref().filter(|_| user.admin)
         .map(|work| hive_mind::folder::check(&work.path, work.edits).map(|path| (path, work.edits)))
         .transpose().map_err(task_error)?;
+    // A plan that was waiting for Go already has its copies.
+    if !checked.is_empty() {
+        request.attached = attachments::save(&project.root, &id, checked).map_err(task_error)?;
+    }
     audit(project, user, "chat");
     let committing = folder.as_ref().is_some_and(|(_, edits)| *edits) && config.git.auto_commit;
 
     let (turns, root, turn_id) = (app.turns.clone(), project.root.clone(), id.clone());
     let task = tokio::spawn(async move {
+        let mut copies = Copies((!request.attached.is_empty()).then(|| (root.clone(), turn_id.clone())));
         let _held = (guard, slot);
+        let mut config = config;
+        if config.limits.short.is_some() || config.limits.weekly.is_some() {
+            change(&turns, &turn_id, |turn| turn.view.phase = "Checking your usage limits".into());
+            config.over = hive_mind::usage::past_limits(&config, &root).await;
+        }
+        config.any_ai = request.any_ai;
         let report = {
             let (turns, id) = (turns.clone(), turn_id.clone());
             move |progress: &Progress| change(&turns, &id, |turn| {
+                // A new stage starts with a clean list, so nothing old looks current.
+                if turn.view.phase != progress.phase { turn.view.activity.clear(); }
                 turn.view.phase = progress.phase.clone();
                 turn.view.steps = progress.steps.clone();
             })
@@ -186,9 +253,14 @@ fn launch(app: &App, user: &Identity, project: &Project, id: String, request: Re
             None => None,
         };
         let work = team::Request { config: &config, root: &root, message: &request.message, background: &background,
-            members: &members, folder: folder.as_ref().map(|(path, edits)| (path.as_path(), *edits)) };
+            members: &members, folder: folder.as_ref().map(|(path, edits)| (path.as_path(), *edits)),
+            attached: &request.attached };
+        let sink: activity::Sink = {
+            let (turns, id) = (turns.clone(), turn_id.clone());
+            Arc::new(move |who: &str, what: &str| change(&turns, &id, |turn| turn.view.noted(who, what)))
+        };
         // Ok(None) means the plan is waiting for the user.
-        let outcome: Result<Option<String>> = async {
+        let outcome: Result<Option<String>> = activity::watched(Some(sink), "", async {
             match (&lead, approved) {
                 (Lead::Direct(agent), _) => {
                     report(&Progress::doing(format!("{agent} is writing")));
@@ -212,7 +284,9 @@ fn launch(app: &App, user: &Identity, project: &Project, id: String, request: Re
                     }
                 },
             }
-        }.await;
+        }).await;
+        // A plan waiting for Go keeps its files.
+        if matches!(outcome, Ok(None)) { copies.0 = None; }
         // The user is told which files changed, whatever the reply says.
         let (changed, files) = match writable.zip(before) {
             Some((path, before)) => tokio::task::spawn_blocking(move || {
@@ -241,7 +315,7 @@ fn launch(app: &App, user: &Identity, project: &Project, id: String, request: Re
         }));
         let outcome = outcome.and_then(|answer| {
             if let Some(answer) = &answer {
-                finish_history(&history_path, &request.message, answer)?;
+                finish_history(&history_path, &request.said, answer)?;
             }
             Ok(answer)
         });
@@ -251,6 +325,16 @@ fn launch(app: &App, user: &Identity, project: &Project, id: String, request: Re
                 turn.view.answer = answer;
             }),
             Ok(None) => {}
+            Err(error) if error.downcast_ref::<team::OverLimit>().is_some() => {
+                let other = error.downcast_ref::<team::OverLimit>().is_some_and(|limit| limit.other);
+                let mut text = format!("{error:#}");
+                if let Some(line) = &changed { text = format!("{text}\n\n{line}"); }
+                change(&turns, &turn_id, |turn| {
+                    turn.view.state = "failed".into();
+                    turn.view.error = text;
+                    turn.view.offer = if other { "other" } else { "anyway" }.into();
+                });
+            }
             Err(error) => {
                 let mut text = format!("{}: {error:#}", provider_code(&error).label());
                 if let Some(line) = &changed { text = format!("{text}\n\n{line}"); }
@@ -284,6 +368,8 @@ pub(super) async fn start(State(app): State<App>, h: HeaderMap, Path(id): Path<S
             let Some(oldest) = turns.iter().filter(|(_, turn)| turn.view.state != "working")
                 .min_by_key(|(_, turn)| turn.order).map(|(id, _)| id.clone()) else { break };
             turns.remove(&oldest);
+            // A plan that was never started still has its files.
+            attachments::remove(&project.root, &oldest);
         }
         let order = turns.values().map(|turn| turn.order).max().unwrap_or(0) + 1;
         turns.insert(turn_id.clone(), Turn {
@@ -318,7 +404,7 @@ pub(super) async fn show(State(app): State<App>, h: HeaderMap, Path((id, turn)):
 }
 
 pub(super) async fn stop(State(app): State<App>, h: HeaderMap, Path((id, turn)): Path<(String, String)>) -> Reply {
-    let (user, _) = access(&app, &h, &id, true, false)?;
+    let (user, project) = access(&app, &h, &id, true, false)?;
     let view = owned(&app, &id, &user, &turn, |turn| {
         if matches!(turn.view.state.as_str(), "working" | "waiting") {
             turn.view.state = "stopped".into();
@@ -328,6 +414,8 @@ pub(super) async fn stop(State(app): State<App>, h: HeaderMap, Path((id, turn)):
         }
         turn.view.clone()
     })?;
+    // Running work removes its own files; a waiting plan has no task left to do it.
+    if view.state == "stopped" { attachments::remove(&project.root, &turn); }
     Ok(Json(json!(view)))
 }
 
@@ -344,4 +432,23 @@ pub(super) async fn go(State(app): State<App>, h: HeaderMap, Path((id, turn)): P
         return Err(error);
     }
     Ok(Json(json!({"turn": turn})))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_latest_steps_are_kept() {
+        let mut view = View::default();
+        for what in ["Thinking", "Thinking", "Reading a.rs", "Reading b.rs", "Reading c.rs", "Writing"] {
+            view.noted("claude", what);
+        }
+        let said = |view: &View| view.activity.iter().map(|line| line.what.clone()).collect::<Vec<_>>();
+        assert_eq!(said(&view), ["Reading a.rs", "Reading b.rs", "Reading c.rs", "Writing"]);
+        // "Thinking" shows while it is the latest thing, then makes way.
+        view.noted("claude", "Thinking");
+        view.noted("claude", "Reading d.rs");
+        assert_eq!(said(&view), ["Reading b.rs", "Reading c.rs", "Writing", "Reading d.rs"]);
+    }
 }

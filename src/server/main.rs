@@ -78,29 +78,40 @@ fn ran_models(root:&FsPath)->BTreeMap<String,Ran>{
 fn asked_model(provider:&Provider)->String{
     match provider{Provider::Command{model,..}=>model.clone().unwrap_or_default(),_=>String::new()}
 }
-/// The provider with an alias replaced by the version it last ran as.
+/// The provider with an alias or the tool's default replaced by the version it runs as,
+/// where that is known.
 fn resolved(root:&FsPath,name:&str,provider:&Provider)->Provider{
     let mut shown=provider.clone();
-    if let Some(ran)=ran_models(root).remove(name).filter(|ran|ran.asked==asked_model(provider)){
-        if let Provider::Command{model,..}=&mut shown{*model=Some(ran.ran);}
+    let tested=ran_models(root).remove(name).filter(|ran|ran.asked==asked_model(provider)).map(|ran|ran.ran);
+    if let Provider::Command{program,args,account,model,..}=&mut shown{
+        let asked=model.clone().unwrap_or_default();
+        let seen=cli::Connector::identify(program,args)
+            .and_then(|tool|hive_mind::usage::model_for(&hive_mind::usage::models(root),tool,account.as_deref(),&asked));
+        if let Some(ran)=seen.or(tested){*model=Some(ran);}
     }
     shown
 }
-fn via(provider:&Provider)->String{
+/// `standard` says no model was chosen, so the tool's own default runs.
+fn via(provider:&Provider,standard:bool)->String{
     match provider{
         Provider::Ollama{model,..}=>format!("Ollama {model}"),
         Provider::OpenAiCompatible{model,..}=>format!("API {model}"),
         Provider::McpTool{..}=>"MCP tool".into(),
         Provider::Command{program,args,account,model,..}=>{
-            let name=cli::Connector::identify(program,args).map(cli::Connector::name).unwrap_or("Command");
-            let name=match model{Some(model)=>format!("{name}  ·  {}",cli::model_label(model)),None=>name.into()};
+            let known=cli::Connector::identify(program,args);
+            let name=known.map(cli::Connector::name).unwrap_or("Command");
+            let name=match model{
+                Some(model)=>format!("{name}  ·  {}{}",cli::model_label(model),if standard{" (default)"}else{""}),
+                None if known.is_some()=>format!("{name}  ·  Default model"),
+                None=>name.into(),
+            };
             match account{Some(account)=>format!("{name} ({account})"),None=>name}
         }
     }
 }
 /// `via` with how hard it thinks, for the tools where that can be chosen.
-fn detail(provider:&Provider)->String{
-    let short=via(provider);
+fn detail(provider:&Provider,standard:bool)->String{
+    let short=via(provider,standard);
     let Provider::Command{program,args,effort,..}=provider else{return short;};
     if !matches!(cli::Connector::identify(program,args),Some(cli::Connector::Codex|cli::Connector::Claude)){return short;}
     let effort=match effort.as_deref().unwrap_or("medium"){"low"=>"Low","high"=>"High","xhigh"=>"Extra high","max"=>"Max",_=>"Medium"};
@@ -112,8 +123,16 @@ async fn assistants(State(a):State<App>,h:HeaderMap,Path(id):Path<String>)->Repl
     let agents:Vec<Value>=c.agents.iter().map(|(id,agent)|{
         let shown=resolved(&p.root,id,&agent.provider);
         // The menu in chat has little room, so it names just the model when there is one.
-        let short=match &shown{Provider::Command{model:Some(model),..}=>cli::model_label(model),_=>via(&shown)};
-        json!({"id":id,"role":agent.role,"roles":agent.roles().collect::<Vec<_>>(),"via":via(&shown),"detail":detail(&shown),"short":short})
+        let standard=asked_model(&agent.provider).is_empty();
+        let short=match &shown{Provider::Command{model:Some(model),..}=>cli::model_label(model),_=>via(&shown,false).replace("  ·  Default model","")};
+        json!({"id":id,"role":agent.role,"roles":agent.roles().collect::<Vec<_>>(),"via":via(&shown,standard),"detail":detail(&shown,standard),"short":short})
+    }).collect();
+    // What "Default" means for each tool and sign-in, for the model menu.
+    let defaults:BTreeMap<String,String>=hive_mind::usage::models(&p.root).into_iter().filter_map(|(key,ran)|{
+        let mut parts=key.splitn(3,'|');
+        let (name,account,asked)=(parts.next()?,parts.next()?,parts.next()?);
+        let tool=[cli::Connector::Claude,cli::Connector::Codex,cli::Connector::Grok,cli::Connector::Antigravity].into_iter().find(|tool|tool.name()==name)?;
+        asked.is_empty().then(||(format!("{}|{account}",tool_key(tool)),cli::model_label(&ran)))
     }).collect();
     let head=team::head_id(&c).ok();
     let advisor=team::advisor_id(&c,head.unwrap_or_default());
@@ -122,7 +141,7 @@ async fn assistants(State(a):State<App>,h:HeaderMap,Path(id):Path<String>)->Repl
         None=>None,
     };
     let vaults:Vec<Value>=memory::vaults(&c.vault).into_iter().map(|(id,name)|json!({"id":id,"name":name})).collect();
-    Ok(Json(json!({"vaults":vaults,"repository":repository,"assistants":c.assistants,"agents":agents,"head":head,"advisor":advisor,"preferred":c.team.preferred,"head_reviews":c.team.head_reviews,
+    Ok(Json(json!({"defaults":defaults,"vaults":vaults,"repository":repository,"assistants":c.assistants,"agents":agents,"head":head,"advisor":advisor,"preferred":c.team.preferred,"head_reviews":c.team.head_reviews,
         "admin":user.admin,"folder":c.work_folder.filter(|_|user.admin)})))
 }
 async fn get_config(State(a):State<App>,h:HeaderMap,Path(id):Path<String>)->Reply{
@@ -462,36 +481,49 @@ async fn detect(State(a):State<App>,h:HeaderMap,Path(id):Path<String>)->Reply{
 async fn usage(State(a):State<App>,h:HeaderMap,Path(id):Path<String>)->Reply{
     let p=operator(&a,&h,&id).await?;
     let c=config(&p).map_err(task_error)?;
-    let mut asked:BTreeMap<(String,Option<String>,String),Value>=BTreeMap::new();
-    let mut used=serde_json::Map::new();
-    let claude=cli::claude_usage(&p.root);
-    for (name,agent) in &c.agents{
-        let Provider::Command{program,args,account,model,..}=&agent.provider else{continue;};
+    let now=hive_mind::usage::now();
+    let usage:BTreeMap<String,Option<Value>>=hive_mind::usage::readings(&c,&p.root,30).await.into_iter()
+        .map(|(name,reading)|(name,reading.map(|reading|hive_mind::usage::marked(&c.limits,&reading,now)))).collect();
+    Ok(Json(json!({"usage":usage})))
+}
+/// Who each installed tool is signed in as, for the usual sign-in and every separate account
+/// an AI uses. Only the server operator may see it, and emails arrive already hidden.
+async fn accounts(State(a):State<App>,h:HeaderMap,Path(id):Path<String>)->Reply{
+    let p=operator(&a,&h,&id).await?;
+    let c=config(&p).map_err(task_error)?;
+    let mut wanted:std::collections::BTreeSet<(&str,Option<String>)>=["claude","codex","grok","gemini"].into_iter().map(|tool|(tool,None)).collect();
+    for agent in c.agents.values(){
+        let Provider::Command{program,args,account:Some(account),..}=&agent.provider else{continue;};
         let Some(connector)=cli::Connector::identify(program,args) else{continue;};
-        if connector==cli::Connector::Claude{
-            if let Some(seen)=claude.get(account.as_deref().unwrap_or_default()){used.insert(name.clone(),seen.clone());}
-            continue;
-        }
-        if c.autonomy.provider(&agent.provider).is_err(){continue;}
-        // Antigravity's limits depend on which family of model is used.
-        let model=if connector==cli::Connector::Antigravity{model.clone().unwrap_or_default()}else{String::new()};
-        let key=(connector.name().to_owned(),account.clone(),model.clone());
-        if !asked.contains_key(&key){
-            let mut windows=None;
-            if let Ok(mut executable)=cli::resolve(program,args,&p.root){
-                let ready=account.as_deref().is_none_or(|account|executable.use_account(Some(connector),account).is_ok());
-                if ready{windows=match connector{
-                    cli::Connector::Codex=>cli::codex_usage(&executable,&p.root).await,
-                    cli::Connector::Grok=>cli::grok_usage(&executable,&p.root).await,
-                    cli::Connector::Antigravity=>cli::antigravity_usage(&executable,&p.root,&model).await,
-                    cli::Connector::Claude=>None,
-                };}
-            }
-            asked.insert(key.clone(),json!(windows));
-        }
-        used.insert(name.clone(),asked[&key].clone());
+        wanted.insert((tool_key(connector),Some(account.clone())));
     }
-    Ok(Json(json!({"usage":used})))
+    let claude=cli::claude_usage(&p.root);
+    let mut asking=tokio::task::JoinSet::new();
+    for (tool,account) in wanted{
+        let (connector,program)=match tool{
+            "claude"=>(cli::Connector::Claude,"claude"),"codex"=>(cli::Connector::Codex,"codex"),
+            "grok"=>(cli::Connector::Grok,"grok"),_=>(cli::Connector::Antigravity,"agy"),
+        };
+        let Ok(mut executable)=cli::resolve(program,&[],&p.root) else{continue;};
+        if account.as_deref().is_some_and(|account|executable.use_account(Some(connector),account).is_err()){continue;}
+        let seen=(connector==cli::Connector::Claude).then(||claude.get(account.as_deref().unwrap_or_default()).cloned()).flatten();
+        let (root,limits)=(p.root.clone(),c.limits.clone());
+        asking.spawn(async move{
+            let (who,windows)=cli::account(connector,&executable,&root).await;
+            let now=hive_mind::usage::now();
+            // Asked now is better than what came with the last reply.
+            let usage=windows.map(|windows|hive_mind::usage::Reading{at:now,windows})
+                .or_else(||seen.and_then(|value|serde_json::from_value::<hive_mind::usage::Reading>(value).ok()))
+                .map(|reading|hive_mind::usage::marked(&limits,&reading,now));
+            json!({"tool":tool,"account":account,"state":who.state,"email":who.email,"plan":who.plan,"usage":usage})
+        });
+    }
+    let mut found=Vec::new();
+    while let Some(Ok(entry))=asking.join_next().await{found.push(entry);}
+    Ok(Json(json!({"accounts":found})))
+}
+fn tool_key(connector:cli::Connector)->&'static str{
+    match connector{cli::Connector::Claude=>"claude",cli::Connector::Codex=>"codex",cli::Connector::Grok=>"grok",cli::Connector::Antigravity=>"gemini"}
 }
 /// Repositories belong to the server operator's GitHub account, so only they may see or clone.
 async fn operator(a:&App,h:&HeaderMap,id:&str)->Result<Project,ApiError>{
@@ -538,6 +570,24 @@ async fn mcp(State(a):State<App>,h:HeaderMap,Path(id):Path<String>,Json(req):Jso
     // Listing is a quick check; the app waits on it, so a stuck server must not hold it long.
     let seconds=if call.is_some(){c.timeout_secs}else{c.timeout_secs.min(30)};
     audit(&p,&u,"mcp_operation");Ok(Json(hive_mind::mcp::operation(s,&p.root,call,seconds).await.map_err(task_error)?))
+}
+
+#[derive(Deserialize)]
+struct Approval{#[serde(default)] approved:bool}
+/// Whether each added server answers. It only lists tools, so a reply in progress is not held up.
+async fn mcp_status(State(a):State<App>,h:HeaderMap,Path(id):Path<String>,Json(req):Json<Approval>)->Reply{
+    let(u,p)=access(&a,&h,&id,true,true)?;
+    if !u.admin{return Err(err(StatusCode::FORBIDDEN,Code::Configuration,"Server administrator required for external tools"));}
+    let c=config(&p).map_err(task_error)?;c.autonomy.mcp(false,req.approved).map_err(task_error)?;
+    let seconds=c.timeout_secs.min(10);
+    let mut checking=tokio::task::JoinSet::new();
+    for (name,server) in c.mcp_servers.clone(){
+        let root=p.root.clone();
+        checking.spawn(async move{(name,hive_mind::mcp::status(&server,&root,seconds).await)});
+    }
+    let mut found=serde_json::Map::new();
+    while let Some(Ok((name,(state,detail))))=checking.join_next().await{found.insert(name,json!({"state":state,"detail":detail}));}
+    Ok(Json(json!({"servers":found})))
 }
 
 #[derive(Deserialize)]
@@ -685,6 +735,7 @@ pub async fn main()->Result<()>{
             fs::write(path.join("hive.json"),starter)?;
         }
         hive_mind::instructions::initialize(&path)?;
+        hive_mind::attachments::sweep(&path);
         let p=Project{root:path,gate:Arc::new(Mutex::new(()))};config(&p)?;projects.insert(id,p);
     }
     let state=App{users:Arc::new(users),projects:Arc::new(projects),slots:Arc::new(Semaphore::new(sc.max_active_projects)),turns:Default::default()};
@@ -694,7 +745,8 @@ pub async fn main()->Result<()>{
         .route("/v1/projects/{id}/config",get(get_config).put(put_config))
         .route("/v1/projects/{id}/instructions",get(project_instructions).post(import_agent))
         .route("/v1/projects/{id}/chat",post(chat))
-        .route("/v1/projects/{id}/turns",post(turns::start))
+        .route("/v1/projects/{id}/turns",post(turns::start)
+            .layer(axum::extract::DefaultBodyLimit::max(hive_mind::attachments::MAX_REQUEST_BYTES)))
         .route("/v1/projects/{id}/turns/{turn}",get(turns::show))
         .route("/v1/projects/{id}/turns/{turn}/stop",post(turns::stop))
         .route("/v1/projects/{id}/turns/{turn}/go",post(turns::go))
@@ -714,11 +766,13 @@ pub async fn main()->Result<()>{
         .route("/v1/projects/{id}/detect",get(detect))
         .route("/v1/projects/{id}/github/repos",get(github_repos))
         .route("/v1/projects/{id}/usage",get(usage))
+        .route("/v1/projects/{id}/accounts",get(accounts))
         .route("/v1/projects/{id}/github/clone",post(github_clone))
         .route("/v1/projects/{id}/memory/search",post(search))
         .route("/v1/projects/{id}/memory/import",post(import_memory)
             .layer(axum::extract::DefaultBodyLimit::max(hive_mind::vault_import::MAX_REQUEST_BYTES)))
         .route("/v1/projects/{id}/mcp",post(mcp))
+        .route("/v1/projects/{id}/mcp/status",post(mcp_status))
         .with_state(state);
     let bind=std::env::var("HIVE_BIND").unwrap_or_else(|_|"127.0.0.1:8787".into());
     let listener = tokio::net::TcpListener::bind(&bind).await?;

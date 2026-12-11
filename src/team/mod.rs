@@ -11,7 +11,7 @@ pub mod policy;
 pub mod scheduler;
 pub mod template;
 
-use crate::{cli, instructions, memory, model::{Config, Provider, Run, Status, Task, TaskSpec}, provider};
+use crate::{activity, cli, instructions, memory, model::{Config, Provider, Run, Status, Task, TaskSpec}, provider};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -59,9 +59,74 @@ impl Progress {
         }
     }
 
+    fn passed_over(&mut self, from: &str, by: &str) {
+        let note = format!("Note: {from} is past your usage limit, so {by} did this.");
+        if !self.notes.contains(&note) {
+            self.notes.push(note);
+        }
+    }
+
+    fn went_past(&mut self, who: &str) {
+        let note = format!("Note: {who} was used past your usage limit, as you allowed.");
+        if !self.notes.contains(&note) {
+            self.notes.push(note);
+        }
+    }
+
     fn noted(&self, answer: String) -> String {
         if self.notes.is_empty() { answer } else { format!("{answer}\n\n{}", self.notes.join("\n")) }
     }
+}
+
+/// The user's own usage limit leaves nobody to do something, so they are asked.
+#[derive(Debug)]
+pub struct OverLimit {
+    pub message: String,
+    /// Whether another AI that is under its limit could do it instead.
+    pub other: bool,
+}
+
+impl std::fmt::Display for OverLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for OverLimit {}
+
+/// The AIs without the role that could still do `agent`'s job once the user allows it:
+/// under their limit, able to do the same with the files, and in this chat. Official tools
+/// come first, ahead of local models and APIs.
+fn others<'a>(request: &Request<'a>, agent: &str, job: Job) -> Vec<&'a str> {
+    // Talking to one AI by name never swaps it for another.
+    if job == Job::Direct { return Vec::new(); }
+    let config = request.config;
+    let mut list: Vec<&str> = config.agents.keys().map(String::as_str)
+        .filter(|id| *id != agent && !config.over.contains_key(*id))
+        .filter(|id| job != Job::Work || request.members.is_empty() || request.members.iter().any(|member| member == id))
+        .filter(|id| stands_in(request, agent, id))
+        .collect();
+    list.sort_by_key(|id| connector(&config.agents[*id].provider).is_none());
+    list
+}
+
+fn over_limit(request: &Request<'_>, agent: &str, job: Job) -> anyhow::Error {
+    let config = request.config;
+    let why = config.over.get(agent).map(String::as_str).unwrap_or("it is past your usage limit");
+    let what = match job {
+        Job::Lead => format!("The orchestrator is unavailable: {agent}'s {why}."),
+        Job::Work => format!("{agent} is unavailable and no other AI shares its role: its {why}."),
+        Job::Advise | Job::Direct => format!("{agent} is unavailable: its {why}."),
+    };
+    let other = !others(request, agent, job).is_empty();
+    OverLimit { message: what, other }.into()
+}
+
+/// Whether a failure reads like the account ran out.
+fn about_usage(reason: &str) -> bool {
+    let reason = reason.to_ascii_lowercase();
+    ["usage limit", "rate limit", "rate_limit", "out of usage", "hit your limit", "quota", "429", "weekly limit", "session limit"]
+        .iter().any(|sign| reason.contains(sign))
 }
 
 pub type Report<'a> = &'a (dyn Fn(&Progress) + Send + Sync);
@@ -76,6 +141,8 @@ pub struct Request<'a> {
     pub members: &'a [String],
     /// The user's folder, and whether AIs may change files in it.
     pub folder: Option<(&'a Path, bool)>,
+    /// What the user attached to this message. Every AI asked about it gets the same.
+    pub attached: &'a [crate::attachments::Attached],
 }
 
 #[derive(Debug, PartialEq)]
@@ -266,6 +333,9 @@ fn stands_in(request: &Request<'_>, first: &str, other: &str) -> bool {
 
 /// One agent answering by itself, without a team. The user picked it, so nobody stands in.
 pub async fn direct(request: &Request<'_>, agent: &str) -> Result<String> {
+    if request.config.over.contains_key(agent) && !request.config.any_ai {
+        return Err(over_limit(request, agent, Job::Direct));
+    }
     let prompt = format!("{}User:\n{}", briefing(request, agent, Job::Direct, true)?, request.message);
     ask(request, agent, prompt, true, true).await
 }
@@ -277,7 +347,8 @@ async fn ask(request: &Request<'_>, agent: &str, prompt: String, may_edit: bool,
     request.config.autonomy.provider(&profile.provider)?;
     let folder = request.folder.map(|(path, edits)| (path, edits && may_edit));
     let tools = if tools { request.config.tools_for(agent) } else { Vec::new() };
-    let output = provider::invoke_with(&profile.provider, &prompt, request.root, request.config.timeout_secs, folder, &tools).await?;
+    let output = activity::watched(activity::sink(), agent,
+        provider::invoke_with(&profile.provider, &prompt, request.root, request.config.timeout_secs, folder, &tools, request.attached)).await?;
     if output.trim().is_empty() {
         anyhow::bail!("{agent} returned an empty reply");
     }
@@ -294,6 +365,9 @@ fn chain<'a>(config: &'a Config, agent: &'a str, job: Job, down: &[String]) -> V
         others.sort_by_key(|id| Some(*id) != preferred);
         list.extend(others);
     }
+    // Past the user's limit is not a failure: those are left out even if nobody remains.
+    let under = |id: &&str| !config.over.contains_key(*id);
+    list.retain(under);
     let up = |id: &&str| !down.iter().any(|name| name == id);
     if list.iter().any(up) {
         list.retain(up);
@@ -301,13 +375,35 @@ fn chain<'a>(config: &'a Config, agent: &'a str, job: Job, down: &[String]) -> V
     list
 }
 
+/// Who may take on `agent`'s job now, in order. Empty only when the user's limit rules out
+/// everyone; once they allow it for a reply, there is always somebody.
+fn candidates<'a>(request: &Request<'a>, agent: &'a str, job: Job, down: &[String]) -> Vec<&'a str> {
+    let config = request.config;
+    // A chat limited to certain AIs stays limited when one of them cannot be used.
+    let allowed = |id: &&str| *id == agent || ((job != Job::Work || request.members.is_empty()
+        || request.members.iter().any(|member| member == id)) && stands_in(request, agent, id));
+    let mut list: Vec<&str> = chain(config, agent, job, down).into_iter().filter(allowed).collect();
+    if list.is_empty() && config.any_ai {
+        list = others(request, agent, job);
+        if list.is_empty() { list.push(agent); }
+    }
+    list
+}
+
+/// Who would speak for the orchestrator right now.
+fn lead_now<'a>(request: &Request<'a>, head: &'a str, down: &[String]) -> &'a str {
+    candidates(request, head, Job::Lead, down).first().copied().unwrap_or(head)
+}
+
 /// Asks an AI, and if it fails, the others who can do the same job in turn.
-async fn ask_any<P: Fn(&str) -> Result<String> + Sync>(request: &Request<'_>, agent: &str, job: Job, progress: &mut Progress,
+async fn ask_any<'a, P: Fn(&str) -> Result<String> + Sync>(request: &Request<'a>, agent: &'a str, job: Job, progress: &mut Progress,
     report: Report<'_>, may_edit: bool, tools: bool, prompt: P) -> Result<String> {
     let mut first = None;
     let mut reason = String::new();
-    let candidates: Vec<&str> = chain(request.config, agent, job, &progress.down).into_iter()
-        .filter(|id| *id == agent || stands_in(request, agent, id)).collect();
+    let candidates = candidates(request, agent, job, &progress.down);
+    if candidates.is_empty() {
+        return Err(over_limit(request, agent, job));
+    }
     for (index, id) in candidates.iter().enumerate() {
         if index > 0 {
             progress.phase = format!("{id} is taking over from {}", candidates[index - 1]);
@@ -316,6 +412,8 @@ async fn ask_any<P: Fn(&str) -> Result<String> + Sync>(request: &Request<'_>, ag
         match async { ask(request, id, prompt(id)?, may_edit, tools).await }.await {
             Ok(output) => {
                 if index > 0 { progress.took_over(candidates[0], id, &reason); }
+                if *id != agent && request.config.over.contains_key(agent) { progress.passed_over(agent, id); }
+                if request.config.over.contains_key(*id) { progress.went_past(id); }
                 return Ok(output);
             }
             Err(error) => {
@@ -326,7 +424,10 @@ async fn ask_any<P: Fn(&str) -> Result<String> + Sync>(request: &Request<'_>, ag
         }
     }
     let error = first.context("No AI to ask")?;
-    Err(if candidates.len() > 1 { error.context("Every AI with this role failed. The first one said") } else { error })
+    let error = if candidates.len() > 1 { error.context("Every AI with this role failed. The first one said") } else { error };
+    Err(if job == Job::Lead && about_usage(&format!("{error:#}")) {
+        error.context("The orchestrator is unavailable, most likely due to usage")
+    } else { error })
 }
 
 fn roster(request: &Request<'_>, head: &str, members: &[&str]) -> String {
@@ -390,9 +491,13 @@ fn lead_prompt(request: &Request<'_>, head: &str, members: &[&str], advisor: Opt
 pub async fn plan(request: &Request<'_>, report: Report<'_>) -> Result<(Plan, Progress)> {
     let config = request.config;
     let head = head_id(config)?;
-    let advisor = advisor_id(config, head);
+    if candidates(request, head, Job::Lead, &[]).is_empty() {
+        return Err(over_limit(request, head, Job::Lead));
+    }
+    // An advisor past its limit is simply not consulted.
+    let advisor = advisor_id(config, head).filter(|id| !candidates(request, id, Job::Advise, &[]).is_empty());
     let members = members(request, head);
-    let mut progress = Progress::doing(format!("{head} is thinking"));
+    let mut progress = Progress::doing(format!("{} is thinking", lead_now(request, head, &[])));
     report(&progress);
     // With nobody to hand changes to, the orchestrator makes them itself.
     let allowed = request.folder.is_some_and(|(_, edits)| edits);
@@ -422,7 +527,7 @@ pub async fn plan(request: &Request<'_>, report: Report<'_>) -> Result<(Plan, Pr
             Ok(advice) => {
                 progress.steps[at].status = "advised".into();
                 progress.steps[at].output = advice.clone();
-                progress.phase = format!("{} is planning", chain(config, head, Job::Lead, &progress.down)[0]);
+                progress.phase = format!("{} is planning", lead_now(request, head, &progress.down));
                 report(&progress);
                 let second = ask_any(request, head, Job::Lead, &mut progress, report, alone, own_tools, |id| {
                     Ok(format!("{}Advice from {advisor}:\n{advice}\n\n{}",
@@ -472,16 +577,17 @@ async fn work(request: &Request<'_>, tasks: &[Assignment], progress: &mut Progre
         let others: String = tasks.iter().enumerate().filter(|(other, _)| *other != index)
             .map(|(_, t)| format!("- {}: {}\n", t.to, memory::truncate(&t.task, 200))).collect();
         let mut queue = VecDeque::new();
-        // A chat limited to certain AIs stays limited when one of them fails.
-        let allowed = |id: &&str| *id == task.to
-            || (request.members.is_empty() || request.members.iter().any(|m| m == id)) && stands_in(request, &task.to, id);
-        for (turn, id) in chain(config, &task.to, Job::Work, &progress.down).into_iter().filter(allowed).enumerate() {
+        let able = candidates(request, &task.to, Job::Work, &progress.down);
+        if able.is_empty() {
+            return Err(over_limit(request, &task.to, Job::Work));
+        }
+        for (turn, id) in able.into_iter().enumerate() {
             let provider = &config.agents[id].provider;
             if let Err(error) = config.autonomy.provider(provider) {
                 if turn == 0 { return Err(error); }
                 continue;
             }
-            let standing_in = if id == task.to { "" } else {
+            let standing_in = if turn == 0 { "" } else {
                 "Another AI tried this and failed. Look for partial changes before repeating them.\n"
             };
             queue.push_back((id.to_owned(), provider.clone(), format!(
@@ -493,12 +599,15 @@ async fn work(request: &Request<'_>, tasks: &[Assignment], progress: &mut Progre
         commands_in.push(queue.iter().any(|(id, _, _, _)| is_command(config, id)));
         queues.push(queue);
     }
-    let start = |running: &mut JoinSet<(usize, Result<String>)>, index: usize, (_, provider, prompt, tools): Attempt| {
+    let sink = activity::sink();
+    let start = |running: &mut JoinSet<(usize, Result<String>)>, index: usize, (id, provider, prompt, tools): Attempt| {
+        let sink = sink.clone();
         let (root, seconds) = (request.root.to_owned(), config.timeout_secs);
         let folder = request.folder.map(|(path, edits)| (path.to_owned(), edits));
+        let attached = request.attached.to_vec();
         running.spawn(async move {
             let folder = folder.as_ref().map(|(path, edits)| (path.as_path(), *edits));
-            let result = provider::invoke_with(&provider, &prompt, &root, seconds, folder, &tools).await.and_then(|output| {
+            let result = activity::watched(sink, &id, provider::invoke_with(&provider, &prompt, &root, seconds, folder, &tools, &attached)).await.and_then(|output| {
                 if output.trim().is_empty() { anyhow::bail!("returned an empty reply"); }
                 Ok(output)
             });
@@ -525,6 +634,8 @@ async fn work(request: &Request<'_>, tasks: &[Assignment], progress: &mut Progre
             let step = &mut progress.steps[first + index];
             step.who = attempt.0.clone();
             step.status = "working".into();
+            if attempt.0 != task.to && config.over.contains_key(&task.to) { progress.passed_over(&task.to, &attempt.0); }
+            if config.over.contains_key(&attempt.0) { progress.went_past(&attempt.0); }
             start(&mut running, index, attempt);
         }
         let names: Vec<&str> = progress.steps.iter().filter(|s| s.status == "working").map(|s| s.who.as_str()).collect();
@@ -605,7 +716,7 @@ pub async fn run(request: &Request<'_>, tasks: &[Assignment], mut progress: Prog
         // A fixed number of corrections, so two models cannot argue forever.
         let mut remaining = config.team.follow_ups.min(5);
         loop {
-            progress.phase = format!("{} is reviewing the work", chain(config, head, Job::Lead, &progress.down)[0]);
+            progress.phase = format!("{} is reviewing the work", lead_now(request, head, &progress.down));
             report(&progress);
             let verdict = if remaining > 0 {
                 "If something is wrong, unfinished or missing, or a specialist stopped to ask whether to continue, \
@@ -620,7 +731,8 @@ pub async fn run(request: &Request<'_>, tasks: &[Assignment], mut progress: Prog
                 |id| Ok(format!("{}{body}", briefing(request, id, Job::Lead, false)?))).await;
             match reply.map(|output| read(&output)) {
                 Ok(Wants::Say(answer)) => break answer,
-                Ok(Wants::Redo(redo) | Wants::Tasks(redo)) if remaining > 0 && usable(&redo, &members, config.max_tasks) => {
+                Ok(Wants::Redo(redo) | Wants::Tasks(redo)) if remaining > 0 && usable(&redo, &members, config.max_tasks)
+                    && redo.iter().all(|t| !candidates(request, &t.to, Job::Work, &[]).is_empty()) => {
                     remaining -= 1;
                     work(request, &redo, &mut progress, report).await?;
                 }

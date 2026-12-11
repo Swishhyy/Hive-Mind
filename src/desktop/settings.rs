@@ -1,6 +1,6 @@
 //! Connection, connectors, tools, project instructions, memory and advanced settings.
 
-use super::providers::Kind;
+use super::providers::{usage_windows, Kind};
 use super::theme::*;
 use super::{App, Page};
 use anyhow::{bail, Context, Result};
@@ -8,9 +8,49 @@ use eframe::egui;
 use reqwest::Method;
 use serde_json::{json, Value};
 
+/// The server's name for the tool behind a connector card.
+fn tool_key(kind: Kind) -> Option<&'static str> {
+    match kind {
+        Kind::Claude => Some("claude"),
+        Kind::Codex => Some("codex"),
+        Kind::Grok => Some("grok"),
+        Kind::Gemini => Some("gemini"),
+        _ => None,
+    }
+}
+
+/// One line saying who is signed in, and its colour.
+fn signed_in(entry: &Value) -> (String, egui::Color32) {
+    let account = entry["account"].as_str().map(|name| format!("{name} account: ")).unwrap_or_default();
+    let (text, color) = match entry["state"].as_str() {
+        Some("in") => {
+            let who = entry["email"].as_str().map(|email| format!(" as {email}")).unwrap_or_default();
+            let plan = match entry["plan"].as_str() {
+                Some("API key") => "  ·  API key".to_owned(),
+                Some(plan) => {
+                    let mut letters = plan.chars();
+                    let first = letters.next().map(|c| c.to_uppercase().to_string()).unwrap_or_default();
+                    format!("  ·  {first}{} plan", letters.as_str())
+                }
+                None => String::new(),
+            };
+            (format!("Signed in{who}{plan}"), GOOD)
+        }
+        Some("out") => ("Not signed in".to_owned(), HONEY),
+        _ if entry["tool"] == "gemini" => ("This tool does not say whether it is signed in.".to_owned(), MUTED),
+        _ => ("Could not check the sign-in. Press Refresh to try again.".to_owned(), MUTED),
+    };
+    (format!("{account}{text}"), color)
+}
+
 impl App {
     pub(super) fn connectors_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.heading("AI Connectors");
+        let mut refresh = false;
+        header(ui, "AI Connectors", |ui| refresh = ui.button("Refresh").on_hover_text("Check the sign-ins again").clicked());
+        if refresh {
+            self.accounts = Value::Null;
+            self.get(ctx, "accounts", "accounts");
+        }
         let here = self.can_open_terminal();
         ui.label(egui::RichText::new("Each company's own tool signs you in and keeps the sign-in. Hive Mind only sends it prompts.").color(MUTED));
         if !here {
@@ -40,6 +80,8 @@ impl App {
             card(ui, |ui| {
                 ui.strong(name);
                 ui.label(egui::RichText::new(description).color(MUTED));
+                let missing = !self.detected["tools"].is_null() && kind.is_some_and(|kind| !kind.installed(&self.detected));
+                if let Some(tool) = kind.and_then(tool_key).filter(|_| !missing) { self.account_lines(ui, tool); }
                 ui.horizontal(|ui| {
                     if let Some(kind) = kind { self.connector_buttons(ui, kind); }
                     if ui.button("Set up in Hive Mind").clicked() {
@@ -64,6 +106,26 @@ impl App {
         if let Some(Some(kind)) = set_up {
             self.open_page(ctx, Page::Providers);
             self.provider_form = Some(self.new_form(kind));
+        }
+    }
+
+    /// Who a tool is signed in as and how much of each account is used.
+    fn account_lines(&self, ui: &mut egui::Ui, tool: &str) {
+        if self.accounts.is_null() {
+            ui.label(egui::RichText::new("Checking sign-in…").color(MUTED).small());
+            return;
+        }
+        let mut entries: Vec<&Value> = self.accounts["accounts"].as_array().into_iter().flatten()
+            .filter(|entry| entry["tool"] == tool).collect();
+        // The usual sign-in first, then separate accounts by name.
+        entries.sort_by_key(|entry| entry["account"].as_str().map(str::to_owned));
+        for entry in entries {
+            let (text, color) = signed_in(entry);
+            ui.label(egui::RichText::new(text).color(color));
+            if entry["state"] == "out" { continue; }
+            if let Some(windows) = entry["usage"]["windows"].as_array() {
+                usage_windows(ui, windows, entry["usage"]["at"].as_u64());
+            }
         }
     }
 
@@ -279,10 +341,38 @@ impl App {
                 }
             });
         }
+        let replying = self.replying();
+        let mut save_limits = None;
+        if let Some(draft) = &mut self.config {
+            card(ui, |ui| {
+                ui.strong("Usage limits");
+                ui.label(egui::RichText::new("Stop using an AI once its account has used this much.").color(MUTED));
+                let mut changed = false;
+                for (key, label, usual) in [("weekly", "Weekly limit", 85), ("short", "5-hour limit", 90)] {
+                    ui.horizontal(|ui| {
+                        let mut on = draft["limits"][key].is_u64();
+                        let mut percent = draft["limits"][key].as_u64().unwrap_or(usual);
+                        let toggled = ui.checkbox(&mut on, label).changed();
+                        let moved = ui.add_enabled(on, egui::DragValue::new(&mut percent).range(1..=100).suffix("%")).changed();
+                        if toggled || moved {
+                            if !draft["limits"].is_object() { draft["limits"] = json!({}); }
+                            draft["limits"][key] = if on { json!(percent) } else { Value::Null };
+                            changed = true;
+                        }
+                    });
+                }
+                ui.label(egui::RichText::new("The next AI with the same role takes over. If there is none, you are asked first.").color(MUTED).small());
+                if changed { self.config_text = serde_json::to_string_pretty(draft).unwrap_or_default(); }
+                if ui.add_enabled(!replying, egui::Button::new("Save limits")).clicked() { save_limits = Some(draft.clone()); }
+            });
+        }
+        if let Some(config) = save_limits {
+            let path = self.path("config");
+            self.start(ctx, "config_saved", Method::PUT, path, Some(config));
+        }
         egui::CollapsingHeader::new("Edit hive.json").show(ui, |ui| {
             ui.add(egui::TextEdit::multiline(&mut self.config_text).code_editor().desired_width(f32::INFINITY).desired_rows(18));
         });
-        let replying = self.replying();
         ui.horizontal(|ui| {
             if ui.button("Reload").clicked() { self.get(ctx, "config", "config"); }
             if ui.add_enabled(!replying, primary("Save")).clicked() {
@@ -296,5 +386,21 @@ impl App {
             }
         });
         if !self.notice.is_empty() { ui.label(egui::RichText::new(&self.notice).color(GOOD)); }
+    }
+}
+
+#[cfg(test)]
+mod account_tests {
+    use super::*;
+
+    #[test]
+    fn the_sign_in_line_says_who_or_that_nobody_is() {
+        let line = |entry: Value| signed_in(&entry).0;
+        assert_eq!(line(json!({"state": "in", "email": "sa•••@e•••.org", "plan": "max"})),
+            "Signed in as sa•••@e•••.org  ·  Max plan");
+        assert_eq!(line(json!({"state": "in", "account": "work", "plan": "API key"})), "work account: Signed in  ·  API key");
+        assert_eq!(line(json!({"state": "out"})), "Not signed in");
+        assert!(line(json!({"state": "unknown", "tool": "gemini"})).contains("does not say"));
+        assert!(line(json!({"state": "unknown", "tool": "codex"})).starts_with("Could not check"));
     }
 }

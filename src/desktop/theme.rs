@@ -13,6 +13,8 @@ pub const MUTED: Color32 = Color32::from_rgb(168, 164, 157);
 pub const DANGER: Color32 = Color32::from_rgb(240, 120, 108);
 pub const SELECTED: Color32 = Color32::from_rgb(72, 54, 24);
 pub const OWN_MESSAGE: Color32 = Color32::from_rgb(63, 50, 29);
+/// Behind white words that cannot be missed.
+pub const ALARM: Color32 = Color32::from_rgb(168, 44, 38);
 pub const GOOD: Color32 = Color32::from_rgb(134, 205, 130);
 pub const LINK: Color32 = Color32::from_rgb(130, 180, 255);
 
@@ -167,7 +169,12 @@ pub fn header(ui: &mut egui::Ui, title: &str, actions: impl FnOnce(&mut egui::Ui
 
 /// A full-width panel holding one item of a list.
 pub fn card(ui: &mut egui::Ui, contents: impl FnOnce(&mut egui::Ui)) {
-    egui::Frame::new().fill(FIELD).stroke(Stroke::new(1.0_f32, EDGE)).corner_radius(10).inner_margin(12)
+    edged_card(ui, EDGE, contents);
+}
+
+/// A card whose border says something about it.
+pub fn edged_card(ui: &mut egui::Ui, edge: Color32, contents: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::new().fill(FIELD).stroke(Stroke::new(1.0_f32, edge)).corner_radius(10).inner_margin(12)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             contents(ui);
@@ -177,6 +184,12 @@ pub fn card(ui: &mut egui::Ui, contents: impl FnOnce(&mut egui::Ui)) {
 /// One entry of a list as its own panel: a name, a line about it and an optional tag.
 /// `accent` marks entries of a special kind.
 pub fn list_row(ui: &mut egui::Ui, title: &str, detail: &str, tag: &str, accent: bool) -> egui::Response {
+    status_row(ui, title, detail, tag, accent, None)
+}
+
+/// A `list_row` with a coloured dot and word under the tag, saying how the entry is doing.
+pub fn status_row(ui: &mut egui::Ui, title: &str, detail: &str, tag: &str, accent: bool,
+    status: Option<(&str, Color32)>) -> egui::Response {
     let height = if detail.is_empty() { 40.0 } else { 56.0 };
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
     let enabled = ui.is_enabled();
@@ -202,9 +215,16 @@ pub fn list_row(ui: &mut egui::Ui, title: &str, detail: &str, tag: &str, accent:
     if let Some(tag) = tag {
         ui.painter().galley(pos2(rect.right() - 14.0 - tag.size().x, top + 1.0), tag, MUTED);
     }
+    let status = status.map(|(text, color)| (line(ui, text, 12.5, color, rect.width() / 2.0), color));
     if !detail.is_empty() {
-        let about = line(ui, detail, 13.0, MUTED, rect.width() - 28.0);
+        let taken = status.as_ref().map_or(0.0, |(text, _)| text.size().x + 26.0);
+        let about = line(ui, detail, 13.0, MUTED, rect.width() - 28.0 - taken);
         ui.painter().galley(pos2(left, rect.top() + 32.0), about, MUTED);
+    }
+    if let Some((text, color)) = status {
+        let at = pos2(rect.right() - 14.0 - text.size().x, rect.top() + 32.0);
+        ui.painter().circle_filled(pos2(at.x - 8.0, at.y + text.size().y / 2.0), 3.5, color);
+        ui.painter().galley(at, text, color);
     }
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }

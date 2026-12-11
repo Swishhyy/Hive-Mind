@@ -107,6 +107,14 @@ impl Form {
         self.rest = server;
     }
 
+    /// Why "Save and check" failed, with the usual cause for a ready-made editor.
+    pub(super) fn check_failed(&mut self, report: String) {
+        let hint = mcp_catalog::starter(&self.id)
+            .map(|starter| format!("\n\nMake sure {} is open with its server switched on (the steps above).", starter.title))
+            .unwrap_or_default();
+        self.checked = Some((false, format!("{report}{hint}")));
+    }
+
     fn server(&self) -> Server {
         let mut server = self.rest.clone();
         if self.by_url {
@@ -125,6 +133,17 @@ impl Form {
 }
 
 impl App {
+    /// Asks which added servers answer, beside the queue of requests. Only lists their tools,
+    /// and only where MCP servers are allowed.
+    pub(super) fn check_mcp(&mut self, ctx: &egui::Context) {
+        let Some(config) = &self.config else { return };
+        let any = config["mcp_servers"].as_object().is_some_and(|servers| !servers.is_empty());
+        let (Some(client), true, true) = (self.client.clone(), any, config["autonomy"]["allow_mcp_servers"] == true) else { return };
+        let call = super::Call { tag: "mcp_status".into(), method: Method::POST, path: self.path("mcp/status"),
+            body: Some(json!({"approved": true})) };
+        self.mcp_pending = Some(App::send(client, ctx, call));
+    }
+
     pub(super) fn tools_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         if self.mcp_form.is_some() {
             self.mcp_editor(ui, ctx);
@@ -132,9 +151,13 @@ impl App {
         }
         let mut open = None;
         let mut add = false;
+        let mut recheck = false;
         header(ui, "Tools & MCP", |ui| {
             add = ui.add_enabled(self.config.is_some(), primary("+  Add server")).clicked();
+            recheck = ui.add_enabled(self.mcp_pending.is_none(), egui::Button::new("Check again")).clicked();
         });
+        // Also covers arriving before the settings have loaded.
+        if recheck || (self.mcp_status.is_null() && self.mcp_pending.is_none()) { self.check_mcp(ctx); }
         ui.label(egui::RichText::new("Let your AIs work inside your editors. Claude Code and Codex can use these.").color(MUTED));
         let Some(config) = &self.config else {
             if self.notice.is_empty() { ui.spinner(); } else { ui.label(&self.notice); }
@@ -153,7 +176,18 @@ impl App {
                     _ => format!("used by {}", chosen.into_iter().collect::<Vec<_>>().join(", ")),
                 };
                 let made_by = mcp_catalog::starter(id).map_or("Your own", |starter| starter.made_by);
-                if list_row(ui, &format!("{}   {}", icon(id), title(id)), made_by, &tag, false).clicked() {
+                let allowed = config["autonomy"]["allow_mcp_servers"] == true;
+                let found = &self.mcp_status[id.as_str()];
+                let status = match found["state"].as_str() {
+                    _ if !allowed => None,
+                    Some("connected") => Some(("Connected", GOOD)),
+                    Some("disconnected") => Some(("Disconnected", HONEY)),
+                    Some("error") => Some(("Error", DANGER)),
+                    _ => self.mcp_pending.is_some().then_some(("Checking…", MUTED)),
+                };
+                let mut row = status_row(ui, &format!("{}   {}", icon(id), title(id)), made_by, &tag, false, status);
+                if let Some(why) = found["detail"].as_str().filter(|_| allowed) { row = row.on_hover_text(why); }
+                if row.clicked() {
                     open = Some((*id).clone());
                 }
             }
@@ -200,17 +234,27 @@ impl App {
             None => { ui.heading(&form.id); }
         }
 
-        group(ui, "HOW TO REACH IT");
-        // The ready-made ones already know which kind they are.
-        if starter.is_none() { either(ui, "Starts a program", "Connects to an address", &mut form.by_url); }
-        if form.by_url {
-            field(ui, "Address");
-            ui.add(egui::TextEdit::singleline(&mut form.url).desired_width(f32::INFINITY));
+        // A ready-made entry usually needs nothing typed, so its details stay out of the way.
+        let filled = starter.is_some_and(|starter| starter.server().check().is_ok());
+        if !filled { group(ui, "HOW TO REACH IT"); }
+        let mut details = |ui: &mut egui::Ui| {
+            // The ready-made ones already know which kind they are.
+            if starter.is_none() { either(ui, "Starts a program", "Connects to an address", &mut form.by_url); }
+            if form.by_url {
+                field(ui, "Address");
+                ui.add(egui::TextEdit::singleline(&mut form.url).desired_width(f32::INFINITY));
+            } else {
+                field(ui, "Command");
+                ui.add(egui::TextEdit::singleline(&mut form.program).desired_width(360.0));
+                field(ui, "Arguments, one per line");
+                ui.add(egui::TextEdit::multiline(&mut form.args).desired_width(f32::INFINITY).desired_rows(2));
+            }
+        };
+        if filled {
+            ui.add_space(6.0);
+            egui::CollapsingHeader::new("Connection details (already filled in)").show(ui, details);
         } else {
-            field(ui, "Command");
-            ui.add(egui::TextEdit::singleline(&mut form.program).desired_width(360.0));
-            field(ui, "Arguments, one per line");
-            ui.add(egui::TextEdit::multiline(&mut form.args).desired_width(f32::INFINITY).desired_rows(2));
+            details(ui);
         }
         let nothing_yet = !form.added && form.server().check().is_err();
         egui::CollapsingHeader::new("Paste settings copied from the editor")
@@ -287,6 +331,8 @@ impl App {
         });
         if let Some(problem) = problem.filter(|_| !nothing_yet) {
             ui.label(egui::RichText::new(problem).color(MUTED));
+        } else if !allowed {
+            ui.label(egui::RichText::new("Tick \"Allow this workspace to use MCP servers\" to check the connection.").color(MUTED));
         }
         if let Some((worked, text)) = &form.checked {
             ui.label(egui::RichText::new(text).color(if *worked { GOOD } else { DANGER }));
@@ -349,7 +395,9 @@ impl App {
             .filter_map(|tool| tool["name"].as_str()).collect();
         let shown = names.iter().take(12).copied().collect::<Vec<_>>().join(", ");
         let more = if names.len() > 12 { ", …" } else { "" };
-        form.checked = Some((true, format!("Connected. {} tools: {shown}{more}", names.len())));
+        // Connecting is not enough: an AI has to be ticked, or none of them will see these.
+        let unused = if form.users.is_empty() { "\n\nNo AI may use it yet. Tick one above, then Save." } else { "" };
+        form.checked = Some((true, format!("Connected. {} tools: {shown}{more}{unused}", names.len())));
     }
 }
 

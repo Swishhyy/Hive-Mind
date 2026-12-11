@@ -4,6 +4,7 @@ use super::sidebar::vault_ticks;
 use super::theme::*;
 use super::{markdown, App, Page};
 use eframe::egui::{self, vec2, Stroke};
+use hive_mind::attachments::{self, Pictures, Upload};
 use egui_phosphor::regular as icons;
 use reqwest::Method;
 use serde_json::{json, Value};
@@ -34,17 +35,29 @@ pub(super) struct Turn {
     next_check: Instant,
     misses: u32,
     stop_wanted: bool,
+    /// When this stretch of work began, for the clock.
+    since: Instant,
+    /// Kept so a failed message can be sent again with them.
+    files: Vec<Upload>,
 }
+
+const LIMITED: &str = "Usage limit reached";
 
 /// A message that got no reply, shown under it with ways to recover.
 pub(super) struct Failure {
     pub(super) chat: Chat,
     pub(super) title: &'static str,
     pub(super) detail: String,
+    /// What the user may allow once after a usage limit: "other", "anyway" or "".
+    pub(super) offer: String,
+    files: Vec<Upload>,
 }
 
 enum Action {
     Retry,
+    /// Send it again, allowed past the usage limit this once.
+    Allow,
+    Limits,
     Edit,
     Settings,
     Stop,
@@ -120,6 +133,8 @@ impl App {
         self.thread = Some(uuid::Uuid::new_v4());
         self.history.clear();
         self.input.clear();
+        self.files.clear();
+        self.file_note.clear();
         self.chat_error = None;
         self.focus_composer = true;
     }
@@ -133,7 +148,7 @@ impl App {
         if let Some(turn) = self.turn.as_ref().filter(|turn| turn.chat == chat) {
             // Not saved on the server yet, so rebuild it from what was sent.
             self.history = turn.earlier.clone();
-            self.history.push((OWN.into(), turn.message.clone()));
+            self.history.push((OWN.into(), with_names(&turn.message, &turn.files)));
             (self.with, self.thread) = chat;
             return;
         }
@@ -145,6 +160,8 @@ impl App {
         self.thread = value["thread"].as_str().and_then(|id| uuid::Uuid::parse_str(id).ok());
         self.history.clear();
         self.input.clear();
+        self.files.clear();
+        self.file_note.clear();
         self.chat_error = None;
         let mut unanswered = false;
         for turn in value["turns"].as_array().into_iter().flatten() {
@@ -155,9 +172,13 @@ impl App {
             }
         }
         if unanswered {
+            // Attached files are not kept, so they cannot be sent again from here.
+            let attached = self.history.last().is_some_and(|(_, said)| typed(said) != said.as_str());
             self.chat_error = Some(Failure {
                 chat: self.current(), title: "No reply was saved for this message",
-                detail: "It failed, was stopped, or the app closed first. Send it again, or edit it.".into(),
+                detail: format!("It failed, was stopped, or the app closed first. Send it again, or edit it.{}",
+                    if attached { " Its files were not kept, so attach them again." } else { "" }),
+                offer: String::new(), files: Vec::new(),
             });
         }
     }
@@ -181,6 +202,9 @@ impl App {
             self.first_run(ui, ctx);
             return;
         }
+        let dropped: Vec<std::path::PathBuf> = ctx.input(|input| input.raw.dropped_files.iter()
+            .filter_map(|file| file.path.clone()).collect());
+        if !dropped.is_empty() { self.attach(dropped); }
         let before = self.with.clone();
         egui::TopBottomPanel::bottom("chat-composer").resizable(false).show_separator_line(false)
             .frame(egui::Frame::new().fill(CANVAS).inner_margin(egui::Margin { left: 0, right: 0, top: 10, bottom: 0 }))
@@ -301,6 +325,7 @@ impl App {
                 .stroke(Stroke::new(1.0_f32, if focused { HONEY } else { EDGE }))
                 .corner_radius(16).inner_margin(12).show(ui, |ui| {
                     ui.set_width(width - 26.0);
+                    self.attached_chips(ui);
                     let editor = egui::ScrollArea::vertical().id_salt("composer-draft").max_height(180.0)
                         .show(ui, |ui| ui.add(egui::TextEdit::multiline(&mut self.input).id(editor_id)
                             .hint_text("Message Hive Mind, or type / for a skill").desired_width(f32::INFINITY)
@@ -315,9 +340,13 @@ impl App {
                             state.store(ctx, editor_id);
                         }
                     }
-                    let can_send = self.turn.is_none() && !self.input.trim().is_empty() && !self.with.is_empty();
+                    let can_send = self.turn.is_none() && !self.with.is_empty()
+                        && (!self.input.trim().is_empty() || !self.files.is_empty());
                     let mut send = can_send && enter;
                     ui.horizontal(|ui| {
+                        if ui.button(icons::PAPERCLIP).on_hover_text("Attach pictures or text files, or drop them here").clicked() {
+                            if let Some(paths) = rfd::FileDialog::new().pick_files() { self.attach(paths); }
+                        }
                         self.ai_menu(ui);
                         self.folder_menu(ui, ctx);
                         self.vault_menu(ui, ctx);
@@ -336,6 +365,72 @@ impl App {
                     if send { self.send_message(ctx); }
                 });
         });
+    }
+
+    /// Adds files to the next message, saying why any was left out.
+    pub(super) fn attach(&mut self, paths: Vec<std::path::PathBuf>) {
+        self.file_note.clear();
+        for path in paths {
+            let name = path.file_name().and_then(|name| name.to_str()).unwrap_or("file").to_owned();
+            // Size first, so a huge file is never read.
+            let read = std::fs::metadata(&path).map_err(anyhow::Error::from).and_then(|found| {
+                if !found.is_file() { anyhow::bail!("{name} is a folder. Use the folder button for those"); }
+                if found.len() > attachments::MAX_FILE as u64 {
+                    anyhow::bail!("{name} is larger than {} MB", attachments::MAX_FILE / 1024 / 1024);
+                }
+                Ok(std::fs::read(&path)?)
+            }).and_then(|bytes| {
+                attachments::kind(&name, &bytes)?;
+                let file = Upload::new(&name, &bytes);
+                let total: usize = self.files.iter().chain([&file]).map(|file| file.data.len() / 4 * 3).sum();
+                if self.files.len() >= attachments::MAX_FILES || total > attachments::MAX_TOTAL {
+                    anyhow::bail!("Up to {} files and {} MB can go with one message", attachments::MAX_FILES,
+                        attachments::MAX_TOTAL / 1024 / 1024);
+                }
+                Ok(file)
+            });
+            match read {
+                Ok(file) => self.files.push(file),
+                Err(error) => self.file_note = format!("{error:#}"),
+            }
+        }
+        self.focus_composer = true;
+    }
+
+    /// The chosen AI's name, when it would not be able to look at an attached picture.
+    fn cannot_see(&self) -> Option<String> {
+        let picture = self.files.iter().any(|file| {
+            let name = file.name.to_ascii_lowercase();
+            [".png", ".jpg", ".jpeg", ".gif", ".webp"].iter().any(|end| name.ends_with(end))
+        });
+        if !picture { return None; }
+        let name = match self.with.as_str() {
+            "team" => self.workspace["head"].as_str()?.to_owned(),
+            one => one.to_owned(),
+        };
+        let provider = self.config.as_ref()?["agents"][name.as_str()]["provider"].clone();
+        let provider = serde_json::from_value::<hive_mind::model::Provider>(provider).ok()?;
+        (hive_mind::provider::pictures(&provider) == Pictures::Unseen).then_some(name)
+    }
+
+    /// What is attached to the message being written, each removable.
+    fn attached_chips(&mut self, ui: &mut egui::Ui) {
+        let mut remove = None;
+        if !self.files.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                for (index, file) in self.files.iter().enumerate() {
+                    let label = format!("{}  {}  {}", icons::FILE, hive_mind::memory::truncate(&file.name, 32), icons::X);
+                    if ui.button(label).on_hover_text("Remove").clicked() { remove = Some(index); }
+                }
+            });
+        }
+        if let Some(index) = remove { self.files.remove(index); }
+        if let Some(name) = self.cannot_see() {
+            ui.label(egui::RichText::new(format!("{name} cannot see pictures. A Claude or ChatGPT AI can.")).small().color(HONEY));
+        }
+        if !self.file_note.is_empty() {
+            ui.label(egui::RichText::new(&self.file_note).small().color(DANGER));
+        }
     }
 
     fn ai_menu(&mut self, ui: &mut egui::Ui) {
@@ -383,31 +478,45 @@ impl App {
 
     pub(super) fn send_message(&mut self, ctx: &egui::Context) {
         if self.turn.is_some() { return; }
-        let message = std::mem::take(&mut self.input);
+        let mut message = std::mem::take(&mut self.input);
+        let files = std::mem::take(&mut self.files);
+        self.file_note.clear();
+        if message.trim().is_empty() { message = "Look at the attached files.".into(); }
         // The server did not keep a failed message, so the new one replaces it.
         if self.chat_error.take().is_some() && self.history.last().is_some_and(|(who, _)| who == OWN) {
             self.history.pop();
         }
         let earlier = self.history.clone();
-        self.history.push((OWN.into(), message.clone()));
-        self.post_message(ctx, message, earlier);
+        self.history.push((OWN.into(), with_names(&message, &files)));
+        self.post_message(ctx, message, files, earlier, false);
     }
 
-    fn post_message(&mut self, ctx: &egui::Context, message: String, earlier: Vec<(String, String)>) {
+    /// Sends the unanswered message again, with whatever was attached to it.
+    fn send_again(&mut self, ctx: &egui::Context, any_ai: bool) {
+        if self.turn.is_some() { return; }
+        let Some((_, said)) = self.history.last().filter(|(who, _)| who == OWN) else { return };
+        let message = typed(said).to_owned();
+        let files = self.chat_error.as_ref().map(|failure| failure.files.clone()).unwrap_or_default();
+        let earlier = self.history[..self.history.len() - 1].to_vec();
+        self.post_message(ctx, message, files, earlier, any_ai);
+    }
+
+    fn post_message(&mut self, ctx: &egui::Context, message: String, files: Vec<Upload>, earlier: Vec<(String, String)>, any_ai: bool) {
         self.chat_error = None;
         let Some(client) = self.client.clone() else { return };
         let chat = self.current();
         let body = json!({
             "with": chat.0, "message": message, "thread": chat.1,
             "skill": self.skill_of(&message), "section": self.section,
-            "vaults": self.chat_vaults(&chat_key(&chat), self.section.as_deref()),
+            "vaults": self.chat_vaults(&chat_key(&chat), self.section.as_deref()), "any_ai": any_ai,
+            "files": files,
         });
         if let Some(section) = self.section.clone() {
             self.file_chat(ctx, chat_key(&chat), Some(section));
         }
         let call = super::Call { tag: "start".into(), method: Method::POST, path: self.path("turns"), body: Some(body) };
         self.turn = Some(Turn {
-            chat, message, earlier, id: None, view: json!({"state": "working", "phase": "Sending"}),
+            chat, message, earlier, files, id: None, view: json!({"state": "working", "phase": "Sending"}), since: Instant::now(),
             request: Some(App::send(client, ctx, call)), next_check: Instant::now(), misses: 0, stop_wanted: false,
         });
     }
@@ -435,6 +544,7 @@ impl App {
     pub(super) fn go(&mut self, ctx: &egui::Context) {
         if let Some(turn) = self.turn.as_mut() {
             turn.view["state"] = json!("working");
+            turn.since = Instant::now();
         }
         self.turn_call(ctx, "went", Method::POST, "/go");
     }
@@ -476,7 +586,7 @@ impl App {
                     // Starting failed outright, or the server has been unreachable for a while.
                     if turn.id.is_none() || turn.misses > 5 {
                         let detail = error.to_string();
-                        self.end_turn(ctx, "No reply: your message was not delivered", detail);
+                        self.end_turn(ctx, "No reply: your message was not delivered", detail, String::new());
                     }
                 }
             }
@@ -498,34 +608,45 @@ impl App {
                 }
                 self.turn = None;
                 self.get(ctx, "chat_list", "chats");
+                self.check_usage(ctx);
             }
             "failed" => {
                 let detail = turn.view["error"].as_str().unwrap_or("The reply failed").to_owned();
-                self.end_turn(ctx, "No reply: something went wrong", detail);
+                let offer = turn.view["offer"].as_str().unwrap_or_default().to_owned();
+                let title = if offer.is_empty() { "No reply: something went wrong" } else { LIMITED };
+                self.end_turn(ctx, title, detail, offer);
             }
             "stopped" => self.end_turn(ctx, "Stopped",
-                "No reply was saved. Any files a command-line AI had already changed stay changed.".into()),
+                "No reply was saved. Any files a command-line AI had already changed stay changed.".into(), String::new()),
             _ => {}
         }
     }
 
-    fn end_turn(&mut self, ctx: &egui::Context, title: &'static str, detail: String) {
+    fn end_turn(&mut self, ctx: &egui::Context, title: &'static str, detail: String, offer: String) {
         let Some(turn) = self.turn.take() else { return };
-        let detail = if title == "Stopped" { detail } else { hive_mind::errors::log(&self.root, detail) };
+        // Reaching your own limit is not an error to log.
+        let detail = if title == "Stopped" || title == LIMITED { detail } else { hive_mind::errors::log(&self.root, detail) };
         if turn.chat == self.current() {
-            self.chat_error = Some(Failure { chat: turn.chat, title, detail });
+            self.chat_error = Some(Failure { chat: turn.chat, title, detail, offer, files: turn.files });
         } else if title != "Stopped" {
             self.error = Some(format!("The reply to \"{}\" failed.\n\n{detail}",
                 hive_mind::memory::truncate(&turn.message, 60)));
         }
         self.get(ctx, "chat_list", "chats");
+        self.check_usage(ctx);
     }
 
     /// Returns an unanswered, failed message to the composer.
     pub(super) fn take_back_failed_message(&mut self) {
-        if self.chat_error.take().is_none() { return; }
+        let Some(failure) = self.chat_error.take() else { return };
         if self.history.last().is_some_and(|(who, _)| who == OWN) {
-            if let Some((_, message)) = self.history.pop() {
+            if let Some((_, said)) = self.history.pop() {
+                let message = typed(&said).to_owned();
+                // Its files come back with it.
+                let mut files = failure.files;
+                files.append(&mut self.files);
+                files.truncate(attachments::MAX_FILES);
+                self.files = files;
                 if self.input.trim().is_empty() { self.input = message; }
                 else { self.input = format!("{message}\n{}", self.input); }
             }
@@ -569,7 +690,7 @@ impl App {
                 }
                 if let Some(turn) = self.turn.as_ref().filter(|turn| turn.chat == current) {
                     ui.add_space(14.0);
-                    action = progress(ui, &turn.view);
+                    action = progress(ui, &turn.view, turn.since.elapsed().as_secs());
                 }
                 if let Some(failure) = self.chat_error.as_ref().filter(|failure| failure.chat == current) {
                     ui.add_space(14.0);
@@ -578,11 +699,9 @@ impl App {
                 ui.add_space(12.0);
             }));
         match action {
-            Some(Action::Retry) => if let Some((_, message)) = self.history.last().filter(|(who, _)| who == OWN) {
-                let message = message.clone();
-                let earlier = self.history[..self.history.len() - 1].to_vec();
-                if self.turn.is_none() { self.post_message(ctx, message, earlier); }
-            },
+            Some(Action::Retry) => self.send_again(ctx, false),
+            Some(Action::Allow) => self.send_again(ctx, true),
+            Some(Action::Limits) => self.open_page(ctx, Page::Advanced),
             Some(Action::Edit) => self.take_back_failed_message(),
             Some(Action::Settings) => {
                 self.take_back_failed_message();
@@ -596,8 +715,46 @@ impl App {
     }
 }
 
+const ATTACHED: &str = "\n\n[attached: ";
+
+/// A message as the history shows it, naming what went with it.
+fn with_names(message: &str, files: &[Upload]) -> String {
+    if files.is_empty() { return message.to_owned(); }
+    let names = files.iter().map(|file| file.name.as_str()).collect::<Vec<_>>().join(", ");
+    format!("{message}{ATTACHED}{names}]")
+}
+
+/// The words the user typed, without that line.
+fn typed(said: &str) -> &str {
+    match said.rfind(ATTACHED) {
+        Some(at) if said.ends_with(']') => &said[..at],
+        _ => said,
+    }
+}
+
+/// Minutes and seconds, once there is something worth timing.
+fn clock(seconds: u64) -> String {
+    if seconds < 5 { String::new() } else { format!("{}:{:02}", seconds / 60, seconds % 60) }
+}
+
+/// The latest steps the AIs reported, the newest standing out. `names` says who did each.
+fn doing(ui: &mut egui::Ui, view: &Value, seconds: u64, names: bool) {
+    let lines = view["activity"].as_array().map(Vec::as_slice).unwrap_or_default();
+    for (index, line) in lines.iter().enumerate() {
+        let what = line["what"].as_str().unwrap_or_default();
+        let who = line["who"].as_str().filter(|who| names && !who.is_empty());
+        let text = who.map_or_else(|| what.to_owned(), |who| format!("{who}: {what}"));
+        let color = if index + 1 == lines.len() { TEXT } else { MUTED };
+        ui.add(egui::Label::new(egui::RichText::new(text).small().color(color)).truncate());
+    }
+    // Silence is what makes a long wait look stuck.
+    if lines.is_empty() && seconds >= 20 {
+        ui.label(egui::RichText::new("Still working. Big questions can take a few minutes.").small().color(MUTED));
+    }
+}
+
 /// Who is doing what, while a reply is being put together.
-fn progress(ui: &mut egui::Ui, view: &Value) -> Option<Action> {
+fn progress(ui: &mut egui::Ui, view: &Value, seconds: u64) -> Option<Action> {
     let mut action = None;
     let waiting = view["state"] == "waiting";
     let steps = view["steps"].as_array().map(Vec::as_slice).unwrap_or_default();
@@ -606,7 +763,10 @@ fn progress(ui: &mut egui::Ui, view: &Value) -> Option<Action> {
             ui.spinner();
             let phase = view["phase"].as_str().filter(|text| !text.is_empty()).unwrap_or("Working");
             ui.label(egui::RichText::new(format!("{phase}…")).color(MUTED));
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new(clock(seconds)).small().color(MUTED));
         });
+        ui.indent("doing", |ui| doing(ui, view, seconds, false));
         return None;
     }
     egui::Frame::new().fill(FIELD).stroke(Stroke::new(1.0_f32, EDGE)).corner_radius(12).inner_margin(14).show(ui, |ui| {
@@ -617,7 +777,10 @@ fn progress(ui: &mut egui::Ui, view: &Value) -> Option<Action> {
             ui.horizontal(|ui| {
                 ui.spinner();
                 ui.strong(view["phase"].as_str().unwrap_or("Working"));
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new(clock(seconds)).small().color(MUTED));
             });
+            doing(ui, view, seconds, true);
         }
         for (index, step) in steps.iter().enumerate() {
             let status = step["status"].as_str().unwrap_or("waiting");
@@ -695,17 +858,24 @@ fn reply(ui: &mut egui::Ui, speaker: &str, message: &str) {
 fn failed(ui: &mut egui::Ui, failure: &Failure) -> Option<Action> {
     let mut action = None;
     let stopped = failure.title == "Stopped";
-    let color = if stopped { EDGE } else { DANGER };
+    let limited = !failure.offer.is_empty();
+    let color = if stopped { EDGE } else if limited { HONEY } else { DANGER };
     egui::Frame::new().fill(FIELD).stroke(Stroke::new(1.0_f32, color)).corner_radius(12).inner_margin(14)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(egui::RichText::new(failure.title).color(if stopped { TEXT } else { DANGER }).strong());
+            ui.label(egui::RichText::new(failure.title).color(if stopped { TEXT } else { color }).strong());
             ui.add(egui::Label::new(failure.detail.as_str()).wrap().selectable(true));
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
-                if ui.add(primary("Try again")).clicked() { action = Some(Action::Retry); }
+                if limited {
+                    let label = if failure.offer == "other" { "Let another AI do it" } else { "Go past the limit once" };
+                    if ui.add(primary(label)).on_hover_text("For this message only").clicked() { action = Some(Action::Allow); }
+                    if ui.button("Change limit").clicked() { action = Some(Action::Limits); }
+                } else if ui.add(primary("Try again")).clicked() {
+                    action = Some(Action::Retry);
+                }
                 if ui.button("Edit message").clicked() { action = Some(Action::Edit); }
-                if !stopped {
+                if !stopped && !limited {
                     if ui.button("AI settings").clicked() { action = Some(Action::Settings); }
                     if ui.add_sized(vec2(60.0, 32.0), egui::Button::new("Copy")).on_hover_text("Copy the error").clicked() {
                         ui.ctx().copy_text(failure.detail.clone());
@@ -800,6 +970,30 @@ mod tests {
         screen.app.take_back_failed_message();
         assert_eq!(screen.app.input, "hello\nworld");
         assert!(screen.app.history.is_empty());
+    }
+
+    #[test]
+    fn attached_files_go_with_the_message_and_come_back_if_it_fails() {
+        let mut screen = Screen::new();
+        let folder = std::env::temp_dir().join(format!("hive-chat-files-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let (notes, program) = (folder.join("notes.txt"), folder.join("tool.exe"));
+        std::fs::write(&notes, "hello").unwrap();
+        std::fs::write(&program, [0u8, 1, 2]).unwrap();
+        screen.app.attach(vec![notes, program]);
+        assert_eq!(screen.app.files.len(), 1);
+        assert!(screen.app.file_note.contains("tool.exe"), "{}", screen.app.file_note);
+
+        screen.app.history = vec![(OWN.into(), with_names("read it", &screen.app.files))];
+        assert_eq!(screen.app.history[0].1, "read it\n\n[attached: notes.txt]");
+        screen.app.chat_error = Some(Failure { chat: screen.app.current(), title: "No reply", detail: String::new(),
+            offer: String::new(), files: std::mem::take(&mut screen.app.files) });
+        screen.app.take_back_failed_message();
+        assert_eq!(screen.app.input, "read it");
+        assert_eq!(screen.app.files.len(), 1);
+        screen.app.new_thread();
+        assert!(screen.app.files.is_empty());
+        let _ = std::fs::remove_dir_all(folder);
     }
 
     #[test]

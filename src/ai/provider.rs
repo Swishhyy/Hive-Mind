@@ -1,8 +1,9 @@
-use crate::{cli, model::Provider};
+use crate::attachments::{self, Attached, Pictures};
+use crate::{activity, cli, model::Provider};
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::{path::Path, process::Stdio, time::Duration};
-use tokio::{io::{AsyncReadExt, AsyncWriteExt}, time::timeout};
+use tokio::{io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader}, time::timeout};
 
 /// A company whose API key Hive-Mind can use through its OpenAI-compatible address.
 pub struct Service {
@@ -34,23 +35,48 @@ pub async fn invoke(provider: &Provider, prompt: &str, cwd: &Path, seconds: u64)
 
 /// Like `invoke`, also saying which model ran, when the tool reports it.
 pub async fn invoke_naming_model(provider: &Provider, prompt: &str, cwd: &Path, seconds: u64) -> Result<(String, Option<String>)> {
-    run(provider, prompt, cwd, seconds, None, &[], false).await
+    run(provider, prompt, cwd, seconds, None, &[], None).await
 }
 
 /// Like `invoke`, with the user's folder and whether it may be changed. Only Codex CLI,
 /// Claude Code and Grok Build run there, because only their permissions are known.
 pub async fn invoke_in(provider: &Provider, prompt: &str, cwd: &Path, seconds: u64, folder: Option<(&Path, bool)>) -> Result<String> {
-    Ok(run(provider, prompt, cwd, seconds, folder, &[], false).await?.0)
+    Ok(run(provider, prompt, cwd, seconds, folder, &[], None).await?.0)
 }
 
 /// Like `invoke_in`, also handing a command-line AI the MCP servers it may use.
 pub async fn invoke_with(provider: &Provider, prompt: &str, cwd: &Path, seconds: u64, folder: Option<(&Path, bool)>,
-    tools: &[(String, crate::mcp::Server)]) -> Result<String> {
-    Ok(run(provider, prompt, cwd, seconds, folder, tools, true).await?.0)
+    tools: &[(String, crate::mcp::Server)], attached: &[Attached]) -> Result<String> {
+    Ok(run(provider, prompt, cwd, seconds, folder, tools, Some(attached)).await?.0)
+}
+
+/// How an AI gets at attached pictures. Only the two whose way of doing it is known are
+/// counted; the others are told, and say, that they cannot see them.
+pub fn pictures(provider: &Provider) -> Pictures {
+    match provider {
+        Provider::Command { program, args, .. } => match cli::Connector::identify(program, args) {
+            Some(cli::Connector::Claude) => Pictures::Open,
+            Some(cli::Connector::Codex) => Pictures::Given,
+            _ => Pictures::Unseen,
+        },
+        _ => Pictures::Unseen,
+    }
+}
+
+/// How much attached text one prompt carries. A tool that takes the prompt as an argument
+/// gets much less, because Windows limits how long a command can be.
+fn attached_room(provider: &Provider) -> usize {
+    match provider {
+        Provider::Command { args, .. } if args.iter().any(|arg| arg.contains("{prompt}")) => 12_000,
+        _ => 120_000,
+    }
 }
 
 async fn run(provider: &Provider, prompt: &str, cwd: &Path, seconds: u64, folder: Option<(&Path, bool)>,
-    tools: &[(String, crate::mcp::Server)], chat: bool) -> Result<(String, Option<String>)> {
+    tools: &[(String, crate::mcp::Server)], chat: Option<&[Attached]>) -> Result<(String, Option<String>)> {
+    let attached = chat.unwrap_or_default();
+    let chat = chat.is_some();
+    let prompt = &attachments::in_prompt(prompt, attached, pictures(provider), attached_room(provider));
     timeout(Duration::from_secs(seconds), async {
         if let Provider::Command { program, args, account, model, effort } = provider {
             let connector = cli::Connector::identify(program, args);
@@ -59,6 +85,8 @@ async fn run(provider: &Provider, prompt: &str, cwd: &Path, seconds: u64, folder
                 None => args.clone(),
             };
             args = cli::effort_args(connector, &args, effort.as_deref())?;
+            // After the effort, so that a flag always follows the pictures.
+            args = cli::picture_args(connector, &args, attached);
             let folder = connector.and_then(|known| folder.map(|(path, edits)| (known, path, edits)));
             if let Some((known, _, edits)) = folder {
                 args = cli::access_args(known, &args, edits);
@@ -91,6 +119,7 @@ async fn run(provider: &Provider, prompt: &str, cwd: &Path, seconds: u64, folder
                 args = ["--output-format", "stream-json", "--verbose"].map(String::from).into_iter()
                     .chain(cli::without_output_format(&args)).collect();
             }
+            args = cli::picture_folder_args(connector, &args, attached);
             let folder = empty.as_deref().or(folder.map(|(_, path, _)| path));
             // Claude Code reads its list from a file, kept only for this run.
             let list = cwd.join(".hive").join("mcp").join(format!("{}.json", uuid::Uuid::new_v4()));
@@ -99,7 +128,13 @@ async fn run(provider: &Provider, prompt: &str, cwd: &Path, seconds: u64, folder
             args = cli::tool_args(connector, &args, tools, &list)?;
             let result = command(program, &args, account.as_deref(), prompt, cwd, folder).await;
             if !streamed { return Ok((result?, None)); }
-            return claude_result(result, cwd, account.as_deref(), model.as_deref().unwrap_or_default());
+            let asked = model.as_deref().unwrap_or_default();
+            let answered = claude_result(result, cwd, account.as_deref(), asked);
+            // So cards can name the version behind the default or an alias.
+            if let Ok((_, Some(ran))) = &answered {
+                crate::usage::record_model(cwd, cli::Connector::Claude, account.as_deref(), asked, ran);
+            }
+            return answered;
         }
         let text: Result<String> = match provider {
             Provider::Ollama { endpoint, model } => ollama(endpoint, model, prompt).await,
@@ -229,7 +264,14 @@ async fn command(program: &str, args: &[String], account: Option<&str>, prompt: 
     if uses_arg && cfg!(windows) && prompt.encode_utf16().count() > 24000 {
         bail!("Prompt too long for Windows command argument; use a stdin adapter or reduce context");
     }
-    let mut child = executable.command().args(args).current_dir(folder.unwrap_or(cwd))
+    let claude = connector == Some(cli::Connector::Claude);
+    let mut run = executable.command();
+    // Claude Code can be set to consult a second, stronger model part way through a reply,
+    // which can take longer than the rest of it. Hive Mind has its own Advisor for that.
+    if claude {
+        run.env("CLAUDE_CODE_DISABLE_ADVISOR_TOOL", "1");
+    }
+    let mut child = run.args(args).current_dir(folder.unwrap_or(cwd))
         // A variable set where the server started must not override the chosen effort.
         .env_remove("CLAUDE_CODE_EFFORT_LEVEL")
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
@@ -242,12 +284,23 @@ async fn command(program: &str, args: &[String], account: Option<&str>, prompt: 
         let mut input = input;
         if uses_arg { Ok(()) } else { input.write_all(prompt.as_bytes()).await }
     };
-    let mut stdout = child.stdout.take().context("Missing child stdout")?;
+    let mut stdout = BufReader::new(child.stdout.take().context("Missing child stdout")?);
     let mut stderr = child.stderr.take().context("Missing child stderr")?;
     let (mut out, mut err) = (Vec::new(), Vec::new());
+    // Read a line at a time, so what the tool is doing shows while it is still at work.
+    let listen = async {
+        loop {
+            let from = out.len();
+            if stdout.read_until(b'\n', &mut out).await? == 0 { return std::io::Result::Ok(()); }
+            if !claude { continue; }
+            if let Some(what) = std::str::from_utf8(&out[from..]).ok().and_then(cli::claude_activity) {
+                activity::say(&what);
+            }
+        }
+    };
     // A CLI that exits early closes stdin; its exit status and output explain why.
     let (written, status, read_out, read_err) = tokio::join!(
-        feed, child.wait(), stdout.read_to_end(&mut out), stderr.read_to_end(&mut err));
+        feed, child.wait(), listen, stderr.read_to_end(&mut err));
     tree.finished();
     read_out?;
     read_err?;

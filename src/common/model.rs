@@ -83,6 +83,25 @@ pub struct Config {
     pub work_folder: Option<WorkFolder>,
     #[serde(default)]
     pub git: GitSettings,
+    #[serde(default)]
+    pub limits: Limits,
+    /// The AIs past those limits for this reply, with why. Set for each reply.
+    #[serde(skip)]
+    pub over: BTreeMap<String, String>,
+    /// The user let this one reply go to another AI, or past a limit if there is no other.
+    #[serde(skip)]
+    pub any_ai: bool,
+}
+
+/// The user's own ceiling on how much of an account is used, in percent. Off unless set.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Limits {
+    /// For windows of a day or less, such as the 5-hour one.
+    #[serde(default)]
+    pub short: Option<u8>,
+    /// For the weekly window and plan limits.
+    #[serde(default)]
+    pub weekly: Option<u8>,
 }
 
 impl Config {

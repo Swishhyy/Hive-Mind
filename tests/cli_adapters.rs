@@ -1,7 +1,7 @@
 //! Runs the command adapter against stand-in CLIs laid out like real Windows installs.
 #![cfg(windows)]
 
-use hive_mind::{cli::CliError, model::Provider, provider};
+use hive_mind::{activity, cli::CliError, model::Provider, provider};
 use std::{fs, path::PathBuf};
 
 struct Folder(PathBuf);
@@ -162,6 +162,33 @@ fn running(pid: &str) -> bool {
 }
 
 #[tokio::test]
+async fn claude_says_what_it_is_doing_while_it_works() {
+    let folder = Folder::new();
+    fs::write(folder.0.join("first.jsonl"), concat!(
+        r#"{"type":"system","subtype":"init"}"#, "\n",
+        r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Read","input":{"file_path":"C:\\work\\src\\main.rs"}}]}}"#, "\n")).unwrap();
+    fs::write(folder.0.join("last.jsonl"),
+        concat!(r#"{"type":"result","is_error":false,"result":"all read"}"#, "\n")).unwrap();
+    // The pause stands for the model still working after it has reported a step.
+    let program = folder.write("claude.cmd", &["@echo off", "echo [%CLAUDE_CODE_DISABLE_ADVISOR_TOOL%]> \"%~dp0advisor.txt\"",
+        "type \"%~dp0first.jsonl\"", "ping -n 4 127.0.0.1 >nul", "type \"%~dp0last.jsonl\""]);
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let record = seen.clone();
+    let sink: activity::Sink = std::sync::Arc::new(move |who: &str, what: &str| {
+        record.lock().unwrap().push((who.to_owned(), what.to_owned(), std::time::Instant::now()));
+    });
+    let reply = activity::watched(Some(sink), "claude", folder.invoke(program, &["-p"], "hi")).await.unwrap();
+    let finished = std::time::Instant::now();
+    assert_eq!(reply, "all read");
+    let seen = seen.lock().unwrap();
+    let said: Vec<(&str, &str)> = seen.iter().map(|(who, what, _)| (who.as_str(), what.as_str())).collect();
+    assert_eq!(said, [("claude", "Reading your message"), ("claude", "Reading main.rs")]);
+    assert!(finished.duration_since(seen[1].2) > std::time::Duration::from_secs(1), "the step arrived only at the end");
+    // Claude Code's own second-opinion step is switched off for Hive Mind's replies.
+    assert_eq!(fs::read_to_string(folder.0.join("advisor.txt")).unwrap().trim(), "[1]");
+}
+
+#[tokio::test]
 async fn claude_replies_bring_their_usage_with_them() {
     let folder = Folder::new();
     fs::create_dir(folder.0.join(".hive")).unwrap();
@@ -216,7 +243,7 @@ async fn tools_run_in_the_users_folder_only_with_the_permission_given() {
     let reply = provider::invoke(&provider, "hi", &workspace.0, 60).await.unwrap();
     assert!(!reply.contains("acceptEdits") && reply.starts_with(&workspace.0.display().to_string()), "{reply}");
     // A chat without a folder must not start beside the imported notes.
-    let reply = provider::invoke_with(&provider, "hi", &workspace.0, 60, None, &[]).await.unwrap().replace('"', "");
+    let reply = provider::invoke_with(&provider, "hi", &workspace.0, 60, None, &[], &[]).await.unwrap().replace('"', "");
     assert_eq!(reply.lines().next().unwrap(), workspace.0.join(".hive").join("no-files").display().to_string(), "{reply}");
 }
 

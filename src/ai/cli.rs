@@ -254,6 +254,28 @@ fn add_options(connector: Connector, args: &mut Vec<String>, options: &[&str]) {
     args.splice(at..at, options.iter().map(|option| (*option).to_owned()));
 }
 
+/// Hands Codex the attached pictures.
+pub fn picture_args(connector: Option<Connector>, args: &[String], attached: &[crate::attachments::Attached]) -> Vec<String> {
+    let mut kept = args.to_vec();
+    if connector == Some(Connector::Codex) {
+        let options: Vec<String> = attached.iter().filter(|file| file.picture)
+            .map(|file| format!("--image={}", file.path.display())).collect();
+        add_options(Connector::Codex, &mut kept, &options.iter().map(String::as_str).collect::<Vec<_>>());
+    }
+    kept
+}
+
+/// Lets Claude Code open the folder holding the attached pictures, and nothing else beyond what
+/// it already may. The option takes several values, so it goes first, with a flag after it.
+pub fn picture_folder_args(connector: Option<Connector>, args: &[String], attached: &[crate::attachments::Attached]) -> Vec<String> {
+    let folder = attached.iter().find(|file| file.picture).and_then(|file| file.path.parent());
+    match folder {
+        Some(folder) if connector == Some(Connector::Claude) =>
+            ["--add-dir".to_owned(), folder.display().to_string()].into_iter().chain(args.iter().cloned()).collect(),
+        _ => args.to_vec(),
+    }
+}
+
 pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
 /// Sets how hard Codex or Claude Code thinks. Always passed, so a tool's own setting cannot
@@ -401,15 +423,18 @@ pub fn model_label(model: &str) -> String {
 }
 
 /// How much of one usage window is spent.
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Window {
     pub used_percent: f64,
     pub window_minutes: u64,
     /// Seconds since 1970.
     pub resets_at: u64,
     /// What to call it, for a tool that does not say how long the window is.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// Set when the window is for one model only, such as "Fable".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 fn windows(reply: &serde_json::Value) -> Vec<Window> {
@@ -419,7 +444,7 @@ fn windows(reply: &serde_json::Value) -> Vec<Window> {
             used_percent: window["usedPercent"].as_f64()?,
             window_minutes: window["windowDurationMins"].as_u64()?,
             resets_at: window["resetsAt"].as_u64().unwrap_or(0),
-            label: None,
+            label: None, model: None,
         })
     }).collect()
 }
@@ -438,6 +463,7 @@ pub struct ClaudeReply {
 pub fn read_claude_stream(output: &str, asked: &str) -> Option<ClaudeReply> {
     let mut reply = ClaudeReply::default();
     let mut finished = false;
+    let mut started = None;
     for event in output.lines().filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok()) {
         match event["type"].as_str() {
             Some("rate_limit_event") => {
@@ -448,10 +474,11 @@ pub fn read_claude_stream(output: &str, asked: &str) -> Option<ClaudeReply> {
                         used_percent: window["utilization"].as_f64()? * 100.0,
                         window_minutes: *minutes,
                         resets_at: window["resetsAt"].as_u64().unwrap_or(0),
-                        label: None,
+                        label: None, model: None,
                     })
                 }).collect();
             }
+            Some("system") if event["subtype"] == "init" => started = event["model"].as_str().map(str::to_owned),
             Some("result") => {
                 finished = true;
                 reply.text = event["result"].as_str().unwrap_or_default().to_owned();
@@ -465,7 +492,45 @@ pub fn read_claude_stream(output: &str, asked: &str) -> Option<ClaudeReply> {
             _ => {}
         }
     }
+    if started.is_some() { reply.model = started; }
     finished.then_some(reply)
+}
+
+/// A short, plain line for something in Claude Code's stream worth showing while it works.
+/// File names only: never a command or a full path.
+pub fn claude_activity(line: &str) -> Option<String> {
+    let event: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
+    if event["type"] == "system" && event["subtype"] == "init" {
+        return Some("Reading your message".into());
+    }
+    // A tool's result coming back means the model is working on it.
+    if event["type"] == "user" { return Some("Thinking".into()); }
+    if event["type"] != "assistant" { return None; }
+    event["message"]["content"].as_array()?.iter().rev().find_map(|part| {
+        let input = &part["input"];
+        let file = || input["file_path"].as_str().or_else(|| input["notebook_path"].as_str())
+            .and_then(|path| path.rsplit(['/', '\\']).next()).filter(|name| !name.is_empty()).unwrap_or("a file");
+        Some(match (part["type"].as_str()?, part["name"].as_str().unwrap_or_default()) {
+            ("thinking", _) => "Thinking".into(),
+            ("text", _) => "Writing".into(),
+            ("server_tool_use", "advisor") => "Asking its advisor".into(),
+            ("server_tool_use", _) | ("tool_use", "WebSearch") => "Searching the web".into(),
+            ("tool_use", "WebFetch") => "Reading a web page".into(),
+            ("tool_use", "Read") => format!("Reading {}", file()),
+            ("tool_use", "Edit" | "MultiEdit" | "NotebookEdit") => format!("Editing {}", file()),
+            ("tool_use", "Write") => format!("Writing {}", file()),
+            ("tool_use", "Grep") => "Searching the files".into(),
+            ("tool_use", "Glob" | "LS") => "Looking through the folder".into(),
+            ("tool_use", "Bash" | "PowerShell") => "Running a command".into(),
+            ("tool_use", "Task" | "Agent") => "Starting a helper".into(),
+            ("tool_use", "TodoWrite") => "Planning the steps".into(),
+            ("tool_use", name) => match name.strip_prefix("mcp__").and_then(|rest| rest.split_once("__")) {
+                Some((server, _)) => format!("Using the {server} tools"),
+                None => "Using a tool".into(),
+            },
+            _ => return None,
+        })
+    })
 }
 
 /// Where the latest usage Claude Code reported is kept, by account ("" for the usual one).
@@ -506,9 +571,179 @@ pub async fn claude_plan(executable: &Executable, cwd: &Path) -> Option<String> 
     plan_in(&String::from_utf8_lossy(&output.stdout))
 }
 
+/// Who a tool says it is signed in as. The email is hidden as it is read, so the full
+/// address is never kept, logged or sent on.
+#[derive(Debug, Default, Clone, PartialEq, serde::Serialize)]
+pub struct Account {
+    /// "in", "out", or "unknown" when the tool cannot say.
+    pub state: &'static str,
+    pub email: Option<String>,
+    pub plan: Option<String>,
+}
+
+/// Enough of an address to recognise it, and no more.
+pub fn mask_email(email: &str) -> Option<String> {
+    let (name, domain) = email.split_once('@')?;
+    let (host, ending) = domain.rsplit_once('.')?;
+    let start = |text: &str, count: usize| text.chars().take(count).collect::<String>();
+    (!name.is_empty() && !host.is_empty()).then(|| format!("{}•••@{}•••.{ending}", start(name, 2), start(host, 1)))
+}
+
+fn account_of(signed_in: Option<bool>, email: &serde_json::Value, plan: &serde_json::Value) -> Account {
+    let state = match signed_in { Some(true) => "in", Some(false) => "out", None => "unknown" };
+    Account {
+        state,
+        email: email.as_str().filter(|_| state == "in").and_then(mask_email),
+        plan: plan.as_str().filter(|plan| state == "in" && !plan.is_empty() && plan.len() <= 30).map(str::to_owned),
+    }
+}
+
+/// From `claude auth status`.
+fn claude_account(status: &str) -> Account {
+    let value: serde_json::Value = serde_json::from_str(status.trim()).unwrap_or_default();
+    let mut account = account_of(value["loggedIn"].as_bool(), &value["email"], &value["subscriptionType"]);
+    if account.state == "in" && value["authMethod"] != "claude.ai" { account.plan = Some("API key".into()); }
+    account
+}
+
+/// From Codex's `account/read`.
+fn codex_account(reply: &serde_json::Value) -> Account {
+    let result = &reply["result"];
+    let account = &result["account"];
+    let signed_in = if account.is_object() { Some(true) }
+        else { result["requiresOpenaiAuth"].as_bool().filter(|needed| *needed).map(|_| false) };
+    account_of(signed_in, &account["email"], &account["planType"])
+}
+
+/// From `grok whoami --format json`.
+fn grok_account(output: &str) -> Account {
+    let value: serde_json::Value = serde_json::from_str(output.trim()).unwrap_or_default();
+    account_of(value["isAuthenticated"].as_bool(), &value["userInfo"]["email"], &value["plan"])
+}
+
+/// Asks a tool who it is signed in as, and its usage where it says so without a prompt.
+/// Antigravity has no command that says who, so its state stays unknown.
+pub async fn account(connector: Connector, executable: &Executable, cwd: &Path) -> (Account, Option<Vec<Window>>) {
+    let unknown = || account_of(None, &serde_json::Value::Null, &serde_json::Value::Null);
+    match connector {
+        Connector::Claude => {
+            // Signed out exits with an error but still says so.
+            let mut command = executable.command();
+            command.args(["auth", "status"]).current_dir(cwd).stdin(Stdio::null()).kill_on_drop(true);
+            let (output, report) = tokio::join!(tokio::time::timeout(Duration::from_secs(20), command.output()),
+                claude_report(executable, cwd));
+            let account = output.ok().and_then(Result::ok)
+                .map_or_else(unknown, |output| claude_account(&String::from_utf8_lossy(&output.stdout)));
+            (account, report.and_then(|report| report.windows))
+        }
+        Connector::Codex => match codex_report(executable, cwd).await {
+            Some(report) => (report.account.unwrap_or_else(unknown), report.windows),
+            None => (unknown(), None),
+        },
+        Connector::Grok => {
+            let account = printed(executable, cwd, &["whoami", "--format", "json"]).await
+                .map_or_else(unknown, |output| grok_account(&output));
+            (account, grok_usage(executable, cwd).await)
+        }
+        Connector::Antigravity => (unknown(), None),
+    }
+}
+
+/// What Claude Code can say about the sign-in without asking a model.
+pub struct ClaudeReport {
+    pub windows: Option<Vec<Window>>,
+    /// (the model setting, the version it runs). The empty setting is the default.
+    pub models: Vec<(String, String)>,
+}
+
+/// Asks Claude Code's control channel for the plan's usage, including limits on single models,
+/// and for the version behind each model choice. No message is sent, so it costs nothing.
+pub async fn claude_report(executable: &Executable, cwd: &Path) -> Option<ClaudeReport> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let mut child = executable.command()
+        .args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+            "--strict-mcp-config", "--no-session-persistence"])
+        .current_dir(cwd).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
+        .kill_on_drop(true).spawn().ok()?;
+    let tree = Tree::watch(&child);
+    let mut input = child.stdin.take()?;
+    let mut lines = BufReader::new(child.stdout.take()?).lines();
+    let found = tokio::time::timeout(Duration::from_secs(20), async {
+        let ask = concat!(
+            r#"{"type":"control_request","request_id":"models","request":{"subtype":"initialize"}}"#, "\n",
+            r#"{"type":"control_request","request_id":"usage","request":{"subtype":"get_usage","skip_behaviors":true}}"#, "\n");
+        input.write_all(ask.as_bytes()).await.ok()?;
+        let (mut models, mut windows) = (None, None);
+        while models.is_none() || windows.is_none() {
+            let Ok(Some(line)) = lines.next_line().await else { break };
+            let Ok(event) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
+            if event["type"] != "control_response" { continue; }
+            let response = &event["response"];
+            match response["request_id"].as_str() {
+                Some("models") => models = Some(claude_models(&response["response"])),
+                Some("usage") => windows = Some(claude_windows(&response["response"])),
+                _ => {}
+            }
+        }
+        Some((models, windows))
+    }).await.ok().flatten();
+    drop(input);
+    if tokio::time::timeout(Duration::from_secs(5), child.wait()).await.is_ok() {
+        tree.finished();
+    }
+    let (models, windows) = found?;
+    let report = ClaudeReport { windows: windows.filter(|windows| !windows.is_empty()), models: models.unwrap_or_default() };
+    (report.windows.is_some() || !report.models.is_empty()).then_some(report)
+}
+
+fn claude_windows(response: &serde_json::Value) -> Vec<Window> {
+    let limits = &response["rate_limits"];
+    let window = |value: &serde_json::Value, minutes: u64, model: Option<&str>| Some(Window {
+        used_percent: value["utilization"].as_f64()?,
+        window_minutes: minutes,
+        resets_at: time_in(&value["resets_at"]),
+        label: model.map(|model| format!("{model} weekly")),
+        model: model.map(str::to_owned),
+    });
+    let plan = [("five_hour", 300), ("seven_day", 10080)].into_iter()
+        .filter_map(|(name, minutes)| window(&limits[name], minutes, None));
+    let single = limits["model_scoped"].as_array().into_iter().flatten()
+        .filter_map(|value| window(value, 10080, Some(value["display_name"].as_str()?)));
+    plan.chain(single).collect()
+}
+
+fn claude_models(response: &serde_json::Value) -> Vec<(String, String)> {
+    response["models"].as_array().into_iter().flatten().filter_map(|model| {
+        let asked = match model["value"].as_str()? { "default" => "", other => other };
+        Some((asked.to_owned(), model["resolvedModel"].as_str()?.to_owned()))
+    }).collect()
+}
+
 /// Asks Codex's own app server for the sign-in's usage. Nothing is sent to a model, and only
 /// the percentages and reset times are kept. None if Codex cannot say.
-pub async fn codex_usage(executable: &Executable, cwd: &Path) -> Option<Vec<Window>> {
+pub async fn codex_usage(executable: &Executable, cwd: &Path) -> (Option<Vec<Window>>, Option<String>) {
+    codex_report(executable, cwd).await.map_or((None, None), |report| (report.windows, report.model))
+}
+
+struct CodexReport {
+    account: Option<Account>,
+    windows: Option<Vec<Window>>,
+    /// The model it uses when none is chosen.
+    model: Option<String>,
+}
+
+/// The model Grok Build uses when none is chosen.
+pub async fn grok_default(executable: &Executable, cwd: &Path) -> Option<String> {
+    default_model(&printed(executable, cwd, &["models"]).await?)
+}
+
+fn default_model(listed: &str) -> Option<String> {
+    listed.lines().find_map(|line| line.trim().strip_prefix("Default model:"))
+        .map(|model| model.trim().to_owned()).filter(|model| !model.is_empty())
+}
+
+/// One visit to Codex's app server for the account, its usage and its default model.
+async fn codex_report(executable: &Executable, cwd: &Path) -> Option<CodexReport> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let mut child = executable.command().arg("app-server").current_dir(cwd)
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true).spawn().ok()?;
@@ -518,20 +753,28 @@ pub async fn codex_usage(executable: &Executable, cwd: &Path) -> Option<Vec<Wind
     let found = tokio::time::timeout(Duration::from_secs(15), async {
         let start = concat!(
             r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"hive-mind","title":"Hive-Mind","version":"0.1.0"}}}"#, "\n",
-            r#"{"method":"initialized"}"#, "\n", r#"{"id":2,"method":"account/rateLimits/read"}"#, "\n");
+            r#"{"method":"initialized"}"#, "\n", r#"{"id":2,"method":"account/rateLimits/read"}"#, "\n",
+            r#"{"id":3,"method":"account/read","params":{}}"#, "\n",
+            r#"{"id":4,"method":"config/read","params":{}}"#, "\n");
         input.write_all(start.as_bytes()).await.ok()?;
-        while let Some(line) = lines.next_line().await.ok()? {
+        let (mut used, mut account, mut model) = (None, None, None);
+        while used.is_none() || account.is_none() || model.is_none() {
+            let Ok(Some(line)) = lines.next_line().await else { break };
             let Ok(reply) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
-            if reply["id"] == 2 { return Some(windows(&reply)); }
+            if reply["id"] == 2 { used = Some(windows(&reply)); }
+            if reply["id"] == 3 { account = Some(codex_account(&reply)); }
+            if reply["id"] == 4 { model = Some(reply["result"]["config"]["model"].as_str().map(str::to_owned)); }
         }
-        None
+        Some((account, used, model.flatten()))
     }).await.ok().flatten();
     // Closing its input ends it; if it lingers, the tree is ended.
     drop(input);
     if tokio::time::timeout(Duration::from_secs(5), child.wait()).await.is_ok() {
         tree.finished();
     }
-    found.filter(|windows| !windows.is_empty())
+    let (account, used, model) = found?;
+    let windows = used.filter(|windows| !windows.is_empty());
+    (account.is_some() || windows.is_some() || model.is_some()).then_some(CodexReport { account, windows, model })
 }
 
 /// Runs a tool's own read-only command and returns what it printed. None if it fails or is
@@ -594,6 +837,7 @@ fn grok_windows(output: &str) -> Option<Vec<Window>> {
         window_minutes,
         resets_at: time_in(&reply["resetsAt"]),
         label,
+        model: None,
     }])
 }
 
@@ -627,6 +871,7 @@ fn limits(value: &serde_json::Value, group: &str, found: &mut Vec<(String, Windo
                     window_minutes,
                     resets_at: reset,
                     label: (window_minutes == 0).then(|| name.unwrap_or("Limit").chars().take(40).collect()),
+                    model: None,
                 }));
                 return;
             }
@@ -1004,6 +1249,40 @@ pub fn signed_out_error(connector: Connector, executable: &Executable) -> CliErr
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_account_is_shown_with_its_address_mostly_hidden() {
+        assert_eq!(mask_email("sample.person@example.org").unwrap(), "sa•••@e•••.org");
+        assert_eq!(mask_email("a@b.co").unwrap(), "a•••@b•••.co");
+        assert_eq!(mask_email("not an address"), None);
+        let claude = claude_account(r#"{"loggedIn":true,"authMethod":"claude.ai","email":"sample@example.org","subscriptionType":"max"}"#);
+        assert_eq!(claude, Account { state: "in", email: Some("sa•••@e•••.org".into()), plan: Some("max".into()) });
+        assert_eq!(claude_account(r#"{"loggedIn":false}"#).state, "out");
+        assert_eq!(claude_account("an error").state, "unknown");
+        assert_eq!(claude_account(r#"{"loggedIn":true,"authMethod":"api_key"}"#).plan.unwrap(), "API key");
+        let codex = codex_account(&serde_json::json!({"result": {"account": {"email": "sample@example.org", "planType": "plus"}}}));
+        assert_eq!((codex.state, codex.plan.as_deref()), ("in", Some("plus")));
+        assert_eq!(codex_account(&serde_json::json!({"result": {"account": null, "requiresOpenaiAuth": true}})).state, "out");
+        assert_eq!(codex_account(&serde_json::json!({"error": {}})).state, "unknown");
+        let grok = grok_account(r#"{"isAuthenticated":true,"userInfo":{"email":"sample@example.org"}}"#);
+        assert_eq!(grok.email.as_deref(), Some("sa•••@e•••.org"));
+    }
+
+    #[test]
+    fn claude_steps_are_short_and_name_no_paths_or_commands() {
+        let used = |name: &str, input: serde_json::Value| claude_activity(&serde_json::json!(
+            {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": name, "input": input}]}}).to_string());
+        assert_eq!(used("Read", serde_json::json!({"file_path": r"C:\Users\someone\project\src\lib.rs"})).unwrap(), "Reading lib.rs");
+        assert_eq!(used("Edit", serde_json::json!({"file_path": "/home/someone/app.py"})).unwrap(), "Editing app.py");
+        assert_eq!(used("Bash", serde_json::json!({"command": "curl -H 'token: abc' example.com"})).unwrap(), "Running a command");
+        assert_eq!(used("mcp__roblox__execute", serde_json::json!({})).unwrap(), "Using the roblox tools");
+        let part = |kind: &str| claude_activity(&format!(r#"{{"type":"assistant","message":{{"content":[{{"type":"{kind}","name":"advisor"}}]}}}}"#));
+        assert_eq!(part("thinking").unwrap(), "Thinking");
+        assert_eq!(part("server_tool_use").unwrap(), "Asking its advisor");
+        assert_eq!(claude_activity(r#"{"type":"user","message":{"content":[{"type":"tool_result"}]}}"#).unwrap(), "Thinking");
+        assert_eq!(claude_activity(r#"{"type":"result","result":"done"}"#), None);
+        assert_eq!(claude_activity("not json"), None);
+    }
+
     const NPM_NODE_SHIM: &str = "@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\n\r\nIF EXIST \"%dp0%\\node.exe\" (\r\n  SET \"_prog=%dp0%\\node.exe\"\r\n) ELSE (\r\n  SET \"_prog=node\"\r\n)\r\n\r\nendLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & set PATHEXT=%PATHEXT:;.JS;=;% & \"%_prog%\"  \"%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js\" %*\r\n";
 
     #[test]
@@ -1068,8 +1347,8 @@ mod tests {
             r#"{"type":"result","is_error":false,"result":"OK","modelUsage":{"claude-haiku-5-5":{"outputTokens":99},"claude-sonnet-5-5":{"outputTokens":1}}}"#);
         let reply = read_claude_stream(stream, "sonnet").unwrap();
         assert_eq!((reply.text.as_str(), reply.failed, reply.model.as_deref()), ("OK", false, Some("claude-sonnet-5-5")));
-        assert_eq!(reply.windows, vec![Window { used_percent: 20.0, window_minutes: 300, resets_at: 10, label: None },
-            Window { used_percent: 73.0, window_minutes: 10080, resets_at: 20, label: None }]);
+        assert_eq!(reply.windows, vec![Window { used_percent: 20.0, window_minutes: 300, resets_at: 10, label: None, model: None },
+            Window { used_percent: 73.0, window_minutes: 10080, resets_at: 20, label: None, model: None }]);
         assert_eq!(read_claude_stream("just text\n{\"tasks\":[]}", ""), None);
     }
 
@@ -1089,17 +1368,17 @@ mod tests {
         let reply = serde_json::json!({"id": 2, "result": {"accountId": "x", "rateLimits": {"planType": "p",
             "primary": {"usedPercent": 2, "windowDurationMins": 300, "resetsAt": 10},
             "secondary": null}}});
-        assert_eq!(windows(&reply), vec![Window { used_percent: 2.0, window_minutes: 300, resets_at: 10, label: None }]);
+        assert_eq!(windows(&reply), vec![Window { used_percent: 2.0, window_minutes: 300, resets_at: 10, label: None, model: None }]);
     }
 
     #[test]
     fn grok_reports_its_plan_limit_without_a_guessed_window() {
         let free = r#"{"status":"ok","plan":"Free","period":null,"usedPercent":0.0,"resetsAt":"2026-12-17T04:07:00Z"}"#;
         assert_eq!(grok_windows(free), Some(vec![Window { used_percent: 0.0, window_minutes: 0,
-            resets_at: 1_797_480_420, label: Some("Free plan limit".into()) }]));
+            resets_at: 1_797_480_420, label: Some("Free plan limit".into()), model: None }]));
         let weekly = r#"{"plan":"SuperGrok","period":"WEEKLY","usedPercent":40,"resetsAt":"2026-12-17T05:07:00+01:00"}"#;
         assert_eq!(grok_windows(weekly), Some(vec![Window { used_percent: 40.0, window_minutes: 10080,
-            resets_at: 1_797_480_420, label: None }]));
+            resets_at: 1_797_480_420, label: None, model: None }]));
         assert_eq!(grok_windows(r#"{"status":"error"}"#), None);
         assert_eq!(grok_windows("Plan usage cannot be shown here yet."), None);
         assert_eq!(unix_time("1970-01-01T00:00:00Z"), Some(0));
@@ -1123,6 +1402,44 @@ mod tests {
         assert!(has_usage_command("agy version 1.6.0 (abc)"));
         assert!(!has_usage_command("1.5.21"));
         assert!(!has_usage_command("unknown"));
+    }
+
+    #[test]
+    fn claude_names_its_default_and_a_limit_on_a_single_model() {
+        let usage = serde_json::json!({"rate_limits": {
+            "five_hour": {"utilization": 26, "resets_at": "1970-01-01T00:00:10.5+00:00"},
+            "seven_day": {"utilization": 76, "resets_at": null},
+            "model_scoped": [{"display_name": "Fable", "utilization": 50, "resets_at": "1970-01-01T00:00:20Z"}]}});
+        let windows = claude_windows(&usage);
+        assert_eq!(windows.iter().map(|w| (w.used_percent, w.window_minutes, w.resets_at, w.model.as_deref())).collect::<Vec<_>>(),
+            [(26.0, 300, 10, None), (76.0, 10080, 0, None), (50.0, 10080, 20, Some("Fable"))]);
+        assert_eq!(windows[2].label.as_deref(), Some("Fable weekly"));
+        let started = serde_json::json!({"models": [{"value": "default", "resolvedModel": "claude-opus-5-5"},
+            {"value": "fable", "resolvedModel": "claude-fable-5-2"}]});
+        assert_eq!(claude_models(&started),
+            [(String::new(), "claude-opus-5-5".to_owned()), ("fable".to_owned(), "claude-fable-5-2".to_owned())]);
+        assert!(claude_windows(&serde_json::json!({"rate_limits": null})).is_empty());
+    }
+
+    #[test]
+    fn attached_pictures_are_handed_over_with_a_flag_after_them() {
+        let text = |args: &[&str]| args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+        let file = |picture| crate::attachments::Attached { name: "a".into(), path: PathBuf::from("kept").join("1-a"), picture };
+        let codex = effort_args(Some(Connector::Codex), &text(&["exec", "--skip-git-repo-check", "-"]), None).unwrap();
+        let codex = picture_args(Some(Connector::Codex), &codex, &[file(true), file(false)]);
+        assert_eq!(codex[0], "exec");
+        assert!(codex[1].starts_with("--image=") && codex[2] == "-c", "{codex:?}");
+        assert_eq!(codex.iter().filter(|arg| arg.starts_with("--image=")).count(), 1, "text files are not pictures");
+        let claude = picture_folder_args(Some(Connector::Claude), &text(&["--output-format", "stream-json", "-p"]), &[file(true)]);
+        assert_eq!((claude[0].as_str(), claude[1].as_str(), claude[2].as_str()), ("--add-dir", "kept", "--output-format"));
+        assert_eq!(picture_folder_args(Some(Connector::Claude), &text(&["-p"]), &[file(false)]), text(&["-p"]));
+    }
+
+    #[test]
+    fn the_default_model_is_read_from_what_grok_prints() {
+        let printed = "You are logged in with x.com.\n\nDefault model: grok-4.7\n\nAvailable models:\n  * grok-4.7 (default)\n";
+        assert_eq!(default_model(printed).as_deref(), Some("grok-4.7"));
+        assert_eq!(default_model("Available models:\n  * grok-4.7"), None);
     }
 
     #[test]

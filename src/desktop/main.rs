@@ -126,6 +126,13 @@ struct App {
     detected: Value,
     /// Usage windows by AI name, for those that report them.
     usage: Value,
+    /// Asked beside the queue, so nothing waits while the tools are questioned.
+    usage_pending: Option<Receiver<Result<(String, Value)>>>,
+    /// Who each tool is signed in as, for AI Connectors. Null while it is being asked.
+    accounts: Value,
+    /// Whether each MCP server answers, by name. Null until it has been asked.
+    mcp_status: Value,
+    mcp_pending: Option<Receiver<Result<(String, Value)>>>,
     // Chat
     page: Page,
     with: String,
@@ -135,6 +142,9 @@ struct App {
     section: Option<String>,
     history: Vec<(String, String)>,
     input: String,
+    /// Files waiting to go with the next message, and why the last one was left out.
+    files: Vec<hive_mind::attachments::Upload>,
+    file_note: String,
     chat_error: Option<chat::Failure>,
     turn: Option<chat::Turn>,
     focus_composer: bool,
@@ -256,14 +266,21 @@ impl App {
         format!("/v1/projects/{}/{}", self.project, tail)
     }
 
+    /// Every server request runs on this one runtime. Connections are reused between requests,
+    /// and one opened on a runtime that has since closed fails the next request using it.
+    fn runtime() -> &'static tokio::runtime::Runtime {
+        static RUNTIME: std::sync::LazyLock<tokio::runtime::Runtime> =
+            std::sync::LazyLock::new(|| tokio::runtime::Runtime::new().expect("start the request runtime"));
+        &RUNTIME
+    }
+
     /// Sends one request on its own thread. The context is woken when the reply arrives.
     fn send(client: Client, ctx: &egui::Context, call: Call) -> Receiver<Result<(String, Value)>> {
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
         thread::spawn(move || {
             let result = (|| -> Result<(String, Value)> {
-                let runtime = tokio::runtime::Runtime::new()?;
-                Ok((call.tag, runtime.block_on(client.request(call.method, &call.path, call.body))?))
+                Ok((call.tag, Self::runtime().block_on(client.request(call.method, &call.path, call.body))?))
             })();
             let _ = tx.send(result);
             ctx.request_repaint();
@@ -375,8 +392,7 @@ impl App {
             self.pending_tag = "projects".into();
             thread::spawn(move || {
                 let result = (|| -> Result<(String, Value)> {
-                    let runtime = tokio::runtime::Runtime::new()?;
-                    runtime.block_on(async {
+                    Self::runtime().block_on(async {
                         for _ in 0..40 {
                             if let Ok(value) = client.request(Method::GET, "/v1/projects", None).await {
                                 return Ok(("projects".into(), value));
@@ -408,6 +424,10 @@ impl App {
         self.rules.clear();
         self.detected = Value::Null;
         self.usage = Value::Null;
+        self.usage_pending = None;
+        self.mcp_status = Value::Null;
+        self.mcp_pending = None;
+        self.accounts = Value::Null;
         self.with.clear();
         self.preferred = None;
         self.section = None;
@@ -432,7 +452,15 @@ impl App {
             self.get(ctx, "chat_list", "chats");
             self.get(ctx, "sections", "sections");
             self.get(ctx, "skills", "skills");
+            self.check_usage(ctx);
         }
+    }
+
+    fn check_usage(&mut self, ctx: &egui::Context) {
+        let Some(client) = self.client.clone() else { return };
+        if self.project.is_empty() { return; }
+        let call = Call { tag: "usage".into(), method: Method::GET, path: self.path("usage"), body: None };
+        self.usage_pending = Some(Self::send(client, ctx, call));
     }
 
     fn refresh_workspace(&mut self, ctx: &egui::Context) {
@@ -442,6 +470,11 @@ impl App {
     /// Switches screens and loads what the new one shows.
     fn open_page(&mut self, ctx: &egui::Context, page: Page) {
         self.page = page;
+        // Editors open and close, so ask again each visit.
+        if page == Page::Tools {
+            self.mcp_status = Value::Null;
+            self.mcp_pending = None;
+        }
         self.output.clear();
         self.notice.clear();
         self.provider_form = None;
@@ -461,11 +494,16 @@ impl App {
                 self.get(ctx, "config", "config");
                 self.get(ctx, "roles", "library/roles");
                 self.get(ctx, "rules", "library/rules");
-                // Last, because asking the tools for their models and usage takes a moment.
+                // Last, because asking the tools for their models takes a moment.
                 self.get(ctx, "detect", "detect");
-                self.get(ctx, "usage", "usage");
+                self.check_usage(ctx);
             }
             Page::Team | Page::Advanced | Page::Tools => self.get(ctx, "config", "config"),
+            Page::Connectors => {
+                self.get(ctx, "detect", "detect");
+                self.accounts = Value::Null;
+                self.get(ctx, "accounts", "accounts");
+            }
             Page::Git => {
                 self.get(ctx, "config", "config");
                 // The folder may have gained or lost a repository since it was chosen.
@@ -483,6 +521,21 @@ impl App {
 
     fn poll(&mut self, ctx: &egui::Context) {
         self.poll_turn(ctx);
+        if let Some(result) = self.mcp_pending.as_ref().and_then(|receiver| receiver.try_recv().ok()) {
+            self.mcp_pending = None;
+            // An empty object, so a refusal is not asked again and again.
+            self.mcp_status = result.ok().and_then(|(_, value)| value.get("servers").cloned())
+                .unwrap_or_else(|| serde_json::json!({}));
+        }
+        if let Some(result) = self.usage_pending.as_ref().and_then(|receiver| receiver.try_recv().ok()) {
+            self.usage_pending = None;
+            // An empty object, not null, so the cards stop saying they are checking. Not
+            // everyone may ask, and then nothing is claimed.
+            self.usage = result.ok().and_then(|(_, value)| value.get("usage").cloned())
+                .unwrap_or_else(|| serde_json::json!({}));
+            // The tools may have just said which models are their defaults.
+            self.refresh_workspace(ctx);
+        }
         match self.pending.as_ref().map(|receiver| receiver.try_recv()) {
             Some(Ok(Ok((tag, value)))) => {
                 self.pending = None;
@@ -507,12 +560,12 @@ impl App {
                     github.status = report;
                     github.working = false;
                     self.advance(ctx);
-                } else if matches!(self.pending_tag.as_str(), "config" | "detect" | "usage") {
+                } else if matches!(self.pending_tag.as_str(), "config" | "detect" | "accounts") {
                     if self.pending_tag == "config" { self.notice = report; }
-                    if self.pending_tag == "usage" { self.usage = serde_json::json!({}); }
+                    if self.pending_tag == "accounts" { self.accounts = serde_json::json!({}); }
                     self.advance(ctx);
                 } else if self.pending_tag == "mcp_check" {
-                    if let Some(form) = &mut self.mcp_form { form.checked = Some((false, report)); }
+                    if let Some(form) = &mut self.mcp_form { form.check_failed(report); }
                     self.advance(ctx);
                 } else if let Some(agent) = self.pending_tag.strip_prefix("test:") {
                     // A failed test is shown on that AI, not in a popup.
@@ -557,8 +610,7 @@ impl App {
             "roles" => self.roles = list(&value, "entries"),
             "rules" => self.rules = list(&value, "entries"),
             "detect" => self.detected = value,
-            // An empty object, not null, so the cards stop saying they are checking.
-            "usage" => self.usage = value.get("usage").cloned().unwrap_or_else(|| serde_json::json!({})),
+            "accounts" => self.accounts = value,
             "api_models" => {
                 if let Some(form) = &mut self.provider_form {
                     form.list_models(&value);
@@ -570,6 +622,10 @@ impl App {
                 self.config = Some(value);
             }
             "config_saved" => {
+                // New limits or AIs can change who is available, and servers may have changed.
+                self.check_usage(ctx);
+                self.mcp_status = Value::Null;
+                self.mcp_pending = None;
                 self.notice = "Saved.".into();
                 self.refresh_workspace(ctx);
                 self.get(ctx, "config", "config");
@@ -629,7 +685,7 @@ impl App {
                 self.tests.insert(agent, providers::Test::Passed(format!("Connected.{ran}{found}")));
                 // The card can now name the version, and Claude's usage came with the reply.
                 self.refresh_workspace(ctx);
-                self.get(ctx, "usage", "usage");
+                self.check_usage(ctx);
             }
             "saved" => self.notice = "Saved.".into(),
             _ => self.output = serde_json::to_string_pretty(&value).unwrap_or_default(),
@@ -801,7 +857,23 @@ impl App {
         false
     }
 
+    /// Across the top of every page while not one AI can be used.
+    fn banner(&mut self, ctx: &egui::Context) {
+        let Some((text, limited)) = providers::none_available(&self.agents(), &self.usage, hive_mind::usage::now()) else { return };
+        let mut change = false;
+        egui::TopBottomPanel::top("no_ai")
+            .frame(egui::Frame::new().fill(ALARM).inner_margin(egui::Margin::symmetric(16, 8)))
+            .show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new(text).color(egui::Color32::WHITE).strong());
+                    if limited { change = ui.button("Change limit").clicked(); }
+                });
+            });
+        if change { self.open_page(ctx, Page::Advanced); }
+    }
+
     fn screen(&mut self, ctx: &egui::Context) {
+        self.banner(ctx);
         self.sidebar(ctx);
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(CANVAS).inner_margin(egui::Margin::symmetric(26, 18)))

@@ -21,7 +21,7 @@ async fn model(State(script): State<Arc<Mutex<Script>>>, Json(body): Json<Value>
     script.calls.push(who.clone());
     script.prompts.push(body["messages"][0]["content"].as_str().unwrap_or_default().to_owned());
     if script.down.contains(&who) {
-        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "out of usage"})));
+        return (StatusCode::TOO_MANY_REQUESTS, Json(json!({"error": "out of usage"})));
     }
     let content = match who.as_str() {
         "manager" => script.head.pop_front().unwrap_or_else(|| "nothing scripted".into()),
@@ -63,7 +63,7 @@ impl Setup {
 
     /// Plans and, if the head delegated, runs the plan. Returns the answer the user sees.
     async fn ask(&self, message: &str) -> anyhow::Result<String> {
-        let request = team::Request { config: &self.config, root: &self.root, message, background: "", members: &[], folder: None };
+        let request = team::Request { config: &self.config, root: &self.root, message, background: "", members: &[], folder: None, attached: &[] };
         match team::plan(&request, &|_| {}).await? {
             (Plan::Answer(answer), _) => Ok(answer),
             (Plan::Delegate(tasks), progress) => team::run(&request, &tasks, progress, &|_| {}).await,
@@ -210,7 +210,7 @@ async fn nobody_outside_a_section_stands_in() {
     setup.double("scholar", "researcher", "Research and analysis");
     setup.fail("researcher");
     let members = vec!["researcher".to_owned(), "reviewer".to_owned()];
-    let request = team::Request { config: &setup.config, root: &setup.root, message: "why?", background: "", members: &members, folder: None };
+    let request = team::Request { config: &setup.config, root: &setup.root, message: "why?", background: "", members: &members, folder: None, attached: &[] };
     let (Plan::Delegate(tasks), progress) = team::plan(&request, &|_| {}).await.unwrap() else { panic!("expected a plan") };
     assert!(team::run(&request, &tasks, progress, &|_| {}).await.is_err());
     assert_eq!(setup.calls(), ["manager", "researcher"]);
@@ -316,7 +316,7 @@ mod folder {
 
     async fn ask(setup: &Setup, game: &std::path::Path, edits: bool) -> anyhow::Result<String> {
         let request = team::Request { config: &setup.config, root: &setup.root, message: "change it", background: "",
-            members: &[], folder: Some((game, edits)) };
+            members: &[], folder: Some((game, edits)), attached: &[] };
         let answer = match team::plan(&request, &|_| {}).await? {
             (Plan::Answer(answer), _) => answer,
             (Plan::Delegate(tasks), progress) => team::run(&request, &tasks, progress, &|_| {}).await?,
@@ -377,4 +377,93 @@ mod folder {
         assert!(error.contains("No specialist could finish"), "{error}");
         assert_eq!(setup.calls(), ["manager"]);
     }
+}
+
+const WHY: &str = "weekly usage is at 91%, your limit is 85%";
+
+fn past(setup: &mut Setup, names: &[&str]) {
+    setup.config.over = names.iter().map(|name| (name.to_string(), WHY.to_owned())).collect();
+}
+
+fn refused(result: anyhow::Result<String>) -> (String, bool) {
+    let error = result.unwrap_err();
+    let limit = error.downcast_ref::<team::OverLimit>().unwrap_or_else(|| panic!("not a limit: {error:#}"));
+    (limit.message.clone(), limit.other)
+}
+
+#[tokio::test]
+async fn an_ai_past_its_limit_is_passed_over_without_being_asked() {
+    let mut setup = Setup::new(&[PLAN, "Final"], false, true).await;
+    setup.double("scholar", "researcher", "Research and analysis");
+    past(&mut setup, &["researcher"]);
+    let answer = setup.ask("why?").await.unwrap();
+    assert!(answer.contains("researcher is past your usage limit, so scholar did this"), "{answer}");
+    assert_eq!(setup.calls(), ["manager", "scholar", "manager"]);
+    // It was skipped, not tried: the stand-in is not told someone failed.
+    assert!(!setup.script.lock().unwrap().prompts[1].contains("tried this and failed"));
+}
+
+#[tokio::test]
+async fn with_nobody_left_in_a_role_the_user_is_asked_before_anyone_else_does_it() {
+    let mut setup = Setup::new(&[PLAN, PLAN, "Final"], false, true).await;
+    past(&mut setup, &["researcher"]);
+    let (message, other) = refused(setup.ask("why?").await);
+    assert!(message.starts_with("researcher is unavailable") && message.contains(WHY) && other, "{message}");
+    assert_eq!(setup.calls(), ["manager"], "no specialist is called without a yes");
+    // Allowed for this reply: an AI without the role does it.
+    setup.config.any_ai = true;
+    let answer = setup.ask("why?").await.unwrap();
+    assert!(answer.contains("researcher is past your usage limit"), "{answer}");
+    assert!(!setup.calls()[1..].contains(&"researcher".to_owned()), "{:?}", setup.calls());
+}
+
+#[tokio::test]
+async fn an_orchestrator_past_its_limit_says_so() {
+    let mut setup = Setup::new(&["Hello"], false, true).await;
+    past(&mut setup, &["manager"]);
+    let (message, other) = refused(setup.ask("hi").await);
+    assert!(message.starts_with("The orchestrator is unavailable") && message.contains(WHY) && other, "{message}");
+    assert!(setup.calls().is_empty());
+    // With every AI past its limit there is no other, so the offer is to go past it.
+    let all: Vec<String> = setup.config.agents.keys().cloned().collect();
+    past(&mut setup, &all.iter().map(String::as_str).collect::<Vec<_>>());
+    assert!(!refused(setup.ask("hi").await).1);
+    setup.config.any_ai = true;
+    let answer = setup.ask("hi").await.unwrap();
+    assert!(answer.starts_with("Hello") && answer.contains("manager was used past your usage limit"), "{answer}");
+    assert_eq!(setup.calls(), ["manager"]);
+}
+
+/// With a folder in use, an AI that cannot open files is no substitute, so it is not offered.
+#[tokio::test]
+async fn another_ai_is_offered_only_when_one_could_really_do_it() {
+    let mut setup = Setup::new(&[], false, true).await;
+    setup.config.agents.get_mut("manager").unwrap().provider = Provider::Command {
+        program: "claude".into(), args: vec!["-p".into()], account: None, model: None, effort: None };
+    past(&mut setup, &["manager"]);
+    let request = team::Request { config: &setup.config, root: &setup.root, message: "hi", background: "", members: &[],
+        folder: Some((&setup.root, true)), attached: &[] };
+    let error = team::plan(&request, &|_| {}).await.map(|_| String::new());
+    let (message, other) = refused(error);
+    assert!(message.starts_with("The orchestrator is unavailable") && !other, "{message}");
+}
+
+#[tokio::test]
+async fn talking_to_one_ai_never_swaps_it() {
+    let mut setup = Setup::new(&["Hello"], false, true).await;
+    past(&mut setup, &["manager"]);
+    let request = |config: &Config, root: &PathBuf| (config.clone(), root.clone());
+    let (config, root) = request(&setup.config, &setup.root);
+    let ask = team::Request { config: &config, root: &root, message: "hi", background: "", members: &[], folder: None, attached: &[] };
+    let (message, other) = refused(team::direct(&ask, "manager").await);
+    assert!(message.starts_with("manager is unavailable") && !other, "{message}");
+    assert!(setup.calls().is_empty());
+}
+
+#[tokio::test]
+async fn an_orchestrator_that_runs_out_is_said_to_be_unavailable() {
+    let setup = Setup::new(&[], false, true).await;
+    setup.fail("manager");
+    let error = format!("{:#}", setup.ask("hi").await.unwrap_err());
+    assert!(error.contains("The orchestrator is unavailable, most likely due to usage"), "{error}");
 }
