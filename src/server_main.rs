@@ -532,7 +532,28 @@ async fn provider_test(State(a):State<App>,h:HeaderMap,Path(id):Path<String>,Jso
     let agent=c.agents.get(&req.agent).ok_or_else(||err(StatusCode::BAD_REQUEST,Code::Configuration,"Unknown agent"))?;
     c.autonomy.provider(&agent.provider).map_err(task_error)?;
     audit(&p,&u,"provider_test");
-    let (output,ran)=provider::invoke_naming_model(&agent.provider,"Connection test. Reply with HIVE_OK only. Do not use tools, edit files, or execute commands.",&p.root,c.timeout_secs.min(120)).await.map_err(provider_error)?;
+    // A free Claude account cannot use Claude Code, so say so before sending anything.
+    let mut claude=false;
+    if let Provider::Command{program,args,account,..}=&agent.provider{
+        if cli::Connector::identify(program,args)==Some(cli::Connector::Claude){
+            claude=true;
+            if let Ok(mut executable)=cli::resolve(program,args,&p.root){
+                let ready=account.as_deref().is_none_or(|account|executable.use_account(Some(cli::Connector::Claude),account).is_ok());
+                if ready&&cli::claude_plan(&executable,&p.root).await.as_deref()==Some("free"){
+                    return Err(err(StatusCode::BAD_GATEWAY,Code::ProviderSignIn,format!(
+                        "This Claude account is on the free plan, so it will not work in Hive-Mind.\n\n{} \
+                         You can also remove it and use a local model instead.",cli::CLAUDE_NEEDS_PAID)));
+                }
+            }
+        }
+    }
+    let (output,ran)=provider::invoke_naming_model(&agent.provider,"Connection test. Reply with HIVE_OK only. Do not use tools, edit files, or execute commands.",&p.root,c.timeout_secs.min(120)).await
+        .map_err(|error|{
+            // Whatever else went wrong, a free plan is worth ruling out.
+            let mut text=format!("{error:#}");
+            if claude&&!text.contains(cli::CLAUDE_NEEDS_PAID){text=format!("{text}\n\n{}",cli::CLAUDE_NEEDS_PAID);}
+            err(StatusCode::BAD_GATEWAY,provider_code(&error),text)
+        })?;
     if let Some(ran)=&ran{
         let mut all=ran_models(&p.root);
         all.insert(req.agent.clone(),Ran{asked:asked_model(&agent.provider),ran:ran.clone()});

@@ -340,6 +340,26 @@ pub fn record_claude_usage(root: &Path, account: Option<&str>, windows: &[Window
     }
 }
 
+/// Said wherever Claude cannot be used, so nobody installs it only to find out.
+pub const CLAUDE_NEEDS_PAID: &str = "Claude Code needs a paid Claude plan (Pro or higher) or an API key. \
+The free plan does not include it.";
+
+/// The plan a claude.ai sign-in reports. Nothing else in the status is kept.
+fn plan_in(status: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(status).ok()?;
+    if value["loggedIn"] != true || value["authMethod"] != "claude.ai" { return None; }
+    value["subscriptionType"].as_str().map(str::to_ascii_lowercase)
+}
+
+/// Asks Claude Code which plan it is signed in with, without sending a prompt. None when it
+/// does not say, which also happens for some paid accounts.
+pub async fn claude_plan(executable: &Executable, cwd: &Path) -> Option<String> {
+    let mut command = executable.command();
+    command.args(["auth", "status"]).current_dir(cwd).stdin(Stdio::null()).kill_on_drop(true);
+    let output = tokio::time::timeout(Duration::from_secs(20), command.output()).await.ok()?.ok()?;
+    plan_in(&String::from_utf8_lossy(&output.stdout))
+}
+
 /// Asks Codex's own app server for the sign-in's usage. Nothing is sent to a model, and only
 /// the percentages and reset times are kept. None if Codex cannot say.
 pub async fn codex_usage(executable: &Executable, cwd: &Path) -> Option<Vec<Window>> {
@@ -561,6 +581,11 @@ fn label(connector: Option<Connector>, program: &str) -> String {
         .unwrap_or_else(|| format!("Command adapter `{}`", unquote(program)))
 }
 
+/// An extra paragraph for the tools that need one before anyone bothers installing them.
+fn requirement(connector: Connector) -> String {
+    if connector == Connector::Claude { format!("\n\n{CLAUDE_NEEDS_PAID}") } else { String::new() }
+}
+
 fn not_found(connector: Option<Connector>, program: &str) -> CliError {
     let name = label(connector, program);
     let lookup = if cfg!(windows) { "where.exe" } else { "command -v" };
@@ -570,8 +595,8 @@ fn not_found(connector: Option<Connector>, program: &str) -> CliError {
              Install it on the computer that runs the Hive-Mind server, as the same OS user:\n  {}\n\
              Then run `{}` there and restart Hive-Mind so the server sees the new PATH.\n\n\
              Already installed? Run `{lookup} {}` on that computer, put the full path in {OVERRIDE_FIELD}, \
-             then Save and test.",
-            known.install(), known.login(), known.command_name()),
+             then Save and test.{}",
+            known.install(), known.login(), known.command_name(), requirement(known)),
         None => format!("{name} was not found on the Hive-Mind server. Install it there or configure its full path."),
     })
 }
@@ -687,8 +712,8 @@ pub fn signed_out_error(connector: Connector, executable: &Executable) -> CliErr
     CliError::SignedOut(format!(
         "{} is installed on the Hive-Mind server ({}) but is not signed in.\n\n\
          On that computer, as the OS user running the server, run:\n  {}\nThen test again. \
-         Sign-in stays with the official CLI; Hive-Mind does not ask for or store your credentials.",
-        connector.name(), executable.found.display(), login))
+         Sign-in stays with the official CLI; Hive-Mind does not ask for or store your credentials.{}",
+        connector.name(), executable.found.display(), login, requirement(connector)))
 }
 
 #[cfg(test)]
@@ -758,6 +783,17 @@ mod tests {
         assert_eq!(reply.windows, vec![Window { used_percent: 20.0, window_minutes: 300, resets_at: 10 },
             Window { used_percent: 73.0, window_minutes: 10080, resets_at: 20 }]);
         assert_eq!(read_claude_stream("just text\n{\"tasks\":[]}", ""), None);
+    }
+
+    #[test]
+    fn only_a_clear_answer_names_the_plan() {
+        let status = |plan: &str, method: &str| format!(
+            r#"{{"loggedIn":true,"authMethod":"{method}","email":"x@y.z","subscriptionType":{plan}}}"#);
+        assert_eq!(plan_in(&status("\"Free\"", "claude.ai")).as_deref(), Some("free"));
+        assert_eq!(plan_in(&status("\"max\"", "claude.ai")).as_deref(), Some("max"));
+        assert_eq!(plan_in(&status("null", "claude.ai")), None);
+        assert_eq!(plan_in(&status("\"free\"", "api_key")), None);
+        assert_eq!(plan_in("not json"), None);
     }
 
     #[test]

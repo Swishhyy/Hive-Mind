@@ -374,6 +374,20 @@ fn needs_orchestrator(config: &Value, head: &str) -> bool {
         && holders(config, ORCHESTRATOR).is_empty()
 }
 
+/// The workspace permission an AI needs and does not have: the setting, what to say and
+/// what the button that grants it says.
+fn blocked(config: &Value, kind: Kind) -> Option<(&'static str, &'static str, &'static str)> {
+    let (setting, why, allow) = match kind {
+        Kind::Codex | Kind::Claude | Kind::Grok => ("allow_command_agents",
+            "Command-line AIs are switched off, so this one cannot run. Allowing them lets them run commands on the Hive-Mind computer.",
+            "Allow command-line AIs"),
+        Kind::Api => ("allow_external_api",
+            "API providers are switched off, so this one cannot run. Using one can cost money.", "Allow API providers"),
+        Kind::Ollama | Kind::Custom => return None,
+    };
+    (config["autonomy"][setting] != true).then_some((setting, why, allow))
+}
+
 fn default_endpoint(kind: Kind) -> &'static str {
     match kind { Kind::Ollama => "http://127.0.0.1:11434", Kind::Api => "https://api.openai.com/v1", _ => "" }
 }
@@ -540,6 +554,8 @@ impl App {
             });
         }
         let mut promote = None;
+        let mut allow = None;
+        let admin = self.workspace["admin"] == true;
         let mut ordered: Vec<(&String, &Value)> = agents.iter().collect();
         ordered.sort_by_key(|(name, _)| **name != head);
         for (name, agent) in ordered {
@@ -585,7 +601,17 @@ impl App {
                 });
                 ui.label(egui::RichText::new(detail).color(MUTED));
                 ui.label(egui::RichText::new(format!("Roles: {}", titles.join(", "))).color(MUTED));
-                self.usage_line(ui, name, Kind::of(&agent["provider"]));
+                let kind = Kind::of(&agent["provider"]);
+                let needs = blocked(&config, kind);
+                if let Some((setting, why, button)) = needs {
+                    // One click, said plainly, instead of an error after testing.
+                    ui.add(egui::Label::new(egui::RichText::new(why).color(HONEY)).wrap());
+                    if admin && ui.add_enabled(!self.replying(), primary(button)).clicked() {
+                        allow = Some((name.clone(), setting));
+                    }
+                    return;
+                }
+                self.usage_line(ui, name, kind);
                 match self.tests.get(name) {
                     Some(Test::Running) => { ui.horizontal(|ui| { ui.spinner(); ui.label("Testing…"); }); }
                     Some(Test::Passed(text)) => {
@@ -604,6 +630,14 @@ impl App {
         ui.label(egui::RichText::new("Testing sends one short prompt, which can count against your plan.").color(MUTED).small());
         if let Some((name, role)) = promote {
             self.prefer(ctx, &name, &role);
+        }
+        if let Some((name, setting)) = allow {
+            let mut config = config;
+            config["autonomy"][setting] = json!(true);
+            self.config = Some(config.clone());
+            let path = self.path("config");
+            self.start(ctx, "config_saved", Method::PUT, path, Some(config));
+            self.test(ctx, &name);
         }
     }
 
@@ -1006,6 +1040,15 @@ mod tests {
         assert!(needs_orchestrator(&config, ""));
         assert!(!needs_orchestrator(&config, "claude"));
         assert_eq!(behind_in(&config, "claude"), ["coder"]);
+    }
+
+    #[test]
+    fn a_switched_off_ai_says_which_permission_it_needs() {
+        let off = json!({"autonomy": {"allow_command_agents": false}});
+        assert_eq!(blocked(&off, Kind::Claude).unwrap().0, "allow_command_agents");
+        assert_eq!(blocked(&off, Kind::Api).unwrap().0, "allow_external_api");
+        assert!(blocked(&off, Kind::Ollama).is_none());
+        assert!(blocked(&json!({"autonomy": {"allow_command_agents": true}}), Kind::Codex).is_none());
     }
 
     #[test]

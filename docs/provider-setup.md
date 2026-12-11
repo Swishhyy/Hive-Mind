@@ -8,7 +8,7 @@ The folder button beside the message box points ChatGPT, Claude and Grok at your
 
 If an AI fails during team work (signed out, out of usage, unreachable or timed out), the others with its role take over, which uses their allowance, and the answer says who stood in. Chatting with one AI by name never switches. The Team page also picks the orchestrator and advisor, with the review setting. Roles & rules holds the ready-made roles and your own, each with optional instructions. A Codex or Claude entry can use a second account, which the official CLI keeps in its own folder under `.hive-mind-accounts` in the server user's home.
 4. List models for Ollama or compatible APIs, and select a model if needed; save again.
-5. Testing sends a real prompt and may consume plan usage or API credits. A response confirms end-to-end access.
+5. Claude Code needs a paid Claude plan or an API key; testing says so when the sign-in reports the free plan, without sending a prompt. Testing sends a real prompt and may consume plan usage or API credits. A response confirms end-to-end access.
 6. Open Chat and select the new assistant. For teams, open Assistants and enter coordinator/member IDs, then save.
 
 Ollama: install on the server, start Ollama, pull qwen2.5:7b (or your preferred model), use http://127.0.0.1:11434. For remote Ollama use its reachable address. No API key needed.
