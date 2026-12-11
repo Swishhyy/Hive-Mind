@@ -8,6 +8,11 @@ pub mod scheduler;
 pub mod errors;
 pub mod api;
 pub mod cli;
+pub mod library;
+pub mod team;
+pub mod folder;
+pub mod github;
+pub mod git;
 pub mod workspace;
 
 pub mod instructions;

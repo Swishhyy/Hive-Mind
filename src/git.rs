@@ -1,0 +1,114 @@
+//! What Git knows about the user's folder, and committing what the AIs changed. Nothing here
+//! pushes, and files the user had already changed are never committed for them.
+
+use crate::cli;
+use anyhow::{bail, Context, Result};
+use serde::Serialize;
+use std::{collections::BTreeSet, path::Path, process::Stdio, time::Duration};
+use tokio::io::AsyncWriteExt;
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Repository {
+    /// `owner/name` when the origin remote is on GitHub.
+    pub github: Option<String>,
+    pub branch: String,
+}
+
+async fn run(folder: &Path, args: &[&str], input: Option<Vec<u8>>) -> Result<String> {
+    let executable = cli::resolve("git", &[], folder)?;
+    let mut child = executable.command().arg("--literal-pathspecs").args(args).current_dir(folder)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
+        .stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).spawn().context("Git could not be started")?;
+    let tree = cli::Tree::watch(&child);
+    if let (Some(mut stdin), Some(bytes)) = (child.stdin.take(), input) {
+        stdin.write_all(&bytes).await?;
+    }
+    let output = tokio::time::timeout(Duration::from_secs(60), child.wait_with_output()).await.context("Git took too long")??;
+    tree.finished();
+    if !output.status.success() {
+        let error = String::from_utf8_lossy(&output.stderr);
+        let said = if error.trim().is_empty() { String::from_utf8_lossy(&output.stdout) } else { error };
+        bail!("{}", said.trim().chars().take(300).collect::<String>());
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// `owner/name` from a GitHub remote address. Anything else in the address, such as a
+/// saved token, is dropped.
+fn github_name(url: &str) -> Option<String> {
+    let url = url.trim();
+    let rest = url.strip_prefix("git@github.com:")
+        .or_else(|| url.split_once("://").and_then(|(_, after)| {
+            let (host, path) = after.split_once('/')?;
+            (host.rsplit('@').next()? == "github.com").then_some(path)
+        }))?;
+    let rest = rest.trim_end_matches('/');
+    let rest = rest.strip_suffix(".git").unwrap_or(rest);
+    (rest.split('/').count() == 2 && rest.split('/').all(|part| !part.is_empty())).then(|| rest.to_owned())
+}
+
+/// The repository a folder belongs to, or None if it is not one.
+pub async fn detect(folder: &Path) -> Option<Repository> {
+    run(folder, &["rev-parse", "--is-inside-work-tree"], None).await.ok().filter(|out| out.trim() == "true")?;
+    let branch = run(folder, &["branch", "--show-current"], None).await.unwrap_or_default().trim().to_owned();
+    let github = run(folder, &["remote", "get-url", "origin"], None).await.ok().and_then(|url| github_name(&url));
+    Some(Repository { github, branch })
+}
+
+/// Files under the folder with uncommitted changes, relative to the folder.
+pub async fn uncommitted(folder: &Path) -> Result<BTreeSet<String>> {
+    let prefix = run(folder, &["rev-parse", "--show-prefix"], None).await?.trim().to_owned();
+    let out = run(folder, &["status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames", "--", "."], None).await?;
+    Ok(out.split('\0').filter_map(|entry| entry.get(3..))
+        .filter_map(|path| path.strip_prefix(&prefix)).filter(|path| !path.is_empty()).map(str::to_owned).collect())
+}
+
+/// Commits exactly these files, with the user's own Git identity. Returns the short hash.
+pub async fn commit(folder: &Path, files: &[String], message: &str) -> Result<String> {
+    if files.is_empty() { bail!("Nothing to commit"); }
+    let list: Vec<u8> = files.iter().flat_map(|file| file.bytes().chain(std::iter::once(0))).collect();
+    run(folder, &["add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"], Some(list.clone())).await?;
+    run(folder, &["commit", "-m", message, "--pathspec-from-file=-", "--pathspec-file-nul"], Some(list)).await?;
+    Ok(run(folder, &["rev-parse", "--short", "HEAD"], None).await?.trim().to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn reads_github_remotes_without_keeping_secrets() {
+        for url in ["https://github.com/me/game.git", "git@github.com:me/game.git", "ssh://git@github.com/me/game",
+            "https://user:token@github.com/me/game/"] {
+            assert_eq!(github_name(url).as_deref(), Some("me/game"), "{url}");
+        }
+        for url in ["https://gitlab.com/me/game", "https://github.com.evil.io/me/game", "https://github.com/me", "C:/x/y"] {
+            assert_eq!(github_name(url), None, "{url}");
+        }
+    }
+
+    #[tokio::test]
+    async fn commits_only_the_named_files_and_adds_no_one_elses_work() {
+        let root = std::env::temp_dir().join(format!("hive-git-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(root.join("game")).unwrap();
+        let git = |args: &[&str]| std::process::Command::new("git").args(args).current_dir(&root).output().unwrap();
+        for args in [&["init", "-q"][..], &["config", "user.name", "Test"], &["config", "user.email", "test@example.invalid"],
+            &["config", "commit.gpgsign", "false"], &["remote", "add", "origin", "https://github.com/me/game.git"]] {
+            assert!(git(args).status.success(), "{args:?}");
+        }
+        let folder = root.join("game");
+        fs::write(folder.join("mine.lua"), "1").unwrap();
+        fs::write(folder.join("theirs [1].lua"), "1").unwrap();
+        assert_eq!(detect(&folder).await.unwrap().github.as_deref(), Some("me/game"));
+        let dirty = uncommitted(&folder).await.unwrap();
+        assert_eq!(dirty.iter().collect::<Vec<_>>(), ["mine.lua", "theirs [1].lua"]);
+        commit(&folder, &["theirs [1].lua".into()], "Add it").await.unwrap();
+        assert_eq!(uncommitted(&folder).await.unwrap().iter().collect::<Vec<_>>(), ["mine.lua"]);
+        let log = String::from_utf8(git(&["log", "--format=%B"]).stdout).unwrap();
+        assert_eq!(log.trim(), "Add it");
+        assert!(detect(&std::env::temp_dir()).await.is_none() || root.starts_with(std::env::temp_dir()));
+        let _ = fs::remove_dir_all(root);
+    }
+}

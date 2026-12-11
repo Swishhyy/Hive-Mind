@@ -1,36 +1,182 @@
-//! The conversation screen: transcript, waiting and failure states, and the composer.
+//! The conversation screen: transcript, team progress, and the composer.
 
 use super::theme::*;
-use super::App;
+use super::{App, Page};
 use eframe::egui::{self, vec2, Stroke, TextStyle};
 use reqwest::Method;
-use serde_json::json;
+use serde_json::{json, Value};
+use std::{sync::mpsc::Receiver, time::{Duration, Instant}};
 
 const OWN: &str = "You";
+const REPLY: &str = "Assistant";
 
-enum Failed {
+/// Which conversation something belongs to.
+pub(super) type Chat = (String, Option<uuid::Uuid>);
+
+pub(super) fn chat_key((with, thread): &Chat) -> String {
+    match thread {
+        Some(thread) => format!("{with}.{thread}"),
+        None => with.clone(),
+    }
+}
+
+/// A message being answered. It keeps going while the user looks at other chats.
+pub(super) struct Turn {
+    pub(super) chat: Chat,
+    pub(super) message: String,
+    /// What the chat looked like before this message.
+    pub(super) earlier: Vec<(String, String)>,
+    id: Option<String>,
+    pub(super) view: Value,
+    request: Option<Receiver<anyhow::Result<(String, Value)>>>,
+    next_check: Instant,
+    misses: u32,
+    stop_wanted: bool,
+}
+
+/// A message that got no reply, shown under it with ways to recover.
+pub(super) struct Failure {
+    pub(super) chat: Chat,
+    pub(super) title: &'static str,
+    pub(super) detail: String,
+}
+
+enum Action {
     Retry,
     Edit,
     Settings,
+    Stop,
+    Go,
+    AlwaysGo,
 }
 
 impl App {
-    pub(super) fn chat_workspace(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, busy: bool) {
+    fn current(&self) -> Chat {
+        (self.with.clone(), self.thread)
+    }
+
+    /// Settings cannot change while a reply holds the project.
+    pub(super) fn replying(&self) -> bool {
+        self.turn.as_ref().is_some_and(|turn| turn.view["state"] == "working")
+    }
+
+    pub(super) fn agents(&self) -> Vec<(String, String)> {
+        self.workspace["agents"].as_array().into_iter().flatten()
+            .filter_map(|agent| Some((agent["id"].as_str()?.to_owned(),
+                agent["short"].as_str().or_else(|| agent["via"].as_str()).unwrap_or_default().to_owned())))
+            .collect()
+    }
+
+    /// What the composer's menu calls a choice.
+    pub(super) fn ai_label(&self, with: &str) -> String {
+        let head = self.workspace["head"].as_str();
+        if with == "team" {
+            return match head {
+                Some(head) => format!("{head}  ·  Orchestrator"),
+                None => "No orchestrator".into(),
+            };
+        }
+        match self.agents().into_iter().find(|(id, _)| id == with) {
+            // Picking the orchestrator by name talks to it without the team.
+            Some((id, _)) if head == Some(with) && self.agents().len() > 1 => format!("{id}  ·  by itself"),
+            Some((id, via)) => format!("{id}  ·  {via}"),
+            None => with.to_owned(),
+        }
+    }
+
+    /// Delegating needs more than one AI and one of them chosen to lead.
+    fn has_team(&self) -> bool {
+        self.agents().len() > 1 && self.workspace["head"].is_string()
+    }
+
+    fn exists(&self, with: &str) -> bool {
+        with == "team" && self.has_team()
+            || self.agents().iter().any(|(id, _)| id == with)
+            || self.workspace["assistants"].get(with).is_some()
+    }
+
+    /// Who a new chat goes to: whoever the user last picked, otherwise the team, or the only AI.
+    pub(super) fn default_ai(&self) -> String {
+        if let Some(picked) = self.preferred.as_ref().filter(|picked| self.exists(picked)) {
+            return picked.clone();
+        }
+        if self.has_team() {
+            return "team".into();
+        }
+        self.agents().first().map(|(id, _)| id.clone()).unwrap_or_default()
+    }
+
+    /// An empty chat follows the default as AIs are added; one in progress keeps its own.
+    pub(super) fn choose_default_ai(&mut self) {
+        if (self.history.is_empty() && self.turn.is_none()) || (self.with != "team" && !self.exists(&self.with)) {
+            self.with = self.default_ai();
+        }
+    }
+
+    /// An empty conversation with the same AI.
+    pub(super) fn new_thread(&mut self) {
+        self.thread = Some(uuid::Uuid::new_v4());
+        self.history.clear();
+        self.input.clear();
+        self.chat_error = None;
+        self.focus_composer = true;
+    }
+
+    /// Opens a saved or still-running conversation.
+    pub(super) fn open_chat(&mut self, ctx: &egui::Context, chat: Chat) {
+        self.page = Page::Chat;
+        self.section = self.sections.chats.get(&chat_key(&chat)).cloned();
+        self.chat_error = None;
+        self.focus_composer = true;
+        if let Some(turn) = self.turn.as_ref().filter(|turn| turn.chat == chat) {
+            // Not saved on the server yet, so rebuild it from what was sent.
+            self.history = turn.earlier.clone();
+            self.history.push((OWN.into(), turn.message.clone()));
+            (self.with, self.thread) = chat;
+            return;
+        }
+        self.get(ctx, "chat_history", &format!("chats/{}", chat_key(&chat)));
+    }
+
+    pub(super) fn show_history(&mut self, value: Value) {
+        self.with = value["assistant"].as_str().unwrap_or_default().to_owned();
+        self.thread = value["thread"].as_str().and_then(|id| uuid::Uuid::parse_str(id).ok());
+        self.history.clear();
+        self.input.clear();
+        for turn in value["turns"].as_array().into_iter().flatten() {
+            if let (Some(question), Some(answer)) = (turn[0].as_str(), turn[1].as_str()) {
+                self.history.push((OWN.into(), question.into()));
+                self.history.push((REPLY.into(), answer.into()));
+            }
+        }
+    }
+
+    pub(super) fn chat_workspace(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         if self.project.is_empty() {
             ui.vertical_centered(|ui| {
                 ui.add_space(ui.available_height() * 0.3);
-                ui.heading("Connect a workspace to start chatting");
-                ui.add_space(8.0);
-                if ui.add(primary("Connection settings")).clicked() { self.page = 0; }
+                if self.pending.is_some() {
+                    ui.spinner();
+                    ui.label("Starting your workspace…");
+                } else {
+                    ui.heading("No workspace is connected");
+                    ui.add_space(8.0);
+                    if ui.add(primary("Connection settings")).clicked() { self.open_page(ctx, Page::Connection); }
+                }
             });
             return;
         }
-        let assistant = self.assistant.clone();
+        if self.workspace.is_object() && self.agents().is_empty() {
+            self.first_run(ui, ctx);
+            return;
+        }
+        let before = self.with.clone();
         egui::TopBottomPanel::bottom("chat-composer").resizable(false).show_separator_line(false)
             .frame(egui::Frame::new().fill(CANVAS).inner_margin(egui::Margin { left: 0, right: 0, top: 10, bottom: 0 }))
-            .show_inside(ui, |ui| self.composer(ui, ctx, busy));
-        if self.assistant != assistant {
-            // A message that never got a reply moves with the user to the other assistant.
+            .show_inside(ui, |ui| self.composer(ui, ctx));
+        if self.with != before {
+            self.preferred = Some(self.with.clone());
+            // A message that never got a reply moves with the user to the other AI.
             self.take_back_failed_message();
             self.thread = Some(uuid::Uuid::new_v4());
             self.history.clear();
@@ -38,31 +184,114 @@ impl App {
         self.transcript(ui, ctx);
     }
 
-    fn composer(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, busy: bool) {
+    /// Nothing to talk to yet: offer what is already installed.
+    fn first_run(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        if self.detected.is_null() && self.pending.is_none() {
+            self.detected = json!({});
+            self.get(ctx, "detect", "detect");
+        }
+        ui.vertical_centered(|ui| {
+            ui.add_space(60.0);
+            logo(ui, 44.0);
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new("Connect your first AI").size(25.0).strong());
+            ui.label(egui::RichText::new("Use an account you already pay for, a local model, or an API.").color(MUTED));
+            ui.add_space(18.0);
+            let mut picked = None;
+            for (kind, title, detail) in super::providers::offers(&self.detected) {
+                if choice(ui, title, &detail).clicked() { picked = Some(kind); }
+                ui.add_space(6.0);
+            }
+            if let Some(kind) = picked {
+                self.open_page(ctx, Page::Providers);
+                self.provider_form = Some(self.new_form(kind));
+            }
+        });
+    }
+
+    /// The skills offered while the user is typing "/name".
+    fn skill_matches(&self) -> Vec<(String, String)> {
+        let Some(typed) = self.input.strip_prefix('/') else { return Vec::new() };
+        if typed.contains(char::is_whitespace) { return Vec::new(); }
+        self.skills.iter()
+            .filter_map(|item| {
+                let id = item["id"].as_str()?;
+                let title = item["title"].as_str().unwrap_or(id);
+                id.starts_with(typed).then(|| (id.to_owned(), title.to_owned()))
+            })
+            .take(8)
+            .collect()
+    }
+
+    /// The skill named at the start of a message, if it exists.
+    fn skill_of(&self, message: &str) -> Option<String> {
+        let name = message.strip_prefix('/')?.split_whitespace().next()?;
+        self.skills.iter().any(|item| item["id"] == name).then(|| name.to_owned())
+    }
+
+    fn composer(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let width = column(ui);
         let editor_id = egui::Id::new("composer-editor");
         let focused = ctx.memory(|memory| memory.has_focus(editor_id));
+        let matches = self.skill_matches();
+        // An exact name is complete, so Enter sends it.
+        let completing = focused && matches.first().is_some_and(|(id, _)| self.input != format!("/{id}"));
+        let mut complete = None;
+        if completing && ctx.input_mut(|input| {
+            input.consume_key(egui::Modifiers::NONE, egui::Key::Tab)
+                || input.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+        }) {
+            complete = matches.first().map(|(id, _)| id.clone());
+        }
         // Take Enter before the editor turns it into a new line. Shift+Enter still does.
-        let enter = focused && ctx.input_mut(|input| !input.modifiers.shift
+        let enter = focused && complete.is_none() && ctx.input_mut(|input| !input.modifiers.shift
             && (input.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
                 || input.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter)));
+        let here = self.turn.as_ref().is_some_and(|turn| turn.chat == self.current());
+        let elsewhere = self.turn.is_some() && !here;
         centered(ui, width, |ui| {
+            if !matches.is_empty() {
+                egui::Frame::new().fill(FIELD).stroke(Stroke::new(1.0_f32, EDGE)).corner_radius(10).inner_margin(6)
+                    .show(ui, |ui| {
+                        ui.set_width(width - 14.0);
+                        for (id, title) in &matches {
+                            if nav_item(ui, &format!("/{id}    {title}"), false).clicked() { complete = Some(id.clone()); }
+                        }
+                    });
+            }
+            if elsewhere {
+                ui.label(egui::RichText::new("A reply is still being written in another chat. You can send when it finishes.").small().color(MUTED));
+            }
             egui::Frame::new().fill(FIELD)
                 .stroke(Stroke::new(1.0_f32, if focused { HONEY } else { EDGE }))
                 .corner_radius(16).inner_margin(12).show(ui, |ui| {
                     ui.set_width(width - 26.0);
                     let editor = egui::ScrollArea::vertical().id_salt("composer-draft").max_height(180.0)
                         .show(ui, |ui| ui.add(egui::TextEdit::multiline(&mut self.input).id(editor_id)
-                            .hint_text("Message Hive-Mind").desired_width(f32::INFINITY)
-                            .desired_rows(2).frame(false))).inner;
+                            .hint_text("Message Hive-Mind, or type / for a skill").desired_width(f32::INFINITY)
+                            .desired_rows(2).lock_focus(true).frame(false))).inner;
                     if std::mem::take(&mut self.focus_composer) { editor.request_focus(); }
-                    let can_send = !busy && !self.input.trim().is_empty() && !self.assistant.is_empty();
+                    if let Some(id) = &complete {
+                        self.input = format!("/{id} ");
+                        editor.request_focus();
+                        if let Some(mut state) = egui::TextEdit::load_state(ctx, editor_id) {
+                            let end = egui::text::CCursor::new(self.input.chars().count());
+                            state.cursor.set_char_range(Some(egui::text::CCursorRange::one(end)));
+                            state.store(ctx, editor_id);
+                        }
+                    }
+                    let can_send = self.turn.is_none() && !self.input.trim().is_empty() && !self.with.is_empty();
                     let mut send = can_send && enter;
                     ui.horizontal(|ui| {
-                        ui.add_enabled_ui(!busy, |ui| ui.horizontal(|ui| self.composer_tools(ui, ctx)));
+                        self.ai_menu(ui);
+                        self.folder_menu(ui, ctx);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if send_button(ui, can_send).on_hover_text("Send (Enter)").clicked() { send = true; }
-                            if width > 600.0 {
+                            if here {
+                                if ui.button("Stop").on_hover_text("Stop this reply").clicked() { self.stop(ctx); }
+                            } else if send_button(ui, can_send).on_hover_text("Send (Enter)").clicked() {
+                                send = true;
+                            }
+                            if width > 700.0 {
                                 ui.label(egui::RichText::new("Shift+Enter for a new line").small().color(MUTED));
                             }
                         });
@@ -72,60 +301,160 @@ impl App {
         });
     }
 
-    fn composer_tools(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        egui::ComboBox::from_id_salt("chat_assistant").selected_text(&self.assistant)
-            .show_ui(ui, |ui| for name in &self.assistants {
-                ui.selectable_value(&mut self.assistant, name.clone(), name);
-            }).response.on_hover_text("Assistant that answers");
-        let label = if self.skill.is_empty() { "Skills".into() } else { format!("Skill: {}", self.skill) };
-        let menu = ui.menu_button(label, |ui| {
-            if ui.selectable_label(self.skill.is_empty(), "No skill").clicked() {
-                self.skill.clear();
-                ui.close_menu();
+    fn ai_menu(&mut self, ui: &mut egui::Ui) {
+        let agents = self.agents();
+        let selected = self.ai_label(&self.with);
+        egui::ComboBox::from_id_salt("chat_ai").selected_text(selected).width(240.0).show_ui(ui, |ui| {
+            if self.has_team() {
+                let label = self.ai_label("team");
+                ui.selectable_value(&mut self.with, "team".into(), label);
             }
-            for item in &self.skills {
-                let Some(id) = item["id"].as_str() else { continue; };
-                let title = item["title"].as_str().unwrap_or(id);
-                if ui.selectable_label(self.skill == id, title).clicked() {
-                    self.skill = id.into();
-                    ui.close_menu();
-                }
+            for (id, _) in &agents {
+                let label = self.ai_label(id);
+                ui.selectable_value(&mut self.with, id.clone(), label);
             }
-            if ui.button("Load / refresh skills").clicked() {
-                self.start(ctx, "skills", Method::GET, self.path("skills"), None);
-            }
-            if ui.button("Manage skills").clicked() {
-                self.page = 9;
-                self.start(ctx, "skills", Method::GET, self.path("skills"), None);
-                ui.close_menu();
-            }
-        });
-        if menu.response.clicked() && self.skills.is_empty() && self.pending.is_none() {
-            self.start(ctx, "skills", Method::GET, self.path("skills"), None);
-        }
-        if ui.button("MCP tools").clicked() { self.chat_mcp = true; }
+        }).response.on_hover_text("Who you are talking to");
     }
 
-    fn send_message(&mut self, ctx: &egui::Context) {
-        if self.pending.is_some() { return; }
+    pub(super) fn send_message(&mut self, ctx: &egui::Context) {
+        if self.turn.is_some() { return; }
         let message = std::mem::take(&mut self.input);
         // The server did not keep a failed message, so the new one replaces it.
         if self.chat_error.take().is_some() && self.history.last().is_some_and(|(who, _)| who == OWN) {
             self.history.pop();
         }
+        let earlier = self.history.clone();
         self.history.push((OWN.into(), message.clone()));
-        self.post_message(ctx, message);
+        self.post_message(ctx, message, earlier);
     }
 
-    fn post_message(&mut self, ctx: &egui::Context, message: String) {
+    fn post_message(&mut self, ctx: &egui::Context, message: String, earlier: Vec<(String, String)>) {
         self.chat_error = None;
-        let skill = (!self.skill.trim().is_empty()).then(|| self.skill.trim());
-        let body = json!({"assistant": self.assistant, "objective": message, "thread": self.thread, "skill": skill});
-        self.start(ctx, "chat", Method::POST, self.path("chat"), Some(body));
+        let Some(client) = self.client.clone() else { return };
+        let chat = self.current();
+        let body = json!({
+            "with": chat.0, "message": message, "thread": chat.1,
+            "skill": self.skill_of(&message), "section": self.section,
+        });
+        if let Some(section) = self.section.clone() {
+            self.file_chat(ctx, chat_key(&chat), Some(section));
+        }
+        let call = super::Call { tag: "start".into(), method: Method::POST, path: self.path("turns"), body: Some(body) };
+        self.turn = Some(Turn {
+            chat, message, earlier, id: None, view: json!({"state": "working", "phase": "Sending"}),
+            request: Some(App::send(client, ctx, call)), next_check: Instant::now(), misses: 0, stop_wanted: false,
+        });
+    }
+
+    fn turn_call(&mut self, ctx: &egui::Context, tag: &str, method: Method, suffix: &str) {
+        let Some(client) = self.client.clone() else { return };
+        let path = self.turn.as_ref().and_then(|turn| turn.id.as_ref())
+            .map(|id| self.path(&format!("turns/{id}{suffix}")));
+        if let (Some(turn), Some(path)) = (self.turn.as_mut(), path) {
+            let call = super::Call { tag: tag.into(), method, path, body: None };
+            turn.request = Some(App::send(client, ctx, call));
+        }
+    }
+
+    pub(super) fn stop(&mut self, ctx: &egui::Context) {
+        let Some(turn) = self.turn.as_mut() else { return };
+        if turn.id.is_none() {
+            // The server has not named the turn yet; stop it as soon as it does.
+            turn.stop_wanted = true;
+            return;
+        }
+        self.turn_call(ctx, "check", Method::POST, "/stop");
+    }
+
+    pub(super) fn go(&mut self, ctx: &egui::Context) {
+        if let Some(turn) = self.turn.as_mut() {
+            turn.view["state"] = json!("working");
+        }
+        self.turn_call(ctx, "went", Method::POST, "/go");
+    }
+
+    /// The reply to "Always start without asking": switch the setting, then run this plan.
+    pub(super) fn save_autostart(&mut self, ctx: &egui::Context, mut config: Value) {
+        config["autonomy"]["mode"] = json!("balanced");
+        let path = self.path("config");
+        self.start(ctx, "autostarted", Method::PUT, path, Some(config));
+    }
+
+    pub(super) fn poll_turn(&mut self, ctx: &egui::Context) {
+        let Some(turn) = self.turn.as_mut() else { return };
+        if let Some(receiver) = &turn.request {
+            let Ok(result) = receiver.try_recv() else { return };
+            turn.request = None;
+            match result {
+                Ok((tag, value)) => {
+                    turn.misses = 0;
+                    turn.next_check = Instant::now() + Duration::from_millis(600);
+                    match tag.as_str() {
+                        "start" => {
+                            turn.id = value["turn"].as_str().map(str::to_owned);
+                            turn.next_check = Instant::now();
+                            if turn.stop_wanted { self.stop(ctx); }
+                        }
+                        "check" => {
+                            turn.view = value;
+                            self.settle(ctx);
+                        }
+                        _ => turn.next_check = Instant::now(),
+                    }
+                }
+                Err(error) => {
+                    turn.misses += 1;
+                    turn.next_check = Instant::now() + Duration::from_secs(2);
+                    // Starting failed outright, or the server has been unreachable for a while.
+                    if turn.id.is_none() || turn.misses > 5 {
+                        let detail = error.to_string();
+                        self.end_turn(ctx, "No reply: your message was not delivered", detail);
+                    }
+                }
+            }
+            return;
+        }
+        // A plan awaiting approval does not change by itself.
+        if turn.id.is_some() && turn.view["state"] == "working" && Instant::now() >= turn.next_check {
+            self.turn_call(ctx, "check", Method::GET, "");
+        }
+    }
+
+    fn settle(&mut self, ctx: &egui::Context) {
+        let Some(turn) = self.turn.as_ref() else { return };
+        match turn.view["state"].as_str().unwrap_or_default() {
+            "done" => {
+                let answer = turn.view["answer"].as_str().unwrap_or_default().to_owned();
+                if turn.chat == self.current() {
+                    self.history.push((REPLY.into(), answer));
+                }
+                self.turn = None;
+                self.get(ctx, "chat_list", "chats");
+            }
+            "failed" => {
+                let detail = turn.view["error"].as_str().unwrap_or("The reply failed").to_owned();
+                self.end_turn(ctx, "No reply: something went wrong", detail);
+            }
+            "stopped" => self.end_turn(ctx, "Stopped",
+                "No reply was saved. Any files a command-line AI had already changed stay changed.".into()),
+            _ => {}
+        }
+    }
+
+    fn end_turn(&mut self, ctx: &egui::Context, title: &'static str, detail: String) {
+        let Some(turn) = self.turn.take() else { return };
+        let detail = if title == "Stopped" { detail } else { hive_mind::errors::log(&self.root, detail) };
+        if turn.chat == self.current() {
+            self.chat_error = Some(Failure { chat: turn.chat, title, detail });
+        } else if title != "Stopped" {
+            self.error = Some(format!("The reply to \"{}\" failed.\n\n{detail}",
+                hive_mind::memory::truncate(&turn.message, 60)));
+        }
+        self.get(ctx, "chat_list", "chats");
     }
 
     /// Returns an unanswered, failed message to the composer.
-    fn take_back_failed_message(&mut self) {
+    pub(super) fn take_back_failed_message(&mut self) {
         if self.chat_error.take().is_none() { return; }
         if self.history.last().is_some_and(|(who, _)| who == OWN) {
             if let Some((_, message)) = self.history.pop() {
@@ -139,9 +468,13 @@ impl App {
     fn transcript(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let width = column(ui);
         let height = ui.available_height().max(0.0);
-        let waiting = self.pending.is_some() && self.pending_tag == "chat";
+        let current = self.current();
+        let label = match (self.with.as_str(), self.workspace["head"].as_str()) {
+            ("team", Some(head)) => head.to_owned(),
+            _ => self.with.clone(),
+        };
         let mut action = None;
-        egui::ScrollArea::vertical().id_salt(("transcript", self.thread, self.assistant.as_str()))
+        egui::ScrollArea::vertical().id_salt(("transcript", self.thread, self.with.as_str()))
             .stick_to_bottom(true).auto_shrink([false, false]).max_height(height)
             .show(ui, |ui| centered(ui, width, |ui| {
                 if self.history.is_empty() {
@@ -150,7 +483,12 @@ impl App {
                         logo(ui, 40.0);
                         ui.add_space(6.0);
                         ui.label(egui::RichText::new("What can I help with?").size(25.0).strong());
-                        ui.label(egui::RichText::new(format!("You are talking to {}.", self.assistant)).color(MUTED));
+                        ui.label(egui::RichText::new(self.ai_label(&self.with)).color(MUTED));
+                        if self.agents().len() > 1 && !self.workspace["head"].is_string() {
+                            ui.add_space(8.0);
+                            ui.label("No orchestrator is chosen, so nothing is handed to other AIs.");
+                            if ui.button("Choose one").clicked() { action = Some(Action::Settings); }
+                        }
                     });
                 }
                 for (index, (speaker, message)) in self.history.iter().enumerate() {
@@ -158,37 +496,88 @@ impl App {
                     ui.push_id(index, |ui| if speaker == OWN {
                         own_message(ui, message, width);
                     } else {
-                        reply(ui, &self.assistant, message);
+                        reply(ui, &label, message);
                     });
                 }
-                if waiting {
+                if let Some(turn) = self.turn.as_ref().filter(|turn| turn.chat == current) {
                     ui.add_space(14.0);
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(egui::RichText::new(format!("{} is working on a reply…", self.assistant)).color(MUTED));
-                    });
+                    action = progress(ui, &turn.view);
                 }
-                if let Some(error) = &self.chat_error {
+                if let Some(failure) = self.chat_error.as_ref().filter(|failure| failure.chat == current) {
                     ui.add_space(14.0);
-                    action = failure(ui, error);
+                    action = failed(ui, failure);
                 }
                 ui.add_space(12.0);
             }));
         match action {
-            Some(Failed::Retry) => if let Some((_, message)) = self.history.last().filter(|(who, _)| who == OWN) {
+            Some(Action::Retry) => if let Some((_, message)) = self.history.last().filter(|(who, _)| who == OWN) {
                 let message = message.clone();
-                if self.pending.is_none() { self.post_message(ctx, message); }
+                let earlier = self.history[..self.history.len() - 1].to_vec();
+                if self.turn.is_none() { self.post_message(ctx, message, earlier); }
             },
-            Some(Failed::Edit) => self.take_back_failed_message(),
-            Some(Failed::Settings) => {
+            Some(Action::Edit) => self.take_back_failed_message(),
+            Some(Action::Settings) => {
                 self.take_back_failed_message();
-                self.page = 7;
-                self.output.clear();
-                self.start(ctx, "provider_config", Method::GET, self.path("config"), None);
+                self.open_page(ctx, Page::Providers);
             }
+            Some(Action::Stop) => self.stop(ctx),
+            Some(Action::Go) => self.go(ctx),
+            Some(Action::AlwaysGo) => self.get(ctx, "autostart", "config"),
             None => {}
         }
     }
+}
+
+/// Who is doing what, while a reply is being put together.
+fn progress(ui: &mut egui::Ui, view: &Value) -> Option<Action> {
+    let mut action = None;
+    let waiting = view["state"] == "waiting";
+    let steps = view["steps"].as_array().map(Vec::as_slice).unwrap_or_default();
+    if !waiting && steps.is_empty() {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            let phase = view["phase"].as_str().filter(|text| !text.is_empty()).unwrap_or("Working");
+            ui.label(egui::RichText::new(format!("{phase}…")).color(MUTED));
+        });
+        return None;
+    }
+    egui::Frame::new().fill(FIELD).stroke(Stroke::new(1.0_f32, EDGE)).corner_radius(12).inner_margin(14).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        if waiting {
+            ui.strong("Here is the plan. Start it?");
+        } else {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.strong(view["phase"].as_str().unwrap_or("Working"));
+            });
+        }
+        for (index, step) in steps.iter().enumerate() {
+            let status = step["status"].as_str().unwrap_or("waiting");
+            let color = match status { "done" | "advised" => HONEY, "failed" => DANGER, _ => MUTED };
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(step["who"].as_str().unwrap_or_default()).strong());
+                ui.label(egui::RichText::new(status).small().color(color));
+            });
+            let task = step["task"].as_str().unwrap_or_default();
+            ui.add(egui::Label::new(egui::RichText::new(hive_mind::memory::truncate(task, 220)).color(MUTED)).wrap());
+            let output = step["output"].as_str().unwrap_or_default();
+            if !output.is_empty() {
+                egui::CollapsingHeader::new("What it reported").id_salt(("step", index)).show(ui, |ui| {
+                    ui.add(egui::Label::new(output).wrap().selectable(true));
+                });
+            }
+        }
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            if waiting {
+                if ui.add(primary("Go")).clicked() { action = Some(Action::Go); }
+                if ui.button("Cancel").clicked() { action = Some(Action::Stop); }
+                if ui.button("Always start without asking").clicked() { action = Some(Action::AlwaysGo); }
+            }
+        });
+    });
+    action
 }
 
 /// A readable line length, whatever the window width.
@@ -227,8 +616,8 @@ fn own_message(ui: &mut egui::Ui, message: &str, width: f32) {
     });
 }
 
-fn reply(ui: &mut egui::Ui, assistant: &str, message: &str) {
-    ui.label(egui::RichText::new(assistant).small().strong().color(HONEY));
+fn reply(ui: &mut egui::Ui, speaker: &str, message: &str) {
+    ui.label(egui::RichText::new(speaker).small().strong().color(HONEY));
     for (index, block) in blocks(message).into_iter().enumerate() {
         match block {
             Block::Text(text) => {
@@ -257,20 +646,24 @@ fn reply(ui: &mut egui::Ui, assistant: &str, message: &str) {
     }
 }
 
-fn failure(ui: &mut egui::Ui, error: &str) -> Option<Failed> {
+fn failed(ui: &mut egui::Ui, failure: &Failure) -> Option<Action> {
     let mut action = None;
-    egui::Frame::new().fill(FIELD).stroke(Stroke::new(1.0_f32, DANGER)).corner_radius(12).inner_margin(14)
+    let stopped = failure.title == "Stopped";
+    let color = if stopped { EDGE } else { DANGER };
+    egui::Frame::new().fill(FIELD).stroke(Stroke::new(1.0_f32, color)).corner_radius(12).inner_margin(14)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(egui::RichText::new("No reply: your message was not delivered").color(DANGER).strong());
-            ui.add(egui::Label::new(error).wrap().selectable(true));
+            ui.label(egui::RichText::new(failure.title).color(if stopped { TEXT } else { DANGER }).strong());
+            ui.add(egui::Label::new(failure.detail.as_str()).wrap().selectable(true));
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
-                if ui.add(primary("Try again")).clicked() { action = Some(Failed::Retry); }
-                if ui.button("Edit message").clicked() { action = Some(Failed::Edit); }
-                if ui.button("AI settings").clicked() { action = Some(Failed::Settings); }
-                if ui.add_sized(vec2(60.0, 32.0), egui::Button::new("Copy")).on_hover_text("Copy the error").clicked() {
-                    ui.ctx().copy_text(error.to_owned());
+                if ui.add(primary("Try again")).clicked() { action = Some(Action::Retry); }
+                if ui.button("Edit message").clicked() { action = Some(Action::Edit); }
+                if !stopped {
+                    if ui.button("AI settings").clicked() { action = Some(Action::Settings); }
+                    if ui.add_sized(vec2(60.0, 32.0), egui::Button::new("Copy")).on_hover_text("Copy the error").clicked() {
+                        ui.ctx().copy_text(failure.detail.clone());
+                    }
                 }
             });
         });
@@ -331,61 +724,99 @@ mod tests {
     }
 
     /// Drives the real chat screen without a window.
+    struct Screen {
+        app: App,
+        ctx: egui::Context,
+    }
+
+    impl Screen {
+        fn new() -> Self {
+            let root = std::env::temp_dir().join(format!("hive-composer-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&root).unwrap();
+            let mut app = App::new(true);
+            app.root = root;
+            app.project = "default".into();
+            app.workspace = json!({"agents": [{"id": "codex", "via": "Codex CLI"}]});
+            app.with = "codex".into();
+            app.skills = vec![json!({"id": "code-review", "title": "Code review"})];
+            app.focus_composer = true;
+            // A just-released port has no listener, so requests fail the way a stopped server would.
+            let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+            app.client = Some(hive_mind::api::Client::new(&format!("http://127.0.0.1:{port}"),
+                "test-token-of-sufficient-length").unwrap());
+            let ctx = egui::Context::default();
+            apply(&ctx);
+            let mut screen = Self { app, ctx };
+            screen.frame(Vec::new(), egui::Modifiers::NONE);
+            screen.frame(Vec::new(), egui::Modifiers::NONE);
+            screen
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>, modifiers: egui::Modifiers) {
+            let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(900.0, 700.0));
+            let input = egui::RawInput { events, modifiers, screen_rect: Some(rect), ..Default::default() };
+            let app = &mut self.app;
+            let _ = self.ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.chat_workspace(ui, ctx));
+            });
+        }
+
+        fn typed(&mut self, text: &str) {
+            self.frame(vec![egui::Event::Text(text.into())], egui::Modifiers::NONE);
+        }
+
+        fn key(&mut self, key: egui::Key, modifiers: egui::Modifiers) {
+            self.frame(vec![egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }], modifiers);
+        }
+    }
+
+    impl Drop for Screen {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.app.root);
+        }
+    }
+
     #[test]
     fn enter_sends_shift_enter_adds_a_line_and_failures_are_recoverable() {
-        let root = std::env::temp_dir().join(format!("hive-composer-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&root).unwrap();
-        let mut app = App::new(true);
-        app.root = root.clone();
-        app.page = 1;
-        app.project = "default".into();
-        app.assistant = "general".into();
-        app.focus_composer = true;
-        // A just-released port has no listener, so the reply fails the way a stopped server would.
-        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        app.client = Some(hive_mind::api::Client::new(&format!("http://127.0.0.1:{port}"),
-            "test-token-of-sufficient-length").unwrap());
-        let ctx = egui::Context::default();
-        apply(&ctx);
-        let frame = |app: &mut App, events: Vec<egui::Event>, modifiers: egui::Modifiers| {
-            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(900.0, 700.0));
-            let input = egui::RawInput { events, modifiers, screen_rect: Some(screen), ..Default::default() };
-            let _ = ctx.run(input, |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| app.chat_workspace(ui, ctx, app.pending.is_some()));
-            });
-        };
-        let none = egui::Modifiers::NONE;
-        let typed = |text: &str| vec![egui::Event::Text(text.into())];
-        let enter = |modifiers| vec![egui::Event::Key {
-            key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers,
-        }];
+        let mut screen = Screen::new();
+        screen.typed("hello");
+        screen.key(egui::Key::Enter, egui::Modifiers::SHIFT);
+        screen.typed("world");
+        assert_eq!(screen.app.input, "hello\nworld");
+        assert!(screen.app.history.is_empty(), "Shift+Enter must not send");
 
-        frame(&mut app, Vec::new(), none);
-        frame(&mut app, Vec::new(), none);
-        frame(&mut app, typed("hello"), none);
-        frame(&mut app, enter(egui::Modifiers::SHIFT), egui::Modifiers::SHIFT);
-        frame(&mut app, typed("world"), none);
-        assert_eq!(app.input, "hello\nworld");
-        assert!(app.history.is_empty(), "Shift+Enter must not send");
-
-        frame(&mut app, enter(none), none);
+        screen.key(egui::Key::Enter, egui::Modifiers::NONE);
         let sent = vec![(OWN.to_owned(), "hello\nworld".to_owned())];
-        assert_eq!(app.history, sent);
-        assert_eq!(app.input, "");
-        assert_eq!(app.pending_tag, "chat");
+        assert_eq!(screen.app.history, sent);
+        assert_eq!(screen.app.input, "");
+        assert!(screen.app.turn.is_some());
 
         for _ in 0..200 {
-            std::thread::sleep(std::time::Duration::from_millis(100));
-            app.poll(&ctx);
-            if app.chat_error.is_some() { break; }
+            std::thread::sleep(Duration::from_millis(100));
+            screen.app.poll(&screen.ctx);
+            if screen.app.chat_error.is_some() { break; }
         }
-        assert!(app.chat_error.is_some(), "the failure belongs under the message");
-        assert!(app.error.is_none(), "no popup for a failed reply");
-        assert_eq!(app.history, sent);
+        assert!(screen.app.chat_error.is_some(), "the failure belongs under the message");
+        assert!(screen.app.turn.is_none());
+        assert_eq!(screen.app.history, sent);
 
-        app.take_back_failed_message();
-        assert_eq!(app.input, "hello\nworld");
-        assert!(app.history.is_empty());
-        std::fs::remove_dir_all(root).unwrap();
+        screen.app.take_back_failed_message();
+        assert_eq!(screen.app.input, "hello\nworld");
+        assert!(screen.app.history.is_empty());
+    }
+
+    #[test]
+    fn a_slash_completes_a_skill_before_enter_sends_it() {
+        let mut screen = Screen::new();
+        screen.typed("/code");
+        screen.key(egui::Key::Enter, egui::Modifiers::NONE);
+        assert_eq!(screen.app.input, "/code-review ");
+        assert!(screen.app.history.is_empty(), "completing must not send");
+        screen.typed("the save script");
+        assert_eq!(screen.app.input, "/code-review the save script");
+        assert_eq!(screen.app.skill_of(&screen.app.input).as_deref(), Some("code-review"));
+        assert_eq!(screen.app.skill_of("/usr/bin is a path"), None);
+        screen.key(egui::Key::Enter, egui::Modifiers::NONE);
+        assert_eq!(screen.app.history.len(), 1);
     }
 }

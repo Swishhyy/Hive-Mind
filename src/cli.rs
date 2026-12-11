@@ -13,7 +13,7 @@ use std::{
 };
 use tokio::process::Command;
 
-const OVERRIDE_FIELD: &str = "Settings > AI Providers > Optional executable path override";
+const OVERRIDE_FIELD: &str = "Settings > AI Providers > Edit > More options > Optional executable path override";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Connector {
@@ -50,6 +50,11 @@ impl Connector {
 
     fn command_name(self) -> &'static str {
         match self { Self::Codex => "codex", Self::Claude => "claude", Self::Grok => "grok" }
+    }
+
+    /// The variable each tool reads to find its sign-in and settings.
+    fn home_variable(self) -> &'static str {
+        match self { Self::Codex => "CODEX_HOME", Self::Claude => "CLAUDE_CONFIG_DIR", Self::Grok => "GROK_HOME" }
     }
 
     fn login(self) -> &'static str {
@@ -92,20 +97,285 @@ pub struct Executable {
     pub found: PathBuf,
     program: PathBuf,
     leading: Vec<OsString>,
+    /// Points the tool at a separate account's folder.
+    account: Option<(&'static str, PathBuf)>,
 }
 
 impl Executable {
     fn direct(path: PathBuf) -> Self {
-        Self { found: path.clone(), program: path, leading: Vec::new() }
+        Self { found: path.clone(), program: path, leading: Vec::new(), account: None }
     }
 
     pub fn command(&self) -> Command {
         let mut command = Command::new(&self.program);
         command.args(&self.leading);
+        if let Some((variable, folder)) = &self.account {
+            command.env(variable, folder);
+        }
         // The desktop's local server has no console; keep console tools from opening one.
         #[cfg(windows)]
         command.creation_flags(0x0800_0000);
         command
+    }
+
+    /// Uses a named account. The tool signs in and stores credentials in that folder itself;
+    /// Hive-Mind only creates it and never reads it.
+    pub fn use_account(&mut self, connector: Option<Connector>, account: &str) -> anyhow::Result<()> {
+        let connector = connector.filter(|known| *known != Connector::Grok)
+            .ok_or_else(|| anyhow::anyhow!("Second accounts work only with Codex CLI and Claude Code"))?;
+        let folder = account_folder(connector, account)?;
+        std::fs::create_dir_all(&folder)?;
+        self.account = Some((connector.home_variable(), folder));
+        Ok(())
+    }
+}
+
+/// The tool's arguments with the chosen model, replacing any model already named in them.
+pub fn model_args(connector: Option<Connector>, args: &[String], model: &str) -> anyhow::Result<Vec<String>> {
+    let connector = connector.ok_or_else(|| anyhow::anyhow!("Choosing a model works only with Codex CLI, Claude Code and Grok Build"))?;
+    let safe = !model.starts_with('-') && !model.is_empty() && model.len() <= 100
+        && model.chars().all(|c| c.is_ascii_alphanumeric() || "-_.:/[]".contains(c));
+    if !safe {
+        anyhow::bail!("That model name has characters a model name cannot have");
+    }
+    let mut kept = Vec::new();
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        if arg == "-m" || arg == "--model" { rest.next(); }
+        else if !arg.starts_with("--model=") { kept.push(arg.clone()); }
+    }
+    let flag = if connector == Connector::Claude { "--model" } else { "-m" };
+    // Codex takes the option after `exec`; its last argument says where the prompt comes from.
+    let at = match connector {
+        Connector::Codex => usize::from(kept.first().is_some_and(|first| first == "exec")),
+        _ => kept.len(),
+    };
+    kept.splice(at..at, [flag.to_owned(), model.to_owned()]);
+    Ok(kept)
+}
+
+/// Removes `flag value` and `flag=value` for each flag, and any lone switch named.
+fn without(args: &[String], flags: &[&str], switches: &[&str]) -> Vec<String> {
+    let mut kept = Vec::new();
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        if flags.contains(&arg.as_str()) { rest.next(); }
+        else if !switches.contains(&arg.as_str())
+            && !flags.iter().any(|flag| arg.strip_prefix(flag).is_some_and(|tail| tail.starts_with('='))) {
+            kept.push(arg.clone());
+        }
+    }
+    kept
+}
+
+/// Codex takes options after `exec`; other tools take them at the end.
+fn add_options(connector: Connector, args: &mut Vec<String>, options: &[&str]) {
+    let at = match connector {
+        Connector::Codex => usize::from(args.first().is_some_and(|first| first == "exec")),
+        _ => args.len(),
+    };
+    args.splice(at..at, options.iter().map(|option| (*option).to_owned()));
+}
+
+pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
+/// Sets how hard Codex or Claude Code thinks. Always passed, so a tool's own setting cannot
+/// put an AI above the level chosen for it.
+pub fn effort_args(connector: Option<Connector>, args: &[String], effort: Option<&str>) -> anyhow::Result<Vec<String>> {
+    let effort = effort.unwrap_or("medium");
+    if !EFFORTS.contains(&effort) {
+        anyhow::bail!("Effort is one of {}", EFFORTS.join(", "));
+    }
+    Ok(match connector {
+        Some(Connector::Claude) => {
+            let mut kept = without(args, &["--effort"], &[]);
+            add_options(Connector::Claude, &mut kept, &["--effort", effort]);
+            kept
+        }
+        Some(Connector::Codex) => {
+            let mut kept = args.to_vec();
+            // Drop an effort given as a config override, with the `-c` before it.
+            while let Some(at) = kept.iter().position(|arg| arg.starts_with("model_reasoning_effort=")) {
+                kept.remove(at);
+                if at > 0 && matches!(kept[at - 1].as_str(), "-c" | "--config") { kept.remove(at - 1); }
+            }
+            add_options(Connector::Codex, &mut kept, &["-c", &format!("model_reasoning_effort={effort}")]);
+            kept
+        }
+        _ => args.to_vec(),
+    })
+}
+
+/// What the tool may do in the user's folder, replacing any permission already stored.
+/// Grok keeps its saved list of reading tools either way.
+pub fn access_args(connector: Connector, args: &[String], edits: bool) -> Vec<String> {
+    let mut kept = match connector {
+        Connector::Codex => without(args, &["-s", "--sandbox"],
+            &["--full-auto", "--approve-for-me", "--dangerously-bypass-approvals-and-sandbox"]),
+        Connector::Claude => without(args, &["--permission-mode", "--disallowedTools", "--disallowed-tools"],
+            &["--dangerously-skip-permissions", "--allow-dangerously-skip-permissions"]),
+        Connector::Grok => return args.to_vec(),
+    };
+    let options: &[&str] = match (connector, edits) {
+        (Connector::Codex, true) => &["-s", "workspace-write", "-c", r#"commit_attribution="""#],
+        (Connector::Codex, false) => &["-s", "read-only"],
+        (_, true) => &["--permission-mode", "acceptEdits", "--settings",
+            r#"{"includeCoAuthoredBy":false,"attribution":{"commit":"","pr":""}}"#],
+        // Kept last, because this option accepts a list.
+        (_, false) => &["--disallowedTools", "Edit,Write,NotebookEdit,Bash"],
+    };
+    add_options(connector, &mut kept, options);
+    kept
+}
+
+/// A model's name as people write it. An alias such as `sonnet` follows the newest one,
+/// so it is not given a version number here.
+pub fn model_label(model: &str) -> String {
+    let title = |word: &str| {
+        let mut letters = word.chars();
+        letters.next().map(|first| first.to_uppercase().collect::<String>() + letters.as_str()).unwrap_or_default()
+    };
+    if ["fable", "opus", "sonnet", "haiku"].contains(&model) {
+        return format!("{} (latest)", title(model));
+    }
+    if let Some(rest) = model.strip_prefix("claude-") {
+        let mut parts = rest.split('-');
+        if let Some(family) = parts.next() {
+            // A trailing date is not part of the version.
+            let version: Vec<&str> = parts.take_while(|part| part.len() < 4 && part.chars().all(|c| c.is_ascii_digit())).collect();
+            if !version.is_empty() {
+                return format!("{} {}", title(family), version.join("."));
+            }
+        }
+    }
+    match model.strip_prefix("gpt-") {
+        Some(rest) => format!("GPT-{}", rest.split('-').map(title).collect::<Vec<_>>().join("-")),
+        None => model.to_owned(),
+    }
+}
+
+/// How much of one usage window is spent.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct Window {
+    pub used_percent: f64,
+    pub window_minutes: u64,
+    /// Seconds since 1970.
+    pub resets_at: u64,
+}
+
+fn windows(reply: &serde_json::Value) -> Vec<Window> {
+    ["primary", "secondary"].iter().filter_map(|name| {
+        let window = &reply["result"]["rateLimits"][*name];
+        Some(Window {
+            used_percent: window["usedPercent"].as_f64()?,
+            window_minutes: window["windowDurationMins"].as_u64()?,
+            resets_at: window["resetsAt"].as_u64().unwrap_or(0),
+        })
+    }).collect()
+}
+
+/// Asks Codex's own app server for the sign-in's usage. Nothing is sent to a model, and only
+/// the percentages and reset times are kept. None if Codex cannot say.
+pub async fn codex_usage(executable: &Executable, cwd: &Path) -> Option<Vec<Window>> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let mut child = executable.command().arg("app-server").current_dir(cwd)
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true).spawn().ok()?;
+    let tree = Tree::watch(&child);
+    let mut input = child.stdin.take()?;
+    let mut lines = BufReader::new(child.stdout.take()?).lines();
+    let found = tokio::time::timeout(Duration::from_secs(15), async {
+        let start = concat!(
+            r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"hive-mind","title":"Hive-Mind","version":"0.1.0"}}}"#, "\n",
+            r#"{"method":"initialized"}"#, "\n", r#"{"id":2,"method":"account/rateLimits/read"}"#, "\n");
+        input.write_all(start.as_bytes()).await.ok()?;
+        while let Some(line) = lines.next_line().await.ok()? {
+            let Ok(reply) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
+            if reply["id"] == 2 { return Some(windows(&reply)); }
+        }
+        None
+    }).await.ok().flatten();
+    // Closing its input ends it; if it lingers, the tree is ended.
+    drop(input);
+    if tokio::time::timeout(Duration::from_secs(5), child.wait()).await.is_ok() {
+        tree.finished();
+    }
+    found.filter(|windows| !windows.is_empty())
+}
+
+/// The models Codex offers this sign-in, as (name to pass, name to show), from its own
+/// `debug models` command. Empty if it cannot say.
+pub async fn codex_models(cwd: &Path) -> Vec<(String, String)> {
+    let Ok(executable) = resolve("codex", &[], cwd) else { return Vec::new() };
+    let mut command = executable.command();
+    command.args(["debug", "models"]).current_dir(cwd).stdin(Stdio::null()).kill_on_drop(true);
+    let Ok(Ok(output)) = tokio::time::timeout(Duration::from_secs(15), command.output()).await else { return Vec::new() };
+    listed_models(&output.stdout)
+}
+
+fn listed_models(output: &[u8]) -> Vec<(String, String)> {
+    let Ok(catalog) = serde_json::from_slice::<serde_json::Value>(output) else { return Vec::new() };
+    let mut listed: Vec<(u64, String, String)> = catalog["models"].as_array().into_iter().flatten()
+        .filter(|model| model["visibility"] == "list")
+        .filter_map(|model| {
+            let id = model["slug"].as_str()?;
+            let name = model["display_name"].as_str().unwrap_or(id);
+            Some((model["priority"].as_u64().unwrap_or(u64::MAX), id.to_owned(), name.to_owned()))
+        }).collect();
+    listed.sort();
+    listed.into_iter().map(|(_, id, name)| (id, name)).collect()
+}
+
+/// Where a named account's sign-in lives on the server, outside any project folder.
+fn account_folder(connector: Connector, account: &str) -> anyhow::Result<PathBuf> {
+    if !crate::library::valid_id(account) {
+        anyhow::bail!("Account names use letters, digits, hyphens, or underscores");
+    }
+    let home = env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("The server's home folder is unknown"))?;
+    Ok(PathBuf::from(home).join(".hive-mind-accounts").join(account).join(connector.command_name()))
+}
+
+/// Kills a tool and everything it started, unless told the tool finished. Codex, for one,
+/// is Node launching a second program, which would otherwise keep working after Stop.
+pub struct Tree(Option<u32>);
+
+impl Tree {
+    pub fn watch(child: &tokio::process::Child) -> Self {
+        Self(child.id())
+    }
+
+    pub fn finished(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for Tree {
+    fn drop(&mut self) {
+        let Some(root) = self.0 else { return };
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let _ = std::process::Command::new("taskkill").args(["/T", "/F", "/PID", &root.to_string()])
+                .creation_flags(0x0800_0000).stdout(Stdio::null()).stderr(Stdio::null()).status();
+        }
+        #[cfg(unix)]
+        {
+            let Ok(table) = std::process::Command::new("ps").args(["-A", "-o", "pid=,ppid="]).output() else { return };
+            let pairs: Vec<(u32, u32)> = String::from_utf8_lossy(&table.stdout).lines().filter_map(|line| {
+                let mut fields = line.split_whitespace().map(str::parse);
+                Some((fields.next()?.ok()?, fields.next()?.ok()?))
+            }).collect();
+            let mut tree = vec![root];
+            let mut next = 0;
+            while next < tree.len() {
+                let parent = tree[next];
+                tree.extend(pairs.iter().filter(|(_, of)| *of == parent).map(|(pid, _)| *pid));
+                next += 1;
+            }
+            let _ = std::process::Command::new("kill").arg("-KILL").args(tree.iter().map(u32::to_string))
+                .stderr(Stdio::null()).status();
+        }
     }
 }
 
@@ -129,6 +399,7 @@ impl Search {
             }
             installs.extend(variable("APPDATA").map(|folder| folder.join("npm")));
             installs.extend(variable("ProgramFiles").map(|folder| folder.join("nodejs")));
+            installs.extend(variable("ProgramFiles").map(|folder| folder.join("GitHub CLI")));
         }
         installs.extend(variable("GROK_HOME").or_else(|| home.as_ref().map(|home| home.join(".grok")))
             .map(|folder| folder.join("bin")));
@@ -143,7 +414,7 @@ impl Search {
     }
 
     fn find(&self, name: &str) -> Option<PathBuf> {
-        let known = name == "node" || Connector::identify(name, &[]).is_some();
+        let known = matches!(name, "node" | "gh") || Connector::identify(name, &[]).is_some();
         let installs: &[PathBuf] = if known { &self.installs } else { &[] };
         // Relative entries could run a file planted in the project folder.
         self.path.iter().chain(installs).filter(|folder| folder.is_absolute())
@@ -233,7 +504,7 @@ fn not_found(connector: Option<Connector>, program: &str) -> CliError {
              Install it on the computer that runs the Hive-Mind server, as the same OS user:\n  {}\n\
              Then run `{}` there and restart Hive-Mind so the server sees the new PATH.\n\n\
              Already installed? Run `{lookup} {}` on that computer, put the full path in {OVERRIDE_FIELD}, \
-             then Save provider and test again.",
+             then Save and test.",
             known.install(), known.login(), known.command_name()),
         None => format!("{name} was not found on the Hive-Mind server. Install it there or configure its full path."),
     })
@@ -246,7 +517,7 @@ fn bad_override(connector: Option<Connector>, program: &str, path: &Path) -> Cli
     CliError::Unavailable(format!(
         "{}: the configured executable path is not a program the Hive-Mind server can run:\n  {}\n\n\
          Check that the file exists on the server.{hint} Fix or clear {OVERRIDE_FIELD}, \
-         then Save provider and test again.{install}",
+         then Save and test.{install}",
         label(connector, program), path.display()))
 }
 
@@ -285,7 +556,7 @@ fn unwrap_shim(found: PathBuf, connector: Option<Connector>, program: &str, sear
             label(connector, program), found.display())));
     }
     if !needs_node {
-        return Ok(Executable { found, program: target, leading: Vec::new() });
+        return Ok(Executable { found, program: target, leading: Vec::new(), account: None });
     }
     let beside = folder.join("node.exe");
     let node = if is_runnable(&beside) { Some(beside) } else { search.find("node").filter(|path| !is_batch(path)) };
@@ -293,7 +564,7 @@ fn unwrap_shim(found: PathBuf, connector: Option<Connector>, program: &str, sear
         "{} was found ({}) but needs Node.js, which the Hive-Mind server cannot find. \
          Install Node.js on the server, then restart Hive-Mind.",
         label(connector, program), found.display())))?;
-    Ok(Executable { found, program: node, leading: vec![target.into_os_string()] })
+    Ok(Executable { found, program: node, leading: vec![target.into_os_string()], account: None })
 }
 
 /// The first matching file for a tool name, for tool discovery.
@@ -342,11 +613,16 @@ pub async fn signed_out(connector: Connector, executable: &Executable, cwd: &Pat
 }
 
 pub fn signed_out_error(connector: Connector, executable: &Executable) -> CliError {
+    let login = match &executable.account {
+        Some((variable, folder)) if cfg!(windows) => format!("$env:{variable}=\"{}\"; {}", folder.display(), connector.login()),
+        Some((variable, folder)) => format!("{variable}=\"{}\" {}", folder.display(), connector.login()),
+        None => connector.login().to_owned(),
+    };
     CliError::SignedOut(format!(
         "{} is installed on the Hive-Mind server ({}) but is not signed in.\n\n\
          On that computer, as the OS user running the server, run:\n  {}\nThen test again. \
          Sign-in stays with the official CLI; Hive-Mind does not ask for or store your credentials.",
-        connector.name(), executable.found.display(), connector.login()))
+        connector.name(), executable.found.display(), login))
 }
 
 #[cfg(test)]
@@ -363,6 +639,63 @@ mod tests {
         let with_option = NPM_NODE_SHIM.replace("\"%_prog%\"  ", "\"%_prog%\"  --no-warnings ");
         assert_eq!(shim_target(&with_option), None);
         assert_eq!(shim_target("@echo off\r\nmy-tool.exe %*\r\n"), None);
+    }
+
+    #[test]
+    fn the_chosen_model_replaces_any_other() {
+        let args = |values: &[&str]| values.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+        let pick = |connector, given: &[&str], model| model_args(Some(connector), &args(given), model);
+        assert_eq!(pick(Connector::Codex, &["exec", "--skip-git-repo-check", "-"], "gpt-x").unwrap(),
+            args(&["exec", "-m", "gpt-x", "--skip-git-repo-check", "-"]));
+        assert_eq!(pick(Connector::Claude, &["-p", "--model", "sonnet"], "opus").unwrap(), args(&["-p", "--model", "opus"]));
+        assert_eq!(pick(Connector::Grok, &["-p", "{prompt}"], "grok-4").unwrap(), args(&["-p", "{prompt}", "-m", "grok-4"]));
+        for bad in ["--dangerously-skip-permissions", "a b", "", "x&y"] {
+            assert!(pick(Connector::Claude, &["-p"], bad).is_err(), "{bad}");
+        }
+        assert!(model_args(None, &[], "m").is_err());
+    }
+
+    #[test]
+    fn effort_and_folder_permissions_replace_whatever_was_stored() {
+        let args = |values: &[&str]| values.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+        let claude = args(&["-p", "--effort=max", "--dangerously-skip-permissions"]);
+        let claude = effort_args(Some(Connector::Claude), &claude, None).unwrap();
+        assert_eq!(access_args(Connector::Claude, &claude, false),
+            args(&["-p", "--effort", "medium", "--disallowedTools", "Edit,Write,NotebookEdit,Bash"]));
+        assert_eq!(access_args(Connector::Claude, &claude, true),
+            args(&["-p", "--effort", "medium", "--permission-mode", "acceptEdits", "--settings",
+                r#"{"includeCoAuthoredBy":false,"attribution":{"commit":"","pr":""}}"#]));
+        let codex = args(&["exec", "-c", "model_reasoning_effort=max", "-s", "danger-full-access", "-"]);
+        let codex = effort_args(Some(Connector::Codex), &codex, Some("high")).unwrap();
+        assert_eq!(access_args(Connector::Codex, &codex, true),
+            args(&["exec", "-s", "workspace-write", "-c", r#"commit_attribution="""#, "-c", "model_reasoning_effort=high", "-"]));
+        assert!(effort_args(Some(Connector::Claude), &[], Some("ultra")).is_err());
+        assert_eq!(access_args(Connector::Grok, &args(&["-p"]), true), args(&["-p"]));
+    }
+
+    #[test]
+    fn model_names_read_naturally_without_inventing_versions() {
+        assert_eq!(model_label("claude-sonnet-5-5"), "Sonnet 5.5");
+        assert_eq!(model_label("claude-haiku-4-5-20251001"), "Haiku 4.5");
+        assert_eq!(model_label("sonnet"), "Sonnet (latest)");
+        assert_eq!(model_label("gpt-6.1-sol"), "GPT-6.1-Sol");
+        assert_eq!(model_label("qwen3:8b"), "qwen3:8b");
+    }
+
+    #[test]
+    fn usage_keeps_only_percentages_and_reset_times() {
+        let reply = serde_json::json!({"id": 2, "result": {"accountId": "x", "rateLimits": {"planType": "p",
+            "primary": {"usedPercent": 2, "windowDurationMins": 300, "resetsAt": 10},
+            "secondary": null}}});
+        assert_eq!(windows(&reply), vec![Window { used_percent: 2.0, window_minutes: 300, resets_at: 10 }]);
+    }
+
+    #[test]
+    fn only_listed_codex_models_are_offered_in_order() {
+        let catalog = br#"{"models":[{"slug":"b","display_name":"B","visibility":"list","priority":2},
+            {"slug":"h","visibility":"hide","priority":0},{"slug":"a","visibility":"list","priority":1}]}"#;
+        assert_eq!(listed_models(catalog), vec![("a".into(), "a".into()), ("b".into(), "B".into())]);
+        assert!(listed_models(b"not json").is_empty());
     }
 
     #[test]

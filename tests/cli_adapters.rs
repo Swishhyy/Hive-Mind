@@ -20,7 +20,7 @@ impl Folder {
     }
 
     async fn invoke(&self, program: String, args: &[&str], prompt: &str) -> anyhow::Result<String> {
-        let provider = Provider::Command { program, args: args.iter().map(|arg| arg.to_string()).collect() };
+        let provider = Provider::Command { program, args: args.iter().map(|arg| arg.to_string()).collect(), account: None, model: None, effort: None };
         provider::invoke(&provider, prompt, &self.0, 60).await
     }
 }
@@ -121,4 +121,78 @@ async fn plain_batch_adapter_explains_unsafe_arguments() {
     let program = folder.write("grok.cmd", &["@echo off", "echo ran"]);
     let error = folder.invoke(program, &["-p", "{prompt}"], "two\nlines").await.unwrap_err();
     assert!(error.to_string().contains("batch file"), "{error:#}");
+}
+
+/// Stop and timeouts must end what the tool started, not only the tool.
+#[tokio::test]
+async fn cancelling_a_run_also_ends_the_programs_it_started() {
+    let folder = Folder::new();
+    let marker = folder.0.join("child.pid");
+    let script = "$c = Start-Process powershell -PassThru -WindowStyle Hidden -ArgumentList '-NoProfile -Command Start-Sleep 90'; \
+                  Set-Content -Path child.pid -Value $c.Id; Start-Sleep 90";
+    let provider = Provider::Command {
+        program: "powershell".into(),
+        args: ["-NoProfile", "-Command", script].map(String::from).to_vec(),
+        account: None,
+        model: None,
+        effort: None,
+    };
+    let cwd = folder.0.clone();
+    let run = tokio::spawn(async move { provider::invoke(&provider, "", &cwd, 120).await });
+    let mut pid = String::new();
+    for _ in 0..200 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        pid = fs::read_to_string(&marker).unwrap_or_default().trim().to_owned();
+        if !pid.is_empty() { break; }
+    }
+    assert!(!pid.is_empty(), "the stand-in tool never started its child");
+    assert!(running(&pid));
+    run.abort();
+    for _ in 0..50 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        if !running(&pid) { return; }
+    }
+    let _ = std::process::Command::new("taskkill").args(["/F", "/PID", &pid]).status();
+    panic!("the child kept running after the run was cancelled");
+}
+
+fn running(pid: &str) -> bool {
+    let list = std::process::Command::new("tasklist").args(["/NH", "/FI", &format!("PID eq {pid}")]).output().unwrap();
+    String::from_utf8_lossy(&list.stdout).split_whitespace().any(|field| field == pid)
+}
+
+#[tokio::test]
+async fn the_chosen_model_reaches_the_tool() {
+    let folder = Folder::new();
+    for (file, args, expected) in [
+        ("claude.cmd", &["-p"][..], "-p --model opus --effort medium"),
+        ("codex.cmd", CODEX, "exec -c model_reasoning_effort=medium -m opus --skip-git-repo-check -"),
+    ] {
+        let program = folder.write(file, &["@echo off", "echo %*"]);
+        let provider = Provider::Command {
+            program, args: args.iter().map(|arg| arg.to_string()).collect(), account: None, model: Some("opus".into()), effort: None,
+        };
+        let reply = provider::invoke(&provider, "hello", &folder.0, 60).await.unwrap();
+        // Windows quotes some values on their way to a batch file.
+        assert_eq!(reply.trim().replace('"', ""), expected);
+    }
+}
+
+#[tokio::test]
+async fn tools_run_in_the_users_folder_only_with_the_permission_given() {
+    let workspace = Folder::new();
+    let game = Folder::new();
+    let program = workspace.write("claude.cmd", &["@echo off", "cd", "echo %*"]);
+    let provider = Provider::Command {
+        program, args: vec!["-p".into()], account: None, model: None, effort: Some("high".into()),
+    };
+    for (edits, flags) in [(false, "--disallowedTools Edit,Write,NotebookEdit,Bash"), (true, "--permission-mode acceptEdits")] {
+        let reply = provider::invoke_in(&provider, "hi", &workspace.0, 60, Some((&game.0, edits))).await.unwrap().replace('"', "");
+        let mut lines = reply.lines();
+        assert_eq!(lines.next().unwrap(), game.0.display().to_string());
+        assert!(lines.next().unwrap().contains(&format!("--effort high {flags}")), "{reply}");
+    }
+    // A connection test has no folder, so it runs in the workspace with no added permission.
+    let reply = provider::invoke(&provider, "hi", &workspace.0, 60).await.unwrap();
+    assert!(!reply.contains("acceptEdits") && reply.starts_with(&workspace.0.display().to_string()), "{reply}");
 }

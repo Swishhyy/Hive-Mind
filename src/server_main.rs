@@ -1,6 +1,6 @@
 use anyhow::{bail, Context, Result};
 use axum::{extract::{Path, State}, http::{HeaderMap, StatusCode}, routing::{get, post}, Json, Router};
-use hive_mind::{cli::{self,CliError}, discovery, errors::{self,Code}, memory, model::{Config,Provider,Run}, provider, scheduler};
+use hive_mind::{cli::{self,CliError}, discovery, errors::{self,Code}, github, library, memory, model::{Config,Provider,Run}, provider, scheduler, team};
 use serde::{Deserialize,Serialize};
 use serde_json::{json,Value};
 use std::{collections::BTreeMap,fs,path::{Path as FsPath,PathBuf},sync::Arc};
@@ -16,19 +16,19 @@ struct Identity { name:String, projects:BTreeMap<String,Role>, admin:bool, token
 #[derive(Clone)]
 struct Project { root:PathBuf, gate:Arc<Mutex<()>> }
 #[derive(Clone)]
-struct App { users:Arc<Vec<Identity>>, projects:Arc<BTreeMap<String,Project>>, slots:Arc<Semaphore> }
+struct App { users:Arc<Vec<Identity>>, projects:Arc<BTreeMap<String,Project>>, slots:Arc<Semaphore>, turns:turns::Turns }
 type Reply=Result<Json<Value>,(StatusCode,Json<Value>)>;
 type ApiError=(StatusCode,Json<Value>);
 fn err(status:StatusCode,code:Code,message:impl std::fmt::Display)->ApiError{(status,Json(json!({"code":code.label(),"error":message.to_string()})))}
 fn task_error(e:anyhow::Error)->ApiError{err(StatusCode::BAD_REQUEST,Code::Task,e)}
-fn provider_error(e:anyhow::Error)->ApiError{
-    let code=match e.downcast_ref::<CliError>(){
+fn provider_code(e:&anyhow::Error)->Code{
+    match e.downcast_ref::<CliError>(){
         Some(CliError::Unavailable(_))=>Code::ProviderMissing,
         Some(CliError::SignedOut(_))=>Code::ProviderSignIn,
         None=>Code::Provider,
-    };
-    err(StatusCode::BAD_GATEWAY,code,format!("{e:#}"))
+    }
 }
+fn provider_error(e:anyhow::Error)->ApiError{err(StatusCode::BAD_GATEWAY,provider_code(&e),format!("{e:#}"))}
 fn auth(a:&App,h:&HeaderMap)->Result<Identity,ApiError>{
     let supplied=h.get("authorization").and_then(|v|v.to_str().ok()).and_then(|s|s.strip_prefix("Bearer "));
     a.users.iter().find(|u|supplied==Some(u.token.as_str())).cloned().ok_or_else(||err(StatusCode::UNAUTHORIZED,Code::Configuration,"Unauthorized"))
@@ -68,9 +68,61 @@ async fn list_projects(State(a):State<App>,h:HeaderMap)->Reply{
     let u=auth(&a,&h)?;
     Ok(Json(json!({"user":u.name,"projects":a.projects.keys().filter(|id|u.admin||u.projects.contains_key(*id)).collect::<Vec<_>>()})))
 }
+/// A short name for what runs behind an agent. Never includes endpoints, paths or keys.
+/// What a connection test found running, kept so cards can show the real version.
+#[derive(Serialize,Deserialize,Clone)]
+struct Ran{asked:String,ran:String}
+fn ran_models(root:&FsPath)->BTreeMap<String,Ran>{
+    fs::read(root.join(".hive/models.json")).ok().and_then(|bytes|serde_json::from_slice(&bytes).ok()).unwrap_or_default()
+}
+fn asked_model(provider:&Provider)->String{
+    match provider{Provider::Command{model,..}=>model.clone().unwrap_or_default(),_=>String::new()}
+}
+/// The provider with an alias replaced by the version it last ran as.
+fn resolved(root:&FsPath,name:&str,provider:&Provider)->Provider{
+    let mut shown=provider.clone();
+    if let Some(ran)=ran_models(root).remove(name).filter(|ran|ran.asked==asked_model(provider)){
+        if let Provider::Command{model,..}=&mut shown{*model=Some(ran.ran);}
+    }
+    shown
+}
+fn via(provider:&Provider)->String{
+    match provider{
+        Provider::Ollama{model,..}=>format!("Ollama {model}"),
+        Provider::OpenAiCompatible{model,..}=>format!("API {model}"),
+        Provider::McpTool{..}=>"MCP tool".into(),
+        Provider::Command{program,args,account,model,..}=>{
+            let name=cli::Connector::identify(program,args).map(cli::Connector::name).unwrap_or("Command");
+            let name=match model{Some(model)=>format!("{name}  ·  {}",cli::model_label(model)),None=>name.into()};
+            match account{Some(account)=>format!("{name} ({account})"),None=>name}
+        }
+    }
+}
+/// `via` with how hard it thinks, for the tools where that can be chosen.
+fn detail(provider:&Provider)->String{
+    let short=via(provider);
+    let Provider::Command{program,args,effort,..}=provider else{return short;};
+    if !matches!(cli::Connector::identify(program,args),Some(cli::Connector::Codex|cli::Connector::Claude)){return short;}
+    let effort=match effort.as_deref().unwrap_or("medium"){"low"=>"Low","high"=>"High","xhigh"=>"Extra high","max"=>"Max",_=>"Medium"};
+    format!("{short}  ·  {effort} effort")
+}
 async fn assistants(State(a):State<App>,h:HeaderMap,Path(id):Path<String>)->Reply{
-    let (_,p)=access(&a,&h,&id,false,false)?;
-    Ok(Json(json!({"assistants":config(&p).map_err(task_error)?.assistants})))
+    let (user,p)=access(&a,&h,&id,false,false)?;
+    let c=config(&p).map_err(task_error)?;
+    let agents:Vec<Value>=c.agents.iter().map(|(id,agent)|{
+        let shown=resolved(&p.root,id,&agent.provider);
+        // The menu in chat has little room, so it names just the model when there is one.
+        let short=match &shown{Provider::Command{model:Some(model),..}=>cli::model_label(model),_=>via(&shown)};
+        json!({"id":id,"role":agent.role,"roles":agent.roles().collect::<Vec<_>>(),"via":via(&shown),"detail":detail(&shown),"short":short})
+    }).collect();
+    let head=team::head_id(&c).ok();
+    let advisor=team::advisor_id(&c,head.unwrap_or_default());
+    let repository=match c.work_folder.as_ref().filter(|_|user.admin){
+        Some(work)=>hive_mind::git::detect(FsPath::new(&work.path)).await,
+        None=>None,
+    };
+    Ok(Json(json!({"repository":repository,"assistants":c.assistants,"agents":agents,"head":head,"advisor":advisor,"preferred":c.team.preferred,"head_reviews":c.team.head_reviews,
+        "admin":user.admin,"folder":c.work_folder.filter(|_|user.admin)})))
 }
 async fn get_config(State(a):State<App>,h:HeaderMap,Path(id):Path<String>)->Reply{
     let (_,p)=access(&a,&h,&id,true,true)?;
@@ -84,9 +136,19 @@ async fn put_config(State(a):State<App>,h:HeaderMap,Path(id):Path<String>,Json(r
     let _guard=p.gate.try_lock().map_err(|_|err(StatusCode::CONFLICT,Code::Task,"Project busy"))?;
     let c:Config=serde_json::from_value(raw.clone()).map_err(|e|err(StatusCode::BAD_REQUEST,Code::Configuration,e))?;
     if c.max_parallel==0||c.max_tasks==0||c.timeout_secs==0||c.agents.values().any(|a|a.concurrency==0)||c.vault.is_absolute()||c.vault.components().any(|x|matches!(x,std::path::Component::ParentDir)){return Err(err(StatusCode::BAD_REQUEST,Code::Configuration,"Invalid limits or vault path"));}
+    let stored=config(&p).ok().and_then(|old|old.work_folder);
+    if let Some(work)=c.work_folder.as_ref().filter(|work|stored.as_ref()!=Some(*work)){
+        hive_mind::folder::check(&work.path,work.edits).map_err(|e|err(StatusCode::BAD_REQUEST,Code::Configuration,e))?;
+    }
     let path=p.root.join("hive.json");let tmp=path.with_extension("tmp");
     fs::write(&tmp,serde_json::to_vec_pretty(&raw).map_err(|e|err(StatusCode::BAD_REQUEST,Code::Configuration,e))?).and_then(|_|fs::rename(tmp,path)).map_err(|e|err(StatusCode::INTERNAL_SERVER_ERROR,Code::Storage,e))?;
     audit(&p,&u,"configuration_updated");
+    if raw.get("team").is_some(){
+        // Keep the shared instruction file in step; the saved settings are what is enforced.
+        let summary=format!("Orchestrator: {}\nAdvisor: {}\nOrchestrator reviews specialist work: {}",
+            team::head_id(&c).unwrap_or("none"),team::advisor_id(&c,team::head_id(&c).unwrap_or_default()).unwrap_or("none"),if c.team.head_reviews{"yes"}else{"no"});
+        if let Err(e)=hive_mind::instructions::set_team(&p.root,&summary){errors::record(&p.root,Code::Storage,&format!("{e:#}"));}
+    }
     Ok(Json(json!({"saved":true})))
 }
 fn chat_key(assistant: &str, thread: Option<uuid::Uuid>) -> String {
@@ -290,6 +352,27 @@ async fn chat(State(a):State<App>,h:HeaderMap,Path(id):Path<String>,Json(req):Js
     fs::write(&tmp,serde_json::to_vec(&history).map_err(|e|err(StatusCode::INTERNAL_SERVER_ERROR,Code::Storage,e))?).and_then(|_|fs::rename(tmp,chat_path)).map_err(|e|err(StatusCode::INTERNAL_SERVER_ERROR,Code::Storage,e))?;
     Ok(Json(json!({"message":result})))
 }
+fn history_path(root:&FsPath,user:&str,with:&str,thread:Option<uuid::Uuid>)->PathBuf{
+    root.join(".hive/chats").join(user).join(format!("{}.json",chat_key(with,thread)))
+}
+fn read_history(path:&FsPath)->Result<Vec<(String,String)>>{
+    if !path.exists(){return Ok(Vec::new());}
+    Ok(serde_json::from_slice(&fs::read(path)?)?)
+}
+fn add_to_history(path:&FsPath,message:&str,answer:&str)->Result<()>{
+    let mut history=read_history(path)?;
+    history.push((memory::truncate(message,16000),memory::truncate(answer,32000)));
+    if history.len()>100{history.drain(..history.len()-100);}
+    fs::create_dir_all(path.parent().context("Missing chat folder")?)?;
+    let tmp=path.with_extension("tmp");
+    fs::write(&tmp,serde_json::to_vec(&history)?)?;
+    fs::rename(tmp,path)?;
+    Ok(())
+}
+
+#[path = "server/turns.rs"]
+mod turns;
+
 async fn plan(State(a):State<App>,h:HeaderMap,Path(id):Path<String>,Json(req):Json<Objective>)->Reply{
     let(u,p)=access(&a,&h,&id,true,false)?;
     let guard=p.gate.clone().try_lock_owned().map_err(|_|err(StatusCode::CONFLICT,Code::Task,"Project busy"))?;
@@ -339,6 +422,57 @@ async fn execute(State(a):State<App>,h:HeaderMap,Path((id,run)):Path<(String,Str
     Ok(Json(json!({"id":run,"status":"accepted"})))
 }
 async fn tools(State(a):State<App>,h:HeaderMap,Path(id):Path<String>)->Reply{access(&a,&h,&id,false,true)?;Ok(Json(json!(discovery::discover())))}
+/// What could be added as an AI: the official tools installed here and any local Ollama models.
+async fn detect(State(a):State<App>,h:HeaderMap,Path(id):Path<String>)->Reply{
+    let (user,project)=access(&a,&h,&id,false,true)?;
+    let tools:Vec<String>=discovery::discover().into_iter().map(|tool|tool.name).collect();
+    let ollama=Provider::Ollama{endpoint:"http://127.0.0.1:11434".into(),model:String::new()};
+    let models=tokio::time::timeout(std::time::Duration::from_secs(2),provider::models(&ollama)).await
+        .ok().and_then(Result::ok).unwrap_or_default();
+    // Listing models runs the tool, which like testing it is the server operator's call.
+    let listed=if user.admin{cli::codex_models(&project.root).await}else{Vec::new()};
+    let codex:Vec<Value>=listed.into_iter().map(|(id,name)|json!({"id":id,"name":name})).collect();
+    Ok(Json(json!({"tools":tools,"ollama_models":models,"codex_models":codex})))
+}
+/// Usage of the accounts behind the Codex AIs. Claude Code and Grok do not report theirs.
+async fn usage(State(a):State<App>,h:HeaderMap,Path(id):Path<String>)->Reply{
+    let p=operator(&a,&h,&id).await?;
+    let c=config(&p).map_err(task_error)?;
+    let mut accounts:BTreeMap<Option<String>,Value>=BTreeMap::new();
+    let mut used=serde_json::Map::new();
+    for (name,agent) in &c.agents{
+        let Provider::Command{program,args,account,..}=&agent.provider else{continue;};
+        if cli::Connector::identify(program,args)!=Some(cli::Connector::Codex)||c.autonomy.provider(&agent.provider).is_err(){continue;}
+        if !accounts.contains_key(account){
+            let mut windows=None;
+            if let Ok(mut executable)=cli::resolve(program,args,&p.root){
+                let ready=account.as_deref().is_none_or(|account|executable.use_account(Some(cli::Connector::Codex),account).is_ok());
+                if ready{windows=cli::codex_usage(&executable,&p.root).await;}
+            }
+            accounts.insert(account.clone(),json!(windows));
+        }
+        used.insert(name.clone(),accounts[account].clone());
+    }
+    Ok(Json(json!({"usage":used})))
+}
+/// Repositories belong to the server operator's GitHub account, so only they may see or clone.
+async fn operator(a:&App,h:&HeaderMap,id:&str)->Result<Project,ApiError>{
+    let(u,p)=access(a,h,id,true,true)?;
+    if !u.admin{return Err(err(StatusCode::FORBIDDEN,Code::Configuration,"Server administrator required for GitHub"));}
+    Ok(p)
+}
+async fn github_repos(State(a):State<App>,h:HeaderMap,Path(id):Path<String>)->Reply{
+    let p=operator(&a,&h,&id).await?;
+    let repos=github::repositories("gh",&p.root).await.map_err(provider_error)?;
+    Ok(Json(json!({"repos":repos})))
+}
+#[derive(Deserialize)]
+struct Clone_{repo:String,parent:String}
+async fn github_clone(State(a):State<App>,h:HeaderMap,Path(id):Path<String>,Json(req):Json<Clone_>)->Reply{
+    let p=operator(&a,&h,&id).await?;
+    let (path,existed)=github::clone("gh",req.repo.trim(),&req.parent,&p.root).await.map_err(provider_error)?;
+    Ok(Json(json!({"path":path,"existed":existed})))
+}
 #[derive(Deserialize)]
 struct Search{query:String}
 async fn search(State(a):State<App>,h:HeaderMap,Path(id):Path<String>,Json(req):Json<Search>)->Reply{
@@ -376,9 +510,33 @@ async fn provider_test(State(a):State<App>,h:HeaderMap,Path(id):Path<String>,Jso
     let agent=c.agents.get(&req.agent).ok_or_else(||err(StatusCode::BAD_REQUEST,Code::Configuration,"Unknown agent"))?;
     c.autonomy.provider(&agent.provider).map_err(task_error)?;
     audit(&p,&u,"provider_test");
-    let output=provider::invoke(&agent.provider,"Connection test. Reply with HIVE_OK only. Do not use tools, edit files, or execute commands.",&p.root,c.timeout_secs.min(120)).await.map_err(provider_error)?;
-    let executable=match &agent.provider{Provider::Command{program,args}=>cli::resolve(program,args,&p.root).ok().map(|e|e.found),_=>None};
-    Ok(Json(json!({"agent":req.agent,"message":output,"executable":executable})))
+    // Claude Code's JSON reply names the model that actually ran.
+    let mut tested=agent.provider.clone();
+    let claude=matches!(&tested,Provider::Command{program,args,..} if cli::Connector::identify(program,args)==Some(cli::Connector::Claude));
+    if claude{if let Provider::Command{args,..}=&mut tested{args.extend(["--output-format".into(),"json".into()]);}}
+    let output=provider::invoke(&tested,"Connection test. Reply with HIVE_OK only. Do not use tools, edit files, or execute commands.",&p.root,c.timeout_secs.min(120)).await.map_err(provider_error)?;
+    let (output,ran)=match serde_json::from_str::<Value>(&output){
+        Ok(reply) if claude && reply["result"].is_string()=>{
+            let text=reply["result"].as_str().unwrap_or_default().to_owned();
+            if reply["is_error"]==true{return Err(err(StatusCode::BAD_GATEWAY,Code::Provider,text));}
+            // Claude Code may also use a small helper model, so prefer the family that was asked for.
+            let asked=asked_model(&agent.provider);
+            let family=["fable","opus","sonnet","haiku"].into_iter().find(|family|asked.contains(family));
+            let ran=reply["modelUsage"].as_object().and_then(|used|used.iter()
+                .max_by_key(|(name,spent)|(family.is_some_and(|f|name.contains(f)),spent["outputTokens"].as_u64().unwrap_or(0)))
+                .map(|(name,_)|name.clone()));
+            (text,ran)
+        }
+        _=>(output,None),
+    };
+    if let Some(ran)=&ran{
+        let mut all=ran_models(&p.root);
+        all.insert(req.agent.clone(),Ran{asked:asked_model(&agent.provider),ran:ran.clone()});
+        if let Ok(bytes)=serde_json::to_vec_pretty(&all){let _=fs::write(p.root.join(".hive/models.json"),bytes);}
+    }
+    let model=ran.as_deref().map(cli::model_label);
+    let executable=match &agent.provider{Provider::Command{program,args,..}=>cli::resolve(program,args,&p.root).ok().map(|e|e.found),_=>None};
+    Ok(Json(json!({"agent":req.agent,"message":output,"executable":executable,"model":model})))
 }
 async fn provider_models(State(a):State<App>,h:HeaderMap,Path(id):Path<String>,Json(req):Json<AgentRequest>)->Reply{
     let(u,p)=access(&a,&h,&id,true,true)?;
@@ -387,6 +545,64 @@ async fn provider_models(State(a):State<App>,h:HeaderMap,Path(id):Path<String>,J
     let agent=c.agents.get(&req.agent).ok_or_else(||err(StatusCode::BAD_REQUEST,Code::Configuration,"Unknown agent"))?;
     c.autonomy.provider(&agent.provider).map_err(task_error)?;
     Ok(Json(json!({"models":provider::models(&agent.provider).await.map_err(|e|err(StatusCode::BAD_GATEWAY,Code::Provider,e))?})))
+}
+
+const STARTER_CONFIG:&str=r#"{
+  "vault": "vault",
+  "max_parallel": 3,
+  "max_tasks": 24,
+  "timeout_secs": 1800,
+  "context_chars": 12000,
+  "agents": {},
+  "assistants": {},
+  "autonomy": { "mode": "balanced" },
+  "team": { "head_reviews": true }
+}
+"#;
+
+fn library_kind(kind:&str)->Result<library::Kind,ApiError>{
+    library::Kind::parse(kind).ok_or_else(||err(StatusCode::NOT_FOUND,Code::Configuration,"Unknown library"))
+}
+async fn list_library(State(a):State<App>,h:HeaderMap,Path((id,kind)):Path<(String,String)>)->Reply{
+    let(_,p)=access(&a,&h,&id,false,false)?;
+    Ok(Json(json!({"entries":library::list(&p.root,library_kind(&kind)?).map_err(task_error)?})))
+}
+#[derive(Deserialize)]
+struct LibraryBody{title:String,body:String,#[serde(default)] instructions:String,#[serde(default)] rules:Vec<String>}
+async fn put_library(State(a):State<App>,h:HeaderMap,Path((id,kind,name)):Path<(String,String,String)>,Json(req):Json<LibraryBody>)->Reply{
+    let(u,p)=access(&a,&h,&id,true,true)?;
+    // Rules reach command-line agents, so only the server operator may write them.
+    if !u.admin{return Err(err(StatusCode::FORBIDDEN,Code::Configuration,"Server administrator required to change roles and rules"));}
+    let _guard=p.gate.try_lock().map_err(|_|err(StatusCode::CONFLICT,Code::Task,"Project busy"))?;
+    let entry=library::Entry{id:name.clone(),title:req.title,body:req.body,instructions:req.instructions,rules:req.rules,built_in:false};
+    library::save(&p.root,library_kind(&kind)?,&entry).map_err(task_error)?;
+    audit(&p,&u,&format!("{kind}_saved {name}"));
+    Ok(Json(json!({"saved":name})))
+}
+
+#[derive(Serialize,Deserialize,Default)]
+struct Section{id:String,name:String,#[serde(default)] members:Vec<String>}
+#[derive(Serialize,Deserialize,Default)]
+struct Sections{#[serde(default)] sections:Vec<Section>,#[serde(default)] chats:BTreeMap<String,String>}
+fn sections_path(p:&Project,user:&str)->PathBuf{p.root.join(".hive/sections").join(format!("{user}.json"))}
+fn read_sections(p:&Project,user:&str)->Sections{
+    fs::read(sections_path(p,user)).ok().and_then(|bytes|serde_json::from_slice(&bytes).ok()).unwrap_or_default()
+}
+async fn get_sections(State(a):State<App>,h:HeaderMap,Path(id):Path<String>)->Reply{
+    let(u,p)=access(&a,&h,&id,true,false)?;
+    Ok(Json(json!(read_sections(&p,&u.name))))
+}
+async fn put_sections(State(a):State<App>,h:HeaderMap,Path(id):Path<String>,Json(req):Json<Sections>)->Reply{
+    let(u,p)=access(&a,&h,&id,true,false)?;
+    if req.sections.len()>100||req.chats.len()>2000||req.sections.iter().any(|s|!valid_id(&s.id)||s.name.trim().is_empty()||s.name.len()>80||s.members.len()>64){
+        return Err(err(StatusCode::BAD_REQUEST,Code::Configuration,"Invalid sections"));
+    }
+    let path=sections_path(&p,&u.name);
+    let storage=|e:std::io::Error|err(StatusCode::INTERNAL_SERVER_ERROR,Code::Storage,e);
+    fs::create_dir_all(p.root.join(".hive/sections")).map_err(storage)?;
+    let tmp=path.with_extension("tmp");
+    fs::write(&tmp,serde_json::to_vec_pretty(&req).map_err(|e|storage(e.into()))?).and_then(|_|fs::rename(tmp,path)).map_err(storage)?;
+    Ok(Json(json!(req)))
 }
 
 #[derive(Deserialize)]
@@ -410,22 +626,34 @@ pub async fn main()->Result<()>{
         if token.len()<24||users.iter().any(|x|x.token==token){bail!("User tokens must be unique and at least 24 characters");}
         users.push(Identity{name,projects:u.projects,admin:false,token});
     }
+    let desktop=std::env::args().any(|arg| arg == "--desktop-owned");
     let mut projects=BTreeMap::new();
     for id in sc.projects{
         if !valid_id(&id)||projects.contains_key(&id){bail!("Invalid or duplicate project ID");}
         let path=if id=="default"{root.clone()}else{root.join("projects").join(&id)};
         fs::create_dir_all(path.join(".hive/runs"))?;
-        if !path.join("hive.json").exists(){fs::write(path.join("hive.json"),include_str!("../examples/hive.json"))?;}
+        if !path.join("hive.json").exists(){
+            // The desktop starts with no AI so it can offer the ones it finds; servers keep the example.
+            let starter=if desktop{STARTER_CONFIG}else{include_str!("../examples/hive.json")};
+            fs::write(path.join("hive.json"),starter)?;
+        }
         hive_mind::instructions::initialize(&path)?;
         let p=Project{root:path,gate:Arc::new(Mutex::new(()))};config(&p)?;projects.insert(id,p);
     }
-    let state=App{users:Arc::new(users),projects:Arc::new(projects),slots:Arc::new(Semaphore::new(sc.max_active_projects))};
+    let state=App{users:Arc::new(users),projects:Arc::new(projects),slots:Arc::new(Semaphore::new(sc.max_active_projects)),turns:Default::default()};
     let slots = state.slots.clone();
     let app=Router::new().route("/health",get(health)).route("/v1/projects",get(list_projects))
         .route("/v1/projects/{id}/assistants",get(assistants))
         .route("/v1/projects/{id}/config",get(get_config).put(put_config))
         .route("/v1/projects/{id}/instructions",get(project_instructions).post(import_agent))
         .route("/v1/projects/{id}/chat",post(chat))
+        .route("/v1/projects/{id}/turns",post(turns::start))
+        .route("/v1/projects/{id}/turns/{turn}",get(turns::show))
+        .route("/v1/projects/{id}/turns/{turn}/stop",post(turns::stop))
+        .route("/v1/projects/{id}/turns/{turn}/go",post(turns::go))
+        .route("/v1/projects/{id}/sections",get(get_sections).put(put_sections))
+        .route("/v1/projects/{id}/library/{kind}",get(list_library))
+        .route("/v1/projects/{id}/library/{kind}/{name}",axum::routing::put(put_library))
         .route("/v1/projects/{id}/chats",get(chats))
         .route("/v1/projects/{id}/skills",get(list_skills))
         .route("/v1/projects/{id}/skills/{name}",get(get_skill).put(put_skill))
@@ -436,6 +664,10 @@ pub async fn main()->Result<()>{
         .route("/v1/projects/{id}/runs/{run}",get(status))
         .route("/v1/projects/{id}/runs/{run}/execute",post(execute))
         .route("/v1/projects/{id}/tools",get(tools))
+        .route("/v1/projects/{id}/detect",get(detect))
+        .route("/v1/projects/{id}/github/repos",get(github_repos))
+        .route("/v1/projects/{id}/usage",get(usage))
+        .route("/v1/projects/{id}/github/clone",post(github_clone))
         .route("/v1/projects/{id}/memory/search",post(search))
         .route("/v1/projects/{id}/memory/import",post(import_memory)
             .layer(axum::extract::DefaultBodyLimit::max(hive_mind::vault_import::MAX_REQUEST_BYTES)))
@@ -444,7 +676,7 @@ pub async fn main()->Result<()>{
     let bind=std::env::var("HIVE_BIND").unwrap_or_else(|_|"127.0.0.1:8787".into());
     let listener = tokio::net::TcpListener::bind(&bind).await?;
     println!("Hive-Mind API listening on {bind}");
-    if std::env::args().any(|arg| arg == "--desktop-owned") {
+    if desktop {
         // The desktop keeps its end of this pipe open for the life of the window.
         axum::serve(listener, app).with_graceful_shutdown(async {
             let _ = tokio::task::spawn_blocking(|| {
@@ -464,7 +696,7 @@ mod tests {
     use super::*;
     fn app()->App {
         let project=Project{root:PathBuf::from("."),gate:Arc::new(Mutex::new(()))};
-        App{users:Arc::new(vec![Identity{name:"viewer".into(),projects:BTreeMap::from([("alpha".into(),Role::Viewer)]),admin:false,token:"test-token".into()}]),projects:Arc::new(BTreeMap::from([("alpha".into(),project.clone()),("beta".into(),project)])),slots:Arc::new(Semaphore::new(2))}
+        App{users:Arc::new(vec![Identity{name:"viewer".into(),projects:BTreeMap::from([("alpha".into(),Role::Viewer)]),admin:false,token:"test-token".into()}]),projects:Arc::new(BTreeMap::from([("alpha".into(),project.clone()),("beta".into(),project)])),slots:Arc::new(Semaphore::new(2)),turns:Default::default()}
     }
     #[test]
     fn viewer_is_project_scoped(){

@@ -7,14 +7,43 @@ pub enum Provider {
     Ollama { endpoint: String, model: String },
     OpenAiCompatible { endpoint: String, model: String, api_key_env: Option<String> },
     McpTool { server: crate::mcp::Server, tool: String },
-    Command { program: String, args: Vec<String> },
+    Command {
+        program: String,
+        args: Vec<String>,
+        /// A name for a second sign-in. The official CLI keeps it in its own folder.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<String>,
+        /// Which model the tool should use. None leaves the tool's own setting.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        /// How hard it thinks. None means medium, so nothing runs at a higher level unasked.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<String>,
+    },
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Agent {
     pub role: String,
+    /// Roles held besides `role`. An AI can lead the team and also do work in it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub more_roles: Vec<String>,
+    #[serde(default)]
     pub rules: String,
+    /// Rule files from the project's `rules/` folder, by name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rule_files: Vec<String>,
     pub provider: Provider,
     pub concurrency: usize,
+}
+impl Agent {
+    pub fn roles(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.role.as_str()).chain(self.more_roles.iter().map(String::as_str))
+            .filter(|role| !role.trim().is_empty())
+    }
+
+    pub fn has(&self, role: &str) -> bool {
+        self.roles().any(|held| held.eq_ignore_ascii_case(role))
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Assistant {
@@ -41,8 +70,55 @@ pub struct Config {
     pub max_tasks: usize,
     pub timeout_secs: u64,
     pub context_chars: usize,
+    #[serde(default)]
+    pub team: Team,
+    /// The user's own folder, where command-line AIs run. Only the server operator sets it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_folder: Option<WorkFolder>,
+    #[serde(default)]
+    pub git: GitSettings,
+}
+
+/// What Hive-Mind does with Git after the AIs change files. Both are off unless asked for.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GitSettings {
+    pub auto_commit: bool,
+    /// Add an AI co-author line to those commits.
+    pub co_author: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkFolder {
+    pub path: String,
+    /// Whether AIs may change files there.
+    #[serde(default)]
+    pub edits: bool,
 }
 fn default_depth()->usize{3}
+
+/// Who leads a team chat and how closely.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Team {
+    pub head: Option<String>,
+    /// A stronger model the head may consult.
+    pub advisor: Option<String>,
+    /// Whether the head checks specialists' work before answering.
+    pub head_reviews: bool,
+    /// How many times the head may send work back.
+    pub follow_ups: usize,
+    /// Role to the AI used first for it, when several share the role.
+    pub preferred: BTreeMap<String, String>,
+    /// Set for one request when an older assistant names its own coordinator.
+    #[serde(skip)]
+    pub leader: Option<String>,
+}
+impl Default for Team {
+    fn default() -> Self {
+        Self { head: None, advisor: None, head_reviews: true, follow_ups: 2, preferred: BTreeMap::new(), leader: None }
+    }
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskSpec {
     pub id: String,

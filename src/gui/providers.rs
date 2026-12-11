@@ -1,0 +1,1033 @@
+//! The list of AIs, the form that adds one, and who leads the team.
+
+use super::theme::*;
+use super::{App, Page};
+use eframe::egui::{self, Stroke};
+use hive_mind::{cli::Connector, library::{ADVISOR, ORCHESTRATOR}};
+use reqwest::Method;
+use serde_json::{json, Value};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Kind {
+    Codex,
+    Claude,
+    Grok,
+    Ollama,
+    Api,
+    /// An adapter set up by hand. The form leaves how it runs untouched.
+    Custom,
+}
+
+const KINDS: [Kind; 5] = [Kind::Codex, Kind::Claude, Kind::Grok, Kind::Ollama, Kind::Api];
+
+impl Kind {
+    fn title(self) -> &'static str {
+        match self {
+            Kind::Codex => "ChatGPT (Codex CLI)",
+            Kind::Claude => "Claude (Claude Code)",
+            Kind::Grok => "Grok (Grok Build)",
+            Kind::Ollama => "Local model (Ollama)",
+            Kind::Api => "API key (OpenAI-compatible)",
+            Kind::Custom => "Custom adapter",
+        }
+    }
+
+    fn default_name(self) -> &'static str {
+        match self { Kind::Codex => "codex", Kind::Claude => "claude", Kind::Grok => "grok", Kind::Ollama => "local", Kind::Api => "api", Kind::Custom => "custom" }
+    }
+
+    /// The program and arguments for the tools that sign in with an account.
+    fn command(self) -> Option<(&'static str, &'static [&'static str])> {
+        match self {
+            Kind::Codex => Some(("codex", &["exec", "--skip-git-repo-check", "-"])),
+            Kind::Claude => Some(("claude", &["-p"])),
+            Kind::Grok => Some(("grok", &["-p", "{prompt}", "--tools", "read_file,grep,list_dir,web_search,web_fetch"])),
+            Kind::Ollama | Kind::Api | Kind::Custom => None,
+        }
+    }
+
+    fn of(provider: &Value) -> Kind {
+        match provider["kind"].as_str() {
+            Some("ollama") => Kind::Ollama,
+            Some("command") => {
+                let args: Vec<String> = provider["args"].as_array().into_iter().flatten()
+                    .filter_map(|a| a.as_str().map(str::to_owned)).collect();
+                match Connector::identify(provider["program"].as_str().unwrap_or_default(), &args) {
+                    Some(Connector::Codex) => Kind::Codex,
+                    Some(Connector::Claude) => Kind::Claude,
+                    Some(Connector::Grok) => Kind::Grok,
+                    None => Kind::Custom,
+                }
+            }
+            Some("open_ai_compatible") => Kind::Api,
+            _ => Kind::Custom,
+        }
+    }
+
+    fn installed(self, detected: &Value) -> bool {
+        let has = |name: &str| detected["tools"].as_array().is_some_and(|tools| tools.iter().any(|t| t == name));
+        match self {
+            Kind::Codex => has("codex"),
+            Kind::Claude => has("claude"),
+            Kind::Grok => has("grok") || has("grok-build"),
+            Kind::Ollama => detected["ollama_models"].as_array().is_some_and(|models| !models.is_empty()),
+            Kind::Api | Kind::Custom => false,
+        }
+    }
+}
+
+/// What can be added, with the ones already on this computer first.
+pub(super) fn offers(detected: &Value) -> Vec<(Kind, &'static str, String)> {
+    let mut kinds = KINDS.to_vec();
+    kinds.sort_by_key(|kind| !kind.installed(detected));
+    kinds.into_iter().map(|kind| {
+        let detail = match (kind, kind.installed(detected)) {
+            (kind, _) if detected["tools"].is_null() && kind != Kind::Api => "Checking this computer…".into(),
+            (Kind::Ollama, true) => format!("{} models installed", detected["ollama_models"].as_array().map_or(0, Vec::len)),
+            (Kind::Ollama, false) => "Ollama is not running here".into(),
+            (Kind::Api | Kind::Custom, _) => "Gemini, OpenAI or any compatible service".into(),
+            (_, true) => "Found on this computer. Uses your own sign-in.".into(),
+            (_, false) => "Not found on this computer yet".into(),
+        };
+        (kind, kind.title(), detail)
+    }).collect()
+}
+
+pub(super) struct Form {
+    editing: bool,
+    kind: Kind,
+    name: String,
+    /// Every role it holds, and the shared ones it should be used first for.
+    roles: Vec<String>,
+    first: Vec<String>,
+    rules: Vec<String>,
+    extra: String,
+    model: String,
+    endpoint: String,
+    key_env: String,
+    executable: String,
+    separate_account: bool,
+    account: String,
+    slots: usize,
+    allow: bool,
+    effort: String,
+    /// The user is typing a model name instead of picking one.
+    typing: bool,
+    /// Models an API reported, once asked.
+    listed: Vec<String>,
+    confirm_remove: bool,
+    /// How it was saved before editing, so settings the form does not show survive.
+    original: Value,
+}
+
+/// The provider settings to save: the stored ones, with only what the form shows changed.
+fn provider_of(form: &Form) -> Value {
+    if form.kind == Kind::Custom {
+        return form.original.clone();
+    }
+    let keep = !form.original.is_null() && Kind::of(&form.original) == form.kind;
+    let mut provider = if keep { form.original.clone() } else { json!({}) };
+    match form.kind.command() {
+        Some((program, args)) => {
+            provider["kind"] = json!("command");
+            provider["program"] = json!(if form.executable.trim().is_empty() { program } else { form.executable.trim() });
+            if !keep { provider["args"] = json!(args); }
+            if form.separate_account {
+                provider["account"] = json!(form.account);
+            } else if let Some(fields) = provider.as_object_mut() {
+                fields.remove("account");
+            }
+            if !form.model.trim().is_empty() {
+                provider["model"] = json!(form.model.trim());
+            } else if let Some(fields) = provider.as_object_mut() {
+                fields.remove("model");
+            }
+            // Medium is what is used when nothing is stored.
+            if form.kind != Kind::Grok && form.effort != "medium" {
+                provider["effort"] = json!(form.effort);
+            } else if let Some(fields) = provider.as_object_mut() {
+                fields.remove("effort");
+            }
+        }
+        None => {
+            provider["kind"] = json!(if form.kind == Kind::Ollama { "ollama" } else { "open_ai_compatible" });
+            provider["endpoint"] = json!(form.endpoint.trim());
+            provider["model"] = json!(form.model.trim());
+            if form.kind == Kind::Api {
+                let key = form.key_env.trim();
+                provider["api_key_env"] = json!((!key.is_empty()).then_some(key));
+            }
+        }
+    }
+    provider
+}
+
+/// Whether saving changes how the AI is reached, so it is worth a real test prompt.
+fn needs_test(form: &Form) -> bool {
+    let without_effort = |mut provider: Value| {
+        if let Some(fields) = provider.as_object_mut() { fields.remove("effort"); }
+        provider
+    };
+    !form.editing || without_effort(provider_of(form)) != without_effort(form.original.clone())
+}
+
+/// Exact versions, and the names that always follow the newest one.
+const CLAUDE_MODELS: [(&str, &str); 8] = [
+    ("claude-fable-5-2", "Fable 5.2"), ("claude-opus-5-5", "Opus 5.5"),
+    ("claude-sonnet-5-5", "Sonnet 5.5"), ("claude-haiku-5-5", "Haiku 5.5"),
+    ("fable", "Fable (always the latest)"), ("opus", "Opus (always the latest)"),
+    ("sonnet", "Sonnet (always the latest)"), ("haiku", "Haiku (always the latest)"),
+];
+
+/// A model dropdown for the tools that sign in with an account. A name can still be typed.
+fn model_picker(ui: &mut egui::Ui, form: &mut Form, detected: &Value) {
+    field(ui, "Model");
+    let known: Vec<(String, String)> = match form.kind {
+        Kind::Claude => CLAUDE_MODELS.iter().map(|(id, name)| ((*id).into(), (*name).into())).collect(),
+        Kind::Codex => detected["codex_models"].as_array().into_iter().flatten()
+            .filter_map(|m| Some((m["id"].as_str()?.to_owned(), m["name"].as_str()?.to_owned()))).collect(),
+        _ => Vec::new(),
+    };
+    if known.is_empty() {
+        ui.add(egui::TextEdit::singleline(&mut form.model).desired_width(300.0).hint_text("Leave blank for the tool's default"));
+        return;
+    }
+    let unlisted = !form.model.is_empty() && !known.iter().any(|(id, _)| *id == form.model);
+    let typing = form.typing || unlisted;
+    let shown = if typing { "Another model".to_owned() }
+        else { known.iter().find(|(id, _)| *id == form.model).map_or("Default".to_owned(), |(_, name)| name.clone()) };
+    egui::ComboBox::from_id_salt("cli_model").width(300.0).selected_text(shown).show_ui(ui, |ui| {
+        if ui.selectable_label(!typing && form.model.is_empty(), "Default (the tool's own setting)").clicked() {
+            form.model.clear();
+            form.typing = false;
+        }
+        for (id, name) in &known {
+            if ui.selectable_label(!typing && form.model == *id, name).clicked() {
+                form.model = id.clone();
+                form.typing = false;
+            }
+        }
+        if ui.selectable_label(typing, "Another model…").clicked() {
+            form.typing = true;
+        }
+    });
+    if typing {
+        ui.add(egui::TextEdit::singleline(&mut form.model).desired_width(300.0).hint_text("The model's exact name"));
+    }
+}
+
+const EFFORTS: [(&str, &str); 5] = [("low", "Low"), ("medium", "Medium"), ("high", "High"), ("xhigh", "Extra high"), ("max", "Max")];
+
+/// How hard this AI may think. It never goes above what is chosen here.
+fn effort_picker(ui: &mut egui::Ui, form: &mut Form) {
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new("Effort").strong());
+        ui.add_space(8.0);
+        for (id, name) in EFFORTS {
+            ui.selectable_value(&mut form.effort, id.into(), name);
+        }
+    });
+    if matches!(form.effort.as_str(), "xhigh" | "max") {
+        ui.label(egui::RichText::new("This uses much more of your allowance on every reply.").color(HONEY).small());
+    }
+}
+
+impl Form {
+    pub(super) fn list_models(&mut self, value: &Value) {
+        self.listed = value["models"].as_array().into_iter().flatten()
+            .filter_map(|m| m.as_str().map(str::to_owned)).collect();
+    }
+
+    pub(super) fn use_gemini(&mut self) {
+        self.name = "gemini".into();
+        self.endpoint = "https://generativelanguage.googleapis.com/v1beta/openai".into();
+        self.key_env = "GEMINI_API_KEY".into();
+    }
+}
+
+pub(super) enum Test {
+    Running,
+    Passed(String),
+    Failed(String),
+}
+
+pub(super) struct TeamForm {
+    head: String,
+    advisor: String,
+    reviews: bool,
+    autostart: bool,
+}
+
+/// Orchestrator and advisor, with the older setting that named the same thing.
+const LEADS: [(&str, &str); 2] = [(ORCHESTRATOR, "head"), (ADVISOR, "advisor")];
+
+fn is_lead(role: &str) -> bool {
+    LEADS.iter().any(|(lead, _)| *lead == role)
+}
+
+/// Every role an AI holds, from its settings.
+fn roles_of(agent: &Value) -> Vec<String> {
+    std::iter::once(&agent["role"]).chain(agent["more_roles"].as_array().into_iter().flatten())
+        .filter_map(|role| role.as_str().filter(|role| !role.is_empty()).map(str::to_owned)).collect()
+}
+
+/// Every AI with a role, from the project settings.
+fn holders(config: &Value, role: &str) -> Vec<String> {
+    config["agents"].as_object().into_iter().flatten()
+        .filter(|(_, agent)| roles_of(agent).iter().any(|held| held == role)).map(|(id, _)| id.clone()).collect()
+}
+
+/// The AI used for a role: the preferred one, or the only one.
+fn chosen(config: &Value, role: &str) -> Option<String> {
+    let holders = holders(config, role);
+    config["team"]["preferred"][role].as_str().map(str::to_owned).filter(|name| holders.contains(name))
+        .or_else(|| (holders.len() == 1).then(|| holders[0].clone()))
+}
+
+fn set_preferred(config: &mut Value, role: &str, name: Option<&str>) {
+    if !config["team"].is_object() { config["team"] = json!({}); }
+    if !config["team"]["preferred"].is_object() { config["team"]["preferred"] = json!({}); }
+    if let Some(preferred) = config["team"]["preferred"].as_object_mut() {
+        match name {
+            Some(name) => { preferred.insert(role.to_owned(), json!(name)); }
+            None => { preferred.remove(role); }
+        }
+    }
+}
+
+/// Sets all of an AI's roles. Others keep theirs: `first` lists the roles it should be used
+/// first for, and whoever was there before stays preferred for the rest.
+fn set_roles(config: &mut Value, name: &str, roles: &[String], first: &[String]) {
+    let mut others = config.clone();
+    if let Some(agents) = others["agents"].as_object_mut() { agents.remove(name); }
+    if let Some(preferred) = config["team"]["preferred"].as_object_mut() {
+        preferred.retain(|_, holder| holder != name);
+    }
+    // Leading roles come first, so tools that read only `role` see what it mainly is.
+    let mut roles = roles.to_vec();
+    roles.sort_by_key(|role| (role != ORCHESTRATOR, role != ADVISOR));
+    roles.dedup();
+    if roles.is_empty() { roles.push("general".into()); }
+    config["agents"][name]["role"] = json!(roles[0]);
+    if roles.len() > 1 {
+        config["agents"][name]["more_roles"] = json!(roles[1..]);
+    } else if let Some(fields) = config["agents"][name].as_object_mut() {
+        fields.remove("more_roles");
+    }
+    for role in &roles {
+        let alone = holders(config, role).len() == 1;
+        let keep = if alone || first.contains(role) { Some(name.to_owned()) } else { chosen(&others, role) };
+        set_preferred(config, role, keep.as_deref());
+    }
+    for (lead, setting) in LEADS {
+        // The roles now say this, so an older stored name must not contradict them.
+        let stored = &config["team"][setting];
+        if (roles.iter().any(|role| role == lead) && stored.is_string()) || stored == name {
+            config["team"][setting] = Value::Null;
+        }
+    }
+    if roles.iter().any(|role| role == ORCHESTRATOR) {
+        if let Some(head) = chosen(config, ORCHESTRATOR) {
+            if config["assistants"]["team"].is_object() {
+                config["assistants"]["team"]["coordinator"] = json!(head);
+                if let Some(members) = config["assistants"]["team"]["members"].as_array_mut() {
+                    if !members.iter().any(|m| *m == json!(head)) { members.push(json!(head)); }
+                }
+            }
+        }
+    } else if config["assistants"]["team"]["coordinator"] == name {
+        if let Some(assistants) = config["assistants"].as_object_mut() { assistants.remove("team"); }
+    }
+}
+
+/// Adds one role and uses this AI first for it, keeping everything else it does.
+fn add_role(config: &mut Value, name: &str, role: &str) {
+    let mut roles = roles_of(&config["agents"][name]);
+    let mut first: Vec<String> = roles.iter().filter(|held| chosen(config, held).as_deref() == Some(name)).cloned().collect();
+    if !roles.iter().any(|held| held == role) { roles.push(role.to_owned()); }
+    first.push(role.to_owned());
+    set_roles(config, name, &roles, &first);
+}
+
+/// The user picked "None": nobody keeps the advisor role.
+fn no_advisor(config: &mut Value) {
+    for name in holders(config, ADVISOR) {
+        let roles: Vec<String> = roles_of(&config["agents"][name.as_str()]).into_iter().filter(|role| role != ADVISOR).collect();
+        let first: Vec<String> = roles.iter().filter(|role| chosen(config, role).as_deref() == Some(&name)).cloned().collect();
+        set_roles(config, &name, &roles, &first);
+    }
+    set_preferred(config, ADVISOR, None);
+    if config["team"]["advisor"].is_string() { config["team"]["advisor"] = Value::Null; }
+}
+
+/// The shared roles an AI could be moved to the front of.
+fn behind_in(config: &Value, name: &str) -> Vec<String> {
+    roles_of(&config["agents"][name]).into_iter()
+        .filter(|role| holders(config, role).len() > 1 && chosen(config, role).as_deref() != Some(name))
+        .collect()
+}
+
+/// Offered only when there are several AIs and none has been given the job.
+fn needs_orchestrator(config: &Value, head: &str) -> bool {
+    head.is_empty() && config["agents"].as_object().is_some_and(|agents| agents.len() > 1)
+        && holders(config, ORCHESTRATOR).is_empty()
+}
+
+fn default_endpoint(kind: Kind) -> &'static str {
+    match kind { Kind::Ollama => "http://127.0.0.1:11434", Kind::Api => "https://api.openai.com/v1", _ => "" }
+}
+
+/// "5-hour 12% used, resets in 1h 20m"
+fn window_text(window: &Value, now: u64) -> (String, f64) {
+    let used = window["used_percent"].as_f64().unwrap_or(0.0);
+    let label = match window["window_minutes"].as_u64().unwrap_or(0) {
+        10080 => "Weekly".to_owned(),
+        minutes if minutes % 1440 == 0 => format!("{}-day", minutes / 1440),
+        minutes => format!("{}-hour", minutes / 60),
+    };
+    let left = window["resets_at"].as_u64().unwrap_or(0).saturating_sub(now) / 60;
+    let when = match left {
+        0 => String::new(),
+        m if m >= 1440 => format!(", resets in {}d {}h", m / 1440, m % 1440 / 60),
+        m if m >= 60 => format!(", resets in {}h {}m", m / 60, m % 60),
+        m => format!(", resets in {m}m"),
+    };
+    (format!("{label} {used:.0}% used{when}"), used)
+}
+
+impl App {
+    fn taken(&self, name: &str) -> bool {
+        self.config.as_ref().is_some_and(|c| c["agents"].get(name).is_some())
+            || self.agents().iter().any(|(id, _)| id == name)
+    }
+
+    pub(super) fn new_form(&self, kind: Kind) -> Form {
+        let base = kind.default_name();
+        let name = std::iter::once(base.to_owned()).chain((2..).map(|n| format!("{base}{n}")))
+            .find(|name| !self.taken(name)).unwrap_or_default();
+        Form {
+            editing: false, kind, name, first: Vec::new(), rules: Vec::new(), extra: String::new(),
+            // The first AI is the one you talk to, and the form says so.
+            roles: vec![if self.agents().is_empty() { ORCHESTRATOR.into() } else { "general".into() }],
+            model: String::new(), endpoint: default_endpoint(kind).into(),
+            key_env: if kind == Kind::Api { "OPENAI_API_KEY".into() } else { String::new() },
+            executable: String::new(), separate_account: false, account: String::new(), slots: 1,
+            effort: "medium".into(), typing: false, listed: Vec::new(), allow: false, confirm_remove: false,
+            original: Value::Null,
+        }
+    }
+
+    fn edit_form(&self, name: &str, agent: &Value) -> Form {
+        let provider = &agent["provider"];
+        let kind = Kind::of(provider);
+        let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+        let program = text(&provider["program"]);
+        let account = text(&provider["account"]);
+        let mut roles = roles_of(agent);
+        for (lead, setting) in LEADS {
+            // Older settings named the job without giving the role; show what is true.
+            if self.workspace[setting] == name && !roles.iter().any(|role| role == lead) {
+                roles.push(lead.to_owned());
+            }
+        }
+        let first = roles.iter().filter(|role| self.workspace["preferred"][role.as_str()] == name
+            || LEADS.iter().any(|(lead, setting)| lead == role && self.workspace[*setting] == name))
+            .cloned().collect();
+        Form {
+            editing: true, kind, name: name.into(), roles, first,
+            rules: agent["rule_files"].as_array().into_iter().flatten().map(text).collect(),
+            extra: text(&agent["rules"]), model: text(&provider["model"]), endpoint: text(&provider["endpoint"]),
+            key_env: text(&provider["api_key_env"]),
+            executable: if kind.command().is_some_and(|(default, _)| default == program) { String::new() } else { program },
+            separate_account: !account.is_empty(), account,
+            slots: agent["concurrency"].as_u64().unwrap_or(1) as usize, typing: false, listed: Vec::new(),
+            effort: provider["effort"].as_str().unwrap_or("medium").to_owned(),
+            allow: false, confirm_remove: false,
+            original: provider.clone(),
+        }
+    }
+
+    fn test(&mut self, ctx: &egui::Context, name: &str) {
+        self.tests.insert(name.to_owned(), Test::Running);
+        let path = self.path("providers/test");
+        self.start(ctx, &format!("test:{name}"), Method::POST, path, Some(json!({"agent": name})));
+    }
+
+    /// Gives an AI a role and uses it first for that role.
+    pub(super) fn prefer(&mut self, ctx: &egui::Context, name: &str, role: &str) {
+        let Some(mut config) = self.config.clone() else { return };
+        add_role(&mut config, name, role);
+        self.config = Some(config.clone());
+        let path = self.path("config");
+        self.start(ctx, "config_saved", Method::PUT, path, Some(config));
+    }
+
+    fn role_title<'a>(&'a self, id: &'a str) -> &'a str {
+        self.roles.iter().find(|r| r["id"] == id).and_then(|r| r["title"].as_str()).unwrap_or(id)
+    }
+
+    /// The usage line of a card. Only Codex reports its numbers to other programs.
+    fn usage_line(&self, ui: &mut egui::Ui, name: &str, kind: Kind) {
+        match kind {
+            Kind::Codex => {
+                let Some(windows) = self.usage.get(name).and_then(Value::as_array) else {
+                    let text = if self.usage.is_null() { "Usage: checking…" } else { "Usage: not available right now" };
+                    ui.label(egui::RichText::new(text).color(MUTED).small());
+                    return;
+                };
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_secs());
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new("Usage:").color(MUTED).small());
+                    for window in windows {
+                        let (text, used) = window_text(window, now);
+                        let color = if used >= 95.0 { DANGER } else if used >= 80.0 { HONEY } else { TEXT };
+                        ui.label(egui::RichText::new(text).color(color).small());
+                        ui.add_space(10.0);
+                    }
+                });
+            }
+            Kind::Claude => {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new("Usage: Claude Code does not report it to other apps.").color(MUTED).small());
+                    ui.hyperlink_to(egui::RichText::new("See it on claude.ai").small(), "https://claude.ai/settings/usage");
+                });
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn providers_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        if self.provider_form.is_some() {
+            self.provider_editor(ui, ctx);
+            return;
+        }
+        let (mut add, mut refresh) = (false, false);
+        header(ui, "AI Providers", |ui| {
+            add = ui.add(primary("+  Add AI")).clicked();
+            refresh = ui.button("Refresh usage").clicked();
+        });
+        if refresh {
+            self.usage = Value::Null;
+            self.get(ctx, "usage", "usage");
+        }
+        if add {
+            self.provider_form = Some(self.new_form(Kind::Codex));
+            return;
+        }
+        let Some(config) = self.config.clone() else {
+            let text = if self.notice.is_empty() { "Loading…" } else { &self.notice };
+            ui.label(egui::RichText::new(text).color(MUTED));
+            return;
+        };
+        let agents = config["agents"].as_object().cloned().unwrap_or_default();
+        if agents.is_empty() {
+            ui.label("No AI yet. Press Add AI.");
+            return;
+        }
+        let head = self.workspace["head"].as_str().unwrap_or_default().to_owned();
+        let advisor = self.workspace["advisor"].as_str().unwrap_or_default().to_owned();
+        if head.is_empty() && agents.len() > 1 {
+            let how = if holders(&config, ORCHESTRATOR).len() > 1 { "Use first" } else { "Make orchestrator" };
+            card(ui, |ui| {
+                ui.strong("No orchestrator yet");
+                ui.label(format!("Press {how} on the AI you want to talk to. It hands work to the others."));
+            });
+        }
+        let mut promote = None;
+        let mut ordered: Vec<(&String, &Value)> = agents.iter().collect();
+        ordered.sort_by_key(|(name, _)| **name != head);
+        for (name, agent) in ordered {
+            let mut roles = roles_of(agent);
+            for (lead, who) in [(ORCHESTRATOR, &head), (ADVISOR, &advisor)] {
+                if who == name && !roles.iter().any(|role| role == lead) { roles.insert(0, lead.to_owned()); }
+            }
+            let titles: Vec<&str> = roles.iter().map(|role| self.role_title(role)).collect();
+            let first: Vec<&str> = roles.iter()
+                .filter(|role| !is_lead(role) && holders(&config, role).len() > 1 && chosen(&config, role).as_deref() == Some(name.as_str()))
+                .map(|role| self.role_title(role)).collect();
+            let detail = self.workspace["agents"].as_array().into_iter().flatten().find(|a| a["id"] == name.as_str())
+                .and_then(|a| a["detail"].as_str()).unwrap_or_default().to_owned();
+            let behind = behind_in(&config, name);
+            let (mut test, mut edit) = (false, false);
+            card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(name).strong().size(16.0));
+                    if *name == head { badge(ui, "Orchestrator"); }
+                    if *name == advisor { badge(ui, "Advisor"); }
+                    for role in &first { badge(ui, &format!("First {role}")); }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        edit = ui.button("Edit").clicked();
+                        let running = matches!(self.tests.get(name), Some(Test::Running));
+                        test = ui.add_enabled(!running && !self.replying(), egui::Button::new("Test"))
+                            .on_disabled_hover_text("Wait for the current reply to finish").clicked();
+                        if !behind.is_empty() {
+                            ui.add_enabled_ui(!self.replying(), |ui| ui.menu_button("Use first", |ui| {
+                                for role in &behind {
+                                    if ui.button(format!("as {}", self.role_title(role))).clicked() {
+                                        promote = Some((name.clone(), role.clone()));
+                                        ui.close_menu();
+                                    }
+                                }
+                            }));
+                        }
+                        if needs_orchestrator(&config, &head)
+                            && ui.add_enabled(!self.replying(), egui::Button::new("Make orchestrator")).clicked()
+                        {
+                            promote = Some((name.clone(), ORCHESTRATOR.to_owned()));
+                        }
+                    });
+                });
+                ui.label(egui::RichText::new(detail).color(MUTED));
+                ui.label(egui::RichText::new(format!("Roles: {}", titles.join(", "))).color(MUTED));
+                self.usage_line(ui, name, Kind::of(&agent["provider"]));
+                match self.tests.get(name) {
+                    Some(Test::Running) => { ui.horizontal(|ui| { ui.spinner(); ui.label("Testing…"); }); }
+                    Some(Test::Passed(text)) => {
+                        ui.add(egui::Label::new(egui::RichText::new(text).color(GOOD)).wrap().selectable(true));
+                    }
+                    Some(Test::Failed(text)) => {
+                        ui.add(egui::Label::new(egui::RichText::new(text).color(DANGER)).wrap().selectable(true));
+                        if ui.button("Copy error").clicked() { ui.ctx().copy_text(text.clone()); }
+                    }
+                    None => {}
+                }
+            });
+            if test { self.test(ctx, name); }
+            if edit { self.provider_form = Some(self.edit_form(name, agent)); }
+        }
+        ui.label(egui::RichText::new("Testing sends one short prompt, which can count against your plan.").color(MUTED).small());
+        if let Some((name, role)) = promote {
+            self.prefer(ctx, &name, &role);
+        }
+    }
+
+    /// The same fields in the same places, whether adding or editing.
+    fn provider_editor(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let Some(mut form) = self.provider_form.take() else { return };
+        let autonomy = self.config.as_ref().map(|c| c["autonomy"].clone()).unwrap_or_default();
+        let (mut save, mut cancel, mut remove) = (false, false, false);
+        ui.heading(if form.editing { format!("Edit {}", form.name) } else { "Add an AI".into() });
+
+        field(ui, "What is it?");
+        let before = form.kind;
+        ui.add_enabled_ui(!form.editing, |ui| {
+            egui::ComboBox::from_id_salt("kind").width(300.0).selected_text(form.kind.title()).show_ui(ui, |ui| {
+                for kind in KINDS {
+                    let mark = if kind.installed(&self.detected) { "  (found)" } else { "" };
+                    ui.selectable_value(&mut form.kind, kind, format!("{}{mark}", kind.title()));
+                }
+            }).response.on_disabled_hover_text("To change this, remove the AI and add it again");
+        });
+        if before != form.kind {
+            form = self.new_form(form.kind);
+        }
+        field(ui, "Name");
+        ui.add_enabled(!form.editing, egui::TextEdit::singleline(&mut form.name).desired_width(300.0).hint_text("What you will call it"))
+            .on_disabled_hover_text("Chats and sections are filed under this name, so it cannot change");
+
+        if form.kind.command().is_some() {
+            model_picker(ui, &mut form, &self.detected);
+        }
+        if matches!(form.kind, Kind::Codex | Kind::Claude) {
+            effort_picker(ui, &mut form);
+        }
+        match form.kind {
+            Kind::Ollama => {
+                field(ui, "Model");
+                let models: Vec<String> = self.detected["ollama_models"].as_array().into_iter().flatten()
+                    .filter_map(|m| m.as_str().map(str::to_owned)).collect();
+                if models.is_empty() {
+                    ui.add(egui::TextEdit::singleline(&mut form.model).desired_width(300.0).hint_text("for example qwen3:8b"));
+                } else {
+                    if form.model.is_empty() { form.model = models[0].clone(); }
+                    egui::ComboBox::from_id_salt("model").width(300.0).selected_text(&form.model).show_ui(ui, |ui| {
+                        for model in &models { ui.selectable_value(&mut form.model, model.clone(), model); }
+                    });
+                }
+            }
+            Kind::Api => {
+                field(ui, "Model");
+                ui.add(egui::TextEdit::singleline(&mut form.model).desired_width(300.0));
+                if !form.listed.is_empty() {
+                    egui::ComboBox::from_id_salt("api_model").width(300.0).selected_text("Pick from the service's list")
+                        .show_ui(ui, |ui| for model in &form.listed {
+                            if ui.selectable_label(form.model == *model, model).clicked() { form.model = model.clone(); }
+                        });
+                } else if form.editing {
+                    if ui.button("Show its models").clicked() {
+                        let path = self.path("providers/models");
+                        self.start(ctx, "api_models", Method::POST, path, Some(json!({"agent": form.name})));
+                    }
+                } else {
+                    ui.label(egui::RichText::new("Once added, Edit can list the service's models.").color(MUTED).small());
+                }
+                field(ui, "Address");
+                ui.add(egui::TextEdit::singleline(&mut form.endpoint).desired_width(420.0));
+                field(ui, "Name of the environment variable holding the key");
+                ui.add(egui::TextEdit::singleline(&mut form.key_env).desired_width(300.0));
+                ui.label(egui::RichText::new("Set it on the Hive-Mind computer and restart. The key itself is never typed here.").color(MUTED).small());
+            }
+            Kind::Custom => {
+                ui.label("How this adapter runs is set in Advanced. Its roles and rules can be changed here.");
+            }
+            Kind::Grok => {}
+            Kind::Codex | Kind::Claude => {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Account").strong());
+                    ui.add_space(8.0);
+                    ui.radio_value(&mut form.separate_account, false, "My usual sign-in");
+                    ui.radio_value(&mut form.separate_account, true, "A second account");
+                });
+                if form.separate_account {
+                    ui.add(egui::TextEdit::singleline(&mut form.account).desired_width(300.0).hint_text("a short name, such as work"));
+                    ui.label(egui::RichText::new("The test shows the one command that signs this account in.").color(MUTED).small());
+                }
+            }
+        }
+
+        field(ui, "Roles (tick every job it should do)");
+        let mut choices: Vec<(String, String, String)> = self.roles.iter().filter_map(|entry| {
+            Some((entry["id"].as_str()?.to_owned(), entry["title"].as_str()?.to_owned(),
+                entry["body"].as_str().unwrap_or_default().to_owned()))
+        }).collect();
+        // A role written by hand in older settings stays on the list.
+        for role in &form.roles {
+            if !choices.iter().any(|(id, _, _)| id == role) { choices.push((role.clone(), role.clone(), String::new())); }
+        }
+        choices.sort_by_key(|(id, _, _)| (id != ORCHESTRATOR, id != ADVISOR));
+        ui.horizontal_wrapped(|ui| {
+            for (id, title, about) in &choices {
+                let mut on = form.roles.contains(id);
+                let box_ = ui.checkbox(&mut on, title);
+                if box_.changed() {
+                    form.roles.retain(|role| role != id);
+                    if on { form.roles.push(id.clone()); }
+                }
+                if !about.is_empty() { box_.on_hover_text(about); }
+            }
+        });
+        let mut shared = false;
+        for (id, title, _) in &choices {
+            if !form.roles.contains(id) { continue; }
+            let others: Vec<String> = self.config.as_ref().map(|config| holders(config, id)).unwrap_or_default()
+                .into_iter().filter(|name| *name != form.name).collect();
+            if others.is_empty() { continue; }
+            shared = true;
+            let mut on = form.first.contains(id);
+            // Say who stays in front if this is left unticked.
+            let now = self.config.as_ref().and_then(|config| chosen(config, id)).filter(|name| *name != form.name)
+                .map_or_else(|| format!("also: {}", others.join(", ")), |name| format!("now {name}"));
+            if ui.checkbox(&mut on, format!("Use this one first as {title} ({now})")).changed() {
+                form.first.retain(|role| role != id);
+                if on { form.first.push(id.clone()); }
+            }
+        }
+        if shared {
+            ui.label(egui::RichText::new("If one fails, the next takes over and uses its own allowance.").color(MUTED).small());
+        }
+
+        field(ui, "Rules");
+        let from_roles: Vec<Value> = self.roles.iter()
+            .filter(|r| r["id"].as_str().is_some_and(|id| form.roles.iter().any(|role| role == id)))
+            .flat_map(|r| r["rules"].as_array().cloned().unwrap_or_default()).collect();
+        ui.horizontal_wrapped(|ui| {
+            for entry in &self.rules {
+                let (Some(id), Some(title)) = (entry["id"].as_str(), entry["title"].as_str()) else { continue };
+                // A role's own rules are shown ticked and cannot be removed here.
+                let fixed = from_roles.iter().any(|rule| rule == id);
+                let mut on = fixed || form.rules.iter().any(|rule| rule == id);
+                let box_ = ui.add_enabled(!fixed, egui::Checkbox::new(&mut on, title))
+                    .on_disabled_hover_text("Comes with a role");
+                if box_.changed() {
+                    form.rules.retain(|rule| rule != id);
+                    if on { form.rules.push(id.to_owned()); }
+                }
+            }
+        });
+
+        egui::CollapsingHeader::new("More options").id_salt("more").show(ui, |ui| {
+            if let Some((program, _)) = form.kind.command() {
+                field(ui, "Optional executable path override");
+                ui.add(egui::TextEdit::singleline(&mut form.executable).desired_width(420.0)
+                    .hint_text(format!("Leave blank to find {program} on the server")));
+            }
+            if form.kind == Kind::Ollama {
+                field(ui, "Ollama address");
+                ui.add(egui::TextEdit::singleline(&mut form.endpoint).desired_width(420.0));
+            }
+            field(ui, "Extra instructions for this AI");
+            ui.add(egui::TextEdit::multiline(&mut form.extra).desired_width(420.0).desired_rows(3));
+            ui.add(egui::Slider::new(&mut form.slots, 1..=8).text("tasks at the same time"));
+        });
+
+        let consent = match form.kind {
+            Kind::Ollama | Kind::Custom => None,
+            Kind::Api => (autonomy["allow_external_api"] != true).then_some("Allow requests to this API (it may cost money)"),
+            _ => (autonomy["allow_command_agents"] != true)
+                .then_some("Let command-line AIs run commands on the Hive-Mind computer"),
+        };
+        if let Some(text) = consent {
+            ui.add_space(6.0);
+            ui.checkbox(&mut form.allow, text);
+        }
+
+        let valid_name = |name: &str| hive_mind::library::valid_id(name);
+        let problem = if !valid_name(&form.name) || form.name == "team" {
+            Some("Names use letters, numbers, - and _ (and cannot be \"team\").")
+        } else if !form.editing && self.taken(&form.name) {
+            Some("That name is already used.")
+        } else if form.roles.is_empty() {
+            Some("Tick at least one role.")
+        } else if matches!(form.kind, Kind::Ollama | Kind::Api) && form.model.trim().is_empty() {
+            Some("Choose a model.")
+        } else if form.separate_account && form.kind.command().is_some() && !valid_name(&form.account) {
+            Some("Give the second account a short name.")
+        } else if consent.is_some() && !form.allow {
+            Some("Tick the box above to continue.")
+        } else if self.config.is_none() {
+            Some("Loading the project settings…")
+        } else if self.replying() {
+            Some("Wait for the current reply to finish.")
+        } else {
+            None
+        };
+        if let Some(problem) = problem {
+            ui.label(egui::RichText::new(problem).color(MUTED));
+        }
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            let label = match (form.editing, needs_test(&form)) {
+                (false, _) => "Add and test",
+                (true, true) => "Save and test",
+                (true, false) => "Save",
+            };
+            save = ui.add_enabled(problem.is_none(), primary(label)).clicked();
+            cancel = ui.button("Cancel").clicked();
+            if form.editing {
+                let label = match (form.confirm_remove, self.workspace["head"] == form.name.as_str()) {
+                    (false, _) => "Remove",
+                    (true, false) => "Really remove it?",
+                    (true, true) => "Remove it and have no orchestrator?",
+                };
+                if ui.button(egui::RichText::new(label).color(DANGER)).clicked() {
+                    if form.confirm_remove { remove = true; } else { form.confirm_remove = true; }
+                }
+            }
+        });
+
+        if save {
+            self.save_provider(ctx, &form);
+        } else if remove {
+            self.remove_provider(ctx, &form.name);
+        } else if !cancel {
+            self.provider_form = Some(form);
+        }
+    }
+
+    fn save_provider(&mut self, ctx: &egui::Context, form: &Form) {
+        let Some(mut config) = self.config.clone() else { return };
+        let provider = provider_of(form);
+        let test = needs_test(form);
+        let name = form.name.as_str();
+        config["agents"][name] = json!({
+            "role": "general", "rules": form.extra, "rule_files": form.rules,
+            "provider": provider, "concurrency": form.slots,
+        });
+        if form.allow {
+            let key = if form.kind == Kind::Api { "allow_external_api" } else { "allow_command_agents" };
+            config["autonomy"][key] = json!(true);
+        }
+        if !config["team"].is_object() {
+            config["team"] = json!({});
+        }
+        set_roles(&mut config, name, &form.roles, &form.first);
+        self.config = Some(config.clone());
+        let path = self.path("config");
+        self.start(ctx, "config_saved", Method::PUT, path, Some(config));
+        if test {
+            self.tests.remove(name);
+            self.test(ctx, name);
+        }
+        self.get(ctx, "usage", "usage");
+    }
+
+    fn remove_provider(&mut self, ctx: &egui::Context, name: &str) {
+        let Some(mut config) = self.config.clone() else { return };
+        if let Some(agents) = config["agents"].as_object_mut() { agents.remove(name); }
+        if let Some(assistants) = config["assistants"].as_object_mut() {
+            assistants.retain(|_, a| a["coordinator"] != name);
+            for assistant in assistants.values_mut() {
+                if let Some(members) = assistant["members"].as_array_mut() { members.retain(|m| m != name); }
+            }
+        }
+        for role in ["head", "advisor"] {
+            if config["team"][role] == name { config["team"][role] = Value::Null; }
+        }
+        if let Some(preferred) = config["team"]["preferred"].as_object_mut() {
+            preferred.retain(|_, holder| holder != name);
+        }
+        self.tests.remove(name);
+        self.config = Some(config.clone());
+        let path = self.path("config");
+        self.start(ctx, "config_saved", Method::PUT, path, Some(config));
+    }
+
+    pub(super) fn team_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.heading("Team");
+        ui.label("The orchestrator is the AI you talk to. It answers small things itself and hands bigger jobs to the others.");
+        let Some(config) = self.config.clone() else {
+            ui.label(egui::RichText::new("Loading…").color(MUTED));
+            return;
+        };
+        let agents = self.agents();
+        if agents.len() < 2 {
+            ui.add_space(8.0);
+            ui.label("Add at least two AIs to make a team.");
+            if ui.add(primary("Add AI")).clicked() { self.open_page(ctx, Page::Providers); }
+            return;
+        }
+        let workspace = self.workspace.clone();
+        let form = self.team_form.get_or_insert_with(|| TeamForm {
+            head: workspace["head"].as_str().unwrap_or_default().into(),
+            advisor: workspace["advisor"].as_str().unwrap_or_default().into(),
+            reviews: config["team"]["head_reviews"].as_bool().unwrap_or(true),
+            autostart: config["autonomy"]["mode"].as_str().is_some_and(|mode| mode != "cautious"),
+        });
+        field(ui, "Orchestrator");
+        let chosen_head = if form.head.is_empty() { "Choose one" } else { &form.head };
+        egui::ComboBox::from_id_salt("head").width(300.0).selected_text(chosen_head).show_ui(ui, |ui| {
+            for (id, via) in &agents { ui.selectable_value(&mut form.head, id.clone(), format!("{id}  ·  {via}")); }
+        });
+        field(ui, "Advisor, a stronger AI the orchestrator asks when it is stuck (optional)");
+        let selected = if form.advisor.is_empty() { "None" } else { &form.advisor };
+        egui::ComboBox::from_id_salt("advisor").width(300.0).selected_text(selected).show_ui(ui, |ui| {
+            ui.selectable_value(&mut form.advisor, String::new(), "None");
+            for (id, via) in agents.iter().filter(|(id, _)| *id != form.head) {
+                ui.selectable_value(&mut form.advisor, id.clone(), format!("{id}  ·  {via}"));
+            }
+        });
+        ui.add_space(8.0);
+        ui.checkbox(&mut form.reviews, "The orchestrator checks the work before answering");
+        ui.label(egui::RichText::new("It can send work back up to twice. Turn this off if the orchestrator is a small local model.").color(MUTED).small());
+        ui.checkbox(&mut form.autostart, "Start delegated work without asking me");
+        ui.add_space(8.0);
+        let works = |id: &str| roles_of(&config["agents"][id]).iter().any(|role| !is_lead(role));
+        let specialists: Vec<&str> = agents.iter().map(|(id, _)| id.as_str()).filter(|id| works(id)).collect();
+        let waiting: Vec<&str> = agents.iter().map(|(id, _)| id.as_str())
+            .filter(|id| !works(id) && *id != form.head && *id != form.advisor).collect();
+        ui.label(format!("Can be handed tasks: {}", if specialists.is_empty() { "nobody".into() } else { specialists.join(", ") }));
+        if !waiting.is_empty() {
+            ui.label(egui::RichText::new(format!("Backups, used if the one in front fails: {}", waiting.join(", "))).color(MUTED));
+        }
+        ui.add_space(8.0);
+        let replying = self.turn.as_ref().is_some_and(|turn| turn.view["state"] == "working");
+        let save = ui.add_enabled(!replying && !form.head.is_empty(), primary("Save team"))
+            .on_disabled_hover_text("Wait for the current reply to finish").clicked();
+        if !self.notice.is_empty() { ui.label(egui::RichText::new(&self.notice).color(GOOD)); }
+        if save {
+            let mut config = config.clone();
+            if !config["team"].is_object() { config["team"] = json!({}); }
+            add_role(&mut config, &form.head, ORCHESTRATOR);
+            if !form.advisor.is_empty() && form.advisor != form.head {
+                add_role(&mut config, &form.advisor, ADVISOR);
+            } else if self.workspace["advisor"].is_string() {
+                no_advisor(&mut config);
+            }
+            config["team"]["head_reviews"] = json!(form.reviews);
+            let current = config["autonomy"]["mode"].as_str().unwrap_or("cautious");
+            let mode = match (form.autostart, current) {
+                (true, "cautious") => "balanced",
+                (true, other) => other,
+                (false, _) => "cautious",
+            }.to_owned();
+            config["autonomy"]["mode"] = json!(mode);
+            let path = self.path("config");
+            self.start(ctx, "config_saved", Method::PUT, path, Some(config));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_ai_keeps_its_other_roles_when_it_becomes_orchestrator() {
+        let mut config: Value = json!({
+            "agents": {"claude": {"role": "coder"}, "codex": {"role": "coder"}, "local": {"role": "orchestrator"}},
+            "assistants": {"team": {"coordinator": "local", "members": ["local"]}},
+            "team": {"preferred": {"coder": "claude", "orchestrator": "local"}},
+        });
+        add_role(&mut config, "claude", ORCHESTRATOR);
+        assert_eq!(roles_of(&config["agents"]["claude"]), ["orchestrator", "coder"]);
+        assert_eq!(chosen(&config, ORCHESTRATOR).as_deref(), Some("claude"));
+        assert_eq!(chosen(&config, "coder").as_deref(), Some("claude"));
+        assert_eq!(config["assistants"]["team"]["coordinator"], "claude");
+        // The one it replaced stays, as a backup.
+        assert_eq!(roles_of(&config["agents"]["local"]), ["orchestrator"]);
+        assert_eq!(behind_in(&config, "codex"), ["coder"]);
+    }
+
+    #[test]
+    fn preference_is_kept_per_role_and_never_guessed() {
+        let mut config: Value = json!({"agents": {"b": {"role": "general"}, "a": {"role": "general"}, "c": {"role": "general"}},
+            "team": {"head": "b"}});
+        let roles = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        set_roles(&mut config, "b", &roles(&[ORCHESTRATOR]), &[]);
+        assert!(config["team"]["head"].is_null());
+        // A second one keeps the first preferred, whatever its name sorts like.
+        set_roles(&mut config, "a", &roles(&["coder", ORCHESTRATOR]), &[]);
+        assert_eq!(chosen(&config, ORCHESTRATOR).as_deref(), Some("b"));
+        assert_eq!(config["agents"]["a"]["role"], ORCHESTRATOR);
+        // Giving up the role leaves the only other holder.
+        set_roles(&mut config, "a", &roles(&["coder"]), &[]);
+        assert!(config["agents"]["a"]["more_roles"].is_null());
+        // With two left and no preference, nobody is picked.
+        set_roles(&mut config, "a", &roles(&[ORCHESTRATOR]), &[]);
+        set_roles(&mut config, "c", &roles(&[ORCHESTRATOR]), &roles(&[ORCHESTRATOR]));
+        set_roles(&mut config, "c", &roles(&["coder"]), &[]);
+        assert_eq!(chosen(&config, ORCHESTRATOR), None);
+
+        set_roles(&mut config, "c", &roles(&["coder", ADVISOR]), &[]);
+        no_advisor(&mut config);
+        assert_eq!(roles_of(&config["agents"]["c"]), ["coder"]);
+    }
+
+    #[test]
+    fn make_orchestrator_is_offered_only_when_nobody_has_the_job() {
+        let config = json!({"agents": {"claude": {"role": "coder"}, "codex": {"role": "coder"}}});
+        assert!(needs_orchestrator(&config, ""));
+        assert!(!needs_orchestrator(&config, "claude"));
+        assert_eq!(behind_in(&config, "claude"), ["coder"]);
+    }
+
+    #[test]
+    fn editing_keeps_what_the_form_does_not_show() {
+        let app = App::new(true);
+        for provider in [
+            json!({"kind": "command", "program": "claude", "args": ["-p", "--model", "opus"]}),
+            json!({"kind": "command", "program": "my-wrapper", "args": ["--run"]}),
+            json!({"kind": "mcp_tool", "server": {"command": "x"}, "tool": "ask"}),
+            json!({"kind": "ollama", "endpoint": "http://127.0.0.1:11434", "model": "m"}),
+            json!({"kind": "command", "program": "codex", "args": ["exec", "-"], "model": "gpt-x", "effort": "max"}),
+        ] {
+            let mut form = app.edit_form("a", &json!({"role": "general", "provider": provider, "concurrency": 1}));
+            assert_eq!(provider_of(&form), provider);
+            assert!(!needs_test(&form), "{provider}");
+            form.effort = "high".into();
+            assert!(!needs_test(&form), "effort alone needs no test: {provider}");
+        }
+        assert_eq!(window_text(&json!({"used_percent": 96.0, "window_minutes": 10080, "resets_at": 1000 + 90_000}), 1000).0,
+            "Weekly 96% used, resets in 1d 1h");
+        assert_eq!(window_text(&json!({"used_percent": 2.0, "window_minutes": 300, "resets_at": 4600}), 1000).0,
+            "5-hour 2% used, resets in 1h 0m");
+    }
+}
+
+fn badge(ui: &mut egui::Ui, text: &str) {
+    egui::Frame::new().stroke(Stroke::new(1.0_f32, HONEY)).corner_radius(8)
+        .inner_margin(egui::Margin::symmetric(7, 1))
+        .show(ui, |ui| { ui.label(egui::RichText::new(text).small().color(HONEY)); });
+}

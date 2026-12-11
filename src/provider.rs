@@ -2,29 +2,18 @@ use crate::{cli, model::Provider};
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::{path::Path, process::Stdio, time::Duration};
-use tokio::{io::AsyncWriteExt, time::timeout};
+use tokio::{io::{AsyncReadExt, AsyncWriteExt}, time::timeout};
 
 pub async fn invoke(provider: &Provider, prompt: &str, cwd: &Path, seconds: u64) -> Result<String> {
+    invoke_in(provider, prompt, cwd, seconds, None).await
+}
+
+/// Like `invoke`, with the user's folder and whether it may be changed. Only Codex CLI,
+/// Claude Code and Grok Build run there, because only their permissions are known.
+pub async fn invoke_in(provider: &Provider, prompt: &str, cwd: &Path, seconds: u64, folder: Option<(&Path, bool)>) -> Result<String> {
     timeout(Duration::from_secs(seconds), async {
         match provider {
-            Provider::Ollama { endpoint, model } => {
-                let reply = reqwest::Client::new()
-                    .post(format!("{}/api/chat", endpoint.trim_end_matches('/')))
-                    .json(&json!({"model":model,"stream":false,"messages":[{"role":"user","content":prompt}]}))
-                    .send().await.with_context(|| format!("Cannot reach Ollama at {endpoint}. Start Ollama on the Hive-Mind server, or change the endpoint in AI Providers"))?;
-                if reply.status() == reqwest::StatusCode::NOT_FOUND {
-                    let detail = reply.json::<Value>().await.ok()
-                        .and_then(|body| body["error"].as_str().map(str::to_owned));
-                    match detail {
-                        Some(detail) if detail.contains("model") && detail.contains("not found") => bail!("Ollama says: {detail}. On the Hive-Mind server run `ollama pull {model}`, or choose an installed model in Settings > AI Providers."),
-                        detail => bail!("{endpoint} answered 404 Not Found{}. Check the Ollama endpoint in Settings > AI Providers.",
-                            detail.map(|text| format!(" ({text})")).unwrap_or_default()),
-                    }
-                }
-                let response: Value = reply.error_for_status()?.json().await?;
-                response["message"]["content"].as_str().map(str::to_owned)
-                    .context("Missing Ollama message content")
-            }
+            Provider::Ollama { endpoint, model } => ollama(endpoint, model, prompt).await,
             Provider::OpenAiCompatible { endpoint, model, api_key_env } => {
                 let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build()?;
                 let url = format!("{}/chat/completions", endpoint.trim_end_matches('/'));
@@ -53,32 +42,88 @@ pub async fn invoke(provider: &Provider, prompt: &str, cwd: &Path, seconds: u64)
                 if reply.trim().is_empty() { bail!("MCP provider tool returned no text"); }
                 Ok(reply)
             }
-            Provider::Command { program, args } => command(program, args, prompt, cwd).await,
+            Provider::Command { program, args, account, model, effort } => {
+                let connector = cli::Connector::identify(program, args);
+                let mut args = match model {
+                    Some(model) => cli::model_args(connector, args, model)?,
+                    None => args.clone(),
+                };
+                args = cli::effort_args(connector, &args, effort.as_deref())?;
+                let folder = connector.and_then(|known| folder.map(|(path, edits)| (known, path, edits)));
+                if let Some((known, _, edits)) = folder {
+                    args = cli::access_args(known, &args, edits);
+                }
+                command(program, &args, account.as_deref(), prompt, cwd, folder.map(|(_, path, _)| path)).await
+            }
         }
     }).await.context("Agent timed out")?
 }
 
+/// A local model that thinks before answering can use up its whole allowance doing so and
+/// reply with nothing. It is then asked once more with thinking off.
+async fn ollama(endpoint: &str, model: &str, prompt: &str) -> Result<String> {
+    let mut body = json!({"model":model,"stream":false,"messages":[{"role":"user","content":prompt}]});
+    loop {
+        let reply = reqwest::Client::new()
+            .post(format!("{}/api/chat", endpoint.trim_end_matches('/')))
+            .json(&body)
+            .send().await.with_context(|| format!("Cannot reach Ollama at {endpoint}. Start Ollama on the Hive-Mind server, or change the endpoint in AI Providers"))?;
+        if reply.status() == reqwest::StatusCode::NOT_FOUND {
+            let detail = reply.json::<Value>().await.ok()
+                .and_then(|body| body["error"].as_str().map(str::to_owned));
+            match detail {
+                Some(detail) if detail.contains("model") && detail.contains("not found") => bail!("Ollama says: {detail}. On the Hive-Mind server run `ollama pull {model}`, or choose an installed model in Settings > AI Providers."),
+                detail => bail!("{endpoint} answered 404 Not Found{}. Check the Ollama endpoint in Settings > AI Providers.",
+                    detail.map(|text| format!(" ({text})")).unwrap_or_default()),
+            }
+        }
+        let response: Value = reply.error_for_status()?.json().await?;
+        let content = response["message"]["content"].as_str().context("Missing Ollama message content")?;
+        let thought = response["message"]["thinking"].as_str().is_some_and(|text| !text.is_empty());
+        if content.trim().is_empty() && thought && body["think"].is_null() {
+            body["think"] = json!(false);
+            continue;
+        }
+        return Ok(content.to_owned());
+    }
+}
+
 /// Runs an explicit user-owned adapter. Never invoke a shell or extract tokens.
-async fn command(program: &str, args: &[String], prompt: &str, cwd: &Path) -> Result<String> {
+/// `cwd` is the workspace, used to find the tool; `folder` is where it runs, if not there.
+async fn command(program: &str, args: &[String], account: Option<&str>, prompt: &str, cwd: &Path, folder: Option<&Path>) -> Result<String> {
     let connector = cli::Connector::identify(program, args);
-    let executable = cli::resolve(program, args, cwd)?;
+    let mut executable = cli::resolve(program, args, cwd)?;
+    if let Some(account) = account {
+        executable.use_account(connector, account)?;
+    }
     let uses_arg = args.iter().any(|arg| arg == "{prompt}");
     let args = args.iter().map(|arg| if arg == "{prompt}" { prompt } else { arg.as_str() });
     if uses_arg && cfg!(windows) && prompt.encode_utf16().count() > 24000 {
         bail!("Prompt too long for Windows command argument; use a stdin adapter or reduce context");
     }
-    let mut child = executable.command().args(args).current_dir(cwd)
+    let mut child = executable.command().args(args).current_dir(folder.unwrap_or(cwd))
+        // A variable set where the server started must not override the chosen effort.
+        .env_remove("CLAUDE_CODE_EFFORT_LEVEL")
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
         .kill_on_drop(true).spawn()
         .map_err(|error| cli::spawn_error(connector, program, &executable, error))?;
+    // Declared after the child so a cancelled run ends the whole tree while the child still exists.
+    let tree = cli::Tree::watch(&child);
     let input = child.stdin.take().context("Missing child stdin")?;
     let feed = async move {
         let mut input = input;
         if uses_arg { Ok(()) } else { input.write_all(prompt.as_bytes()).await }
     };
+    let mut stdout = child.stdout.take().context("Missing child stdout")?;
+    let mut stderr = child.stderr.take().context("Missing child stderr")?;
+    let (mut out, mut err) = (Vec::new(), Vec::new());
     // A CLI that exits early closes stdin; its exit status and output explain why.
-    let (written, output) = tokio::join!(feed, child.wait_with_output());
-    let output = output?;
+    let (written, status, read_out, read_err) = tokio::join!(
+        feed, child.wait(), stdout.read_to_end(&mut out), stderr.read_to_end(&mut err));
+    tree.finished();
+    read_out?;
+    read_err?;
+    let output = std::process::Output { status: status?, stdout: out, stderr: err };
     if !output.status.success() {
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -122,6 +167,20 @@ pub async fn models(provider:&Provider)->Result<Vec<String>>{
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_model_that_only_thought_is_asked_again_without_thinking() {
+        use axum::{routing::post, Json, Router};
+        let app = Router::new().route("/api/chat", post(|Json(body): Json<Value>| async move {
+            let content = if body["think"] == false { "answer" } else { "" };
+            Json(json!({"message": {"content": content, "thinking": "hmm"}}))
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let provider = Provider::Ollama { endpoint: format!("http://{}", listener.local_addr().unwrap()), model: "m".into() };
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        assert_eq!(invoke(&provider, "hello", Path::new("."), 30).await.unwrap(), "answer");
+        server.abort();
+    }
 
     #[tokio::test]
     async fn ollama_404_suggests_a_download_only_for_a_missing_model() {

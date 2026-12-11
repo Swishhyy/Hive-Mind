@@ -13,6 +13,7 @@ pub const MUTED: Color32 = Color32::from_rgb(168, 164, 157);
 pub const DANGER: Color32 = Color32::from_rgb(240, 120, 108);
 pub const SELECTED: Color32 = Color32::from_rgb(72, 54, 24);
 pub const OWN_MESSAGE: Color32 = Color32::from_rgb(63, 50, 29);
+pub const GOOD: Color32 = Color32::from_rgb(134, 205, 130);
 
 pub fn apply(ctx: &egui::Context) {
     ctx.set_theme(egui::Theme::Dark);
@@ -92,6 +93,70 @@ pub fn choice(ui: &mut egui::Ui, title: &str, detail: &str) -> egui::Response {
     ui.painter().text(rect.left_top() + vec2(18.0, 42.0), egui::Align2::LEFT_TOP, detail,
         FontId::proportional(13.0), MUTED);
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// A page or list title with its actions against the right edge.
+pub fn header(ui: &mut egui::Ui, title: &str, actions: impl FnOnce(&mut egui::Ui)) {
+    ui.horizontal(|ui| {
+        ui.heading(title);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), actions);
+    });
+}
+
+/// A full-width panel holding one item of a list.
+pub fn card(ui: &mut egui::Ui, contents: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::new().fill(FIELD).stroke(Stroke::new(1.0_f32, EDGE)).corner_radius(10).inner_margin(12)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            contents(ui);
+        });
+}
+
+/// One entry of a list as its own panel: a name, a line about it and an optional tag.
+/// `accent` marks entries of a special kind.
+pub fn list_row(ui: &mut egui::Ui, title: &str, detail: &str, tag: &str, accent: bool) -> egui::Response {
+    let height = if detail.is_empty() { 40.0 } else { 56.0 };
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
+    let enabled = ui.is_enabled();
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, title));
+    let lit = response.hovered() || response.has_focus();
+    ui.painter().rect(rect, 10.0, if lit { SURFACE } else { FIELD },
+        Stroke::new(1.0_f32, if lit { HONEY } else { EDGE }), egui::StrokeKind::Inside);
+    if accent {
+        let bar = egui::Rect::from_min_size(rect.left_top() + vec2(1.0, 9.0), vec2(3.0, height - 18.0));
+        ui.painter().rect_filled(bar, 2.0, HONEY);
+    }
+    let line = |ui: &egui::Ui, text: &str, size: f32, color: Color32, width: f32| {
+        let mut job = egui::text::LayoutJob::simple_singleline(text.replace('\n', " "), FontId::proportional(size), color);
+        job.wrap = egui::text::TextWrapping::truncate_at_width(width);
+        ui.fonts(|fonts| fonts.layout_job(job))
+    };
+    let tag = (!tag.is_empty()).then(|| line(ui, tag, 12.5, if accent { HONEY } else { MUTED }, rect.width() / 2.0));
+    let room = rect.width() - 28.0 - tag.as_ref().map_or(0.0, |text| text.size().x + 12.0);
+    let name = line(ui, title, 15.5, if accent { HONEY } else { TEXT }, room);
+    let left = rect.left() + 14.0;
+    let top = if detail.is_empty() { rect.center().y - name.size().y / 2.0 } else { rect.top() + 9.0 };
+    ui.painter().galley(pos2(left, top), name, TEXT);
+    if let Some(tag) = tag {
+        ui.painter().galley(pos2(rect.right() - 14.0 - tag.size().x, top + 1.0), tag, MUTED);
+    }
+    if !detail.is_empty() {
+        let about = line(ui, detail, 13.0, MUTED, rect.width() - 28.0);
+        ui.painter().galley(pos2(left, rect.top() + 32.0), about, MUTED);
+    }
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// A small heading that splits a list into kinds.
+pub fn group(ui: &mut egui::Ui, label: &str) {
+    ui.add_space(10.0);
+    ui.label(egui::RichText::new(label).small().strong().color(MUTED));
+}
+
+/// The label above a form field.
+pub fn field(ui: &mut egui::Ui, label: &str) {
+    ui.add_space(6.0);
+    ui.label(egui::RichText::new(label).strong());
 }
 
 /// The built-in fonts have no hexagon, so the mark is painted.

@@ -59,6 +59,27 @@ pub fn prompt(root: &Path, agent: &str, budget: usize) -> Result<String> {
     Ok(format!("Project instructions ({HEAD}):\n{project}\nAgent-specific instructions ({agent}):\n{specific}\n"))
 }
 
+const TEAM_START: &str = "<!-- hive-mind:team:start -->";
+const TEAM_END: &str = "<!-- hive-mind:team:end -->";
+
+/// Records the team settings where every agent reads them. Only the marked section changes;
+/// everything the user wrote stays as it is.
+pub fn set_team(root: &Path, summary: &str) -> Result<()> {
+    let root = root.canonicalize()?;
+    let current = head(&root)?;
+    let inside = summary.trim();
+    let next = match current.split_once(TEAM_START) {
+        Some((before, rest)) => {
+            let (_, after) = rest.split_once(TEAM_END).context("Missing end marker in hive-mind.md")?;
+            format!("{before}{TEAM_START}\n{inside}\n{TEAM_END}{after}")
+        }
+        None => format!("{}\n\n## Team\n\n{TEAM_START}\n{inside}\n{TEAM_END}\n", current.trim_end()),
+    };
+    if next == current { return Ok(()); }
+    if next.len() > MAX_BYTES { bail!("Project instruction file exceeds 128 KB"); }
+    Ok(replace_head(&root, &next)?)
+}
+
 pub fn import_agent(root: &Path, filename: &str, body: &str) -> Result<String> {
     let id = filename.strip_suffix(".md").filter(|id| valid_id(id))
         .context("Use a Markdown filename such as reviewer.md (letters, digits, hyphens, underscores)")?;
@@ -133,6 +154,19 @@ mod tests {
         assert!(!prompt(&root, "manager", 500).unwrap().contains("Check edge cases."));
         assert!(import_agent(&root, "reviewer.md", "Replace silently").is_err());
         assert!(import_agent(&root, "../outside.md", "Invalid").is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn team_settings_leave_the_users_text_alone() {
+        let root = std::env::temp_dir().join(format!("hive-team-md-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join(HEAD), "# Mine\nKeep me.\n").unwrap();
+        set_team(&root, "Head: a").unwrap();
+        set_team(&root, "Head: b").unwrap();
+        let body = head(&root).unwrap();
+        assert!(body.starts_with("# Mine\nKeep me.") && body.contains("Head: b") && !body.contains("Head: a"), "{body}");
+        assert_eq!(body.matches(TEAM_END).count(), 1, "{body}");
         fs::remove_dir_all(root).unwrap();
     }
 }
