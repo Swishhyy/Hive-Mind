@@ -1,8 +1,8 @@
-use crate::model::Provider;
+use crate::{cli, model::Provider};
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::{path::Path, process::Stdio, time::Duration};
-use tokio::{io::AsyncWriteExt, process::Command, time::timeout};
+use tokio::{io::AsyncWriteExt, time::timeout};
 
 pub async fn invoke(provider: &Provider, prompt: &str, cwd: &Path, seconds: u64) -> Result<String> {
     timeout(Duration::from_secs(seconds), async {
@@ -43,25 +43,51 @@ pub async fn invoke(provider: &Provider, prompt: &str, cwd: &Path, seconds: u64)
                 if reply.trim().is_empty() { bail!("MCP provider tool returned no text"); }
                 Ok(reply)
             }
-            Provider::Command { program, args } => {
-                // Explicit user-owned adapter only. Never invoke a shell or extract tokens.
-                let uses_arg=args.iter().any(|arg|arg=="{prompt}");
-                let args=args.iter().map(|arg|if arg=="{prompt}"{prompt}else{arg.as_str()});
-                if uses_arg && cfg!(windows) && prompt.encode_utf16().count()>24000 {bail!("Prompt too long for Windows command argument; use a stdin adapter or reduce context");}
-                let mut child = Command::new(program).args(args).current_dir(cwd)
-                    .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
-                    .kill_on_drop(true).spawn()?;
-                let mut stdin = child.stdin.take().context("Missing child stdin")?;
-                if !uses_arg {stdin.write_all(prompt.as_bytes()).await?;}
-                drop(stdin);
-                let output = child.wait_with_output().await?;
-                if !output.status.success() {
-                    bail!("Adapter exited {}: {}", output.status, crate::memory::truncate(&String::from_utf8_lossy(&output.stderr),2000));
-                }
-                Ok(String::from_utf8(output.stdout)?)
-            }
+            Provider::Command { program, args } => command(program, args, prompt, cwd).await,
         }
     }).await.context("Agent timed out")?
+}
+
+/// Runs an explicit user-owned adapter. Never invoke a shell or extract tokens.
+async fn command(program: &str, args: &[String], prompt: &str, cwd: &Path) -> Result<String> {
+    let connector = cli::Connector::identify(program, args);
+    let executable = cli::resolve(program, args, cwd)?;
+    let uses_arg = args.iter().any(|arg| arg == "{prompt}");
+    let args = args.iter().map(|arg| if arg == "{prompt}" { prompt } else { arg.as_str() });
+    if uses_arg && cfg!(windows) && prompt.encode_utf16().count() > 24000 {
+        bail!("Prompt too long for Windows command argument; use a stdin adapter or reduce context");
+    }
+    let mut child = executable.command().args(args).current_dir(cwd)
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+        .kill_on_drop(true).spawn()
+        .map_err(|error| cli::spawn_error(connector, program, &executable, error))?;
+    let input = child.stdin.take().context("Missing child stdin")?;
+    let feed = async move {
+        let mut input = input;
+        if uses_arg { Ok(()) } else { input.write_all(prompt.as_bytes()).await }
+    };
+    // A CLI that exits early closes stdin; its exit status and output explain why.
+    let (written, output) = tokio::join!(feed, child.wait_with_output());
+    let output = output?;
+    if !output.status.success() {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if let Some(connector) = connector {
+            if cli::signed_out(connector, &executable, cwd, &format!("{stdout}\n{stderr}")).await {
+                return Err(cli::signed_out_error(connector, &executable).into());
+            }
+        }
+        let name = connector.map(cli::Connector::name).unwrap_or("Adapter");
+        let detail = if stderr.trim().is_empty() { stdout } else { stderr };
+        bail!("{name} exited with {}: {}", output.status, last_chars(detail.trim(), 2000));
+    }
+    written?;
+    Ok(String::from_utf8(output.stdout)?)
+}
+
+/// CLIs print banners and progress first, so the reason for a failure is at the end.
+fn last_chars(text: &str, max: usize) -> String {
+    text.chars().skip(text.chars().count().saturating_sub(max)).collect()
 }
 
 pub async fn models(provider:&Provider)->Result<Vec<String>>{

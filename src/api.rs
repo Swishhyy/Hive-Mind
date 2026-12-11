@@ -1,6 +1,16 @@
 use anyhow::{bail,Context,Result};
 use serde_json::Value;
 
+/// An error reply from the Hive-Mind server, keeping the server's error code.
+#[derive(Debug)]
+pub struct Failure { pub code:Option<String>, pub message:String }
+impl std::fmt::Display for Failure {
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{
+        match &self.code{Some(code)=>write!(f,"{code}: {}",self.message),None=>f.write_str(&self.message)}
+    }
+}
+impl std::error::Error for Failure {}
+
 #[derive(Clone)]
 pub struct Client { endpoint:String, token:String, http:reqwest::Client }
 impl Client {
@@ -17,7 +27,11 @@ impl Client {
         let response=request.send().await.context("Cannot connect to Hive-Mind API")?;
         let status=response.status();
         let value:Value=response.json().await.context("Invalid server response")?;
-        if !status.is_success(){bail!("{}: {}",status,value);}
+        if !status.is_success(){
+            let code=value["code"].as_str().map(str::to_owned);
+            let message=value["error"].as_str().map(str::to_owned).unwrap_or_else(||format!("{status}: {value}"));
+            return Err(Failure{code,message}.into());
+        }
         Ok(value)
     }
 }

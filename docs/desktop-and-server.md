@@ -8,7 +8,7 @@ One Rust core powers three binaries:
 
 Rust is required to build from source. Linux desktop builds may need system windowing and graphics development packages. Desktop startup failures use HM-1001. Runtime failures are recorded in .hive/errors.log. On Linux a popup requires zenity/kdialog or the desktop app's own dialog; headless machines log to stderr.
 
-Error categories: HM-1001 startup/build, HM-1002 configuration, HM-1003 storage, HM-2001 provider, HM-2002 task, HM-3001 tool, HM-9001 panic.
+Error categories: HM-1001 startup/build, HM-1002 configuration, HM-1003 storage, HM-2001 provider, HM-2002 task, HM-2003 provider executable unavailable, HM-2004 provider sign-in required, HM-3001 tool, HM-9001 panic.
 
 ## API
 

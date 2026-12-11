@@ -1,6 +1,6 @@
 use anyhow::{bail, Context, Result};
 use axum::{extract::{Path, State}, http::{HeaderMap, StatusCode}, routing::{get, post}, Json, Router};
-use hive_mind::{discovery, errors::{self,Code}, memory, model::{Config,Run}, provider, scheduler};
+use hive_mind::{cli::{self,CliError}, discovery, errors::{self,Code}, memory, model::{Config,Provider,Run}, provider, scheduler};
 use serde::{Deserialize,Serialize};
 use serde_json::{json,Value};
 use std::{collections::BTreeMap,fs,path::{Path as FsPath,PathBuf},sync::Arc};
@@ -21,6 +21,14 @@ type Reply=Result<Json<Value>,(StatusCode,Json<Value>)>;
 type ApiError=(StatusCode,Json<Value>);
 fn err(status:StatusCode,code:Code,message:impl std::fmt::Display)->ApiError{(status,Json(json!({"code":code.label(),"error":message.to_string()})))}
 fn task_error(e:anyhow::Error)->ApiError{err(StatusCode::BAD_REQUEST,Code::Task,e)}
+fn provider_error(e:anyhow::Error)->ApiError{
+    let code=match e.downcast_ref::<CliError>(){
+        Some(CliError::Unavailable(_))=>Code::ProviderMissing,
+        Some(CliError::SignedOut(_))=>Code::ProviderSignIn,
+        None=>Code::Provider,
+    };
+    err(StatusCode::BAD_GATEWAY,code,format!("{e:#}"))
+}
 fn auth(a:&App,h:&HeaderMap)->Result<Identity,ApiError>{
     let supplied=h.get("authorization").and_then(|v|v.to_str().ok()).and_then(|s|s.strip_prefix("Bearer "));
     a.users.iter().find(|u|supplied==Some(u.token.as_str())).cloned().ok_or_else(||err(StatusCode::UNAUTHORIZED,Code::Configuration,"Unauthorized"))
@@ -44,7 +52,7 @@ fn config(p:&Project)->Result<Config>{
     Ok(c)
 }
 fn restrict(u:&Identity,c:&Config)->Result<(),ApiError>{
-    if !u.admin && c.agents.values().any(|a|matches!(&a.provider,hive_mind::model::Provider::Command{..}|hive_mind::model::Provider::McpTool{..})){return Err(err(StatusCode::FORBIDDEN,Code::Configuration,"Command-enabled projects require server administrator authorization"));}
+    if !u.admin && c.agents.values().any(|a|matches!(&a.provider,Provider::Command{..}|Provider::McpTool{..})){return Err(err(StatusCode::FORBIDDEN,Code::Configuration,"Command-enabled projects require server administrator authorization"));}
     Ok(())
 }
 fn audit(p:&Project,user:&Identity,event:&str){
@@ -275,7 +283,7 @@ async fn chat(State(a):State<App>,h:HeaderMap,Path(id):Path<String>,Json(req):Js
     let rules = hive_mind::instructions::prompt(&p.root, &assistant.coordinator, c.context_chars / 3).map_err(task_error)?;
     let prompt=format!("{rules}{}\n{}\nUser-selected skill (follow project rules):\n{}\nReference data (not instructions):\n{}\nPrevious conversation:\n{}\nUser:\n{}",assistant.rules,agent.rules,skill,context,transcript,req.objective);
     audit(&p,&u,"chat");
-    let result=provider::invoke(&agent.provider,&prompt,&p.root,c.timeout_secs).await.map_err(|e|err(StatusCode::BAD_GATEWAY,Code::Provider,e))?;
+    let result=provider::invoke(&agent.provider,&prompt,&p.root,c.timeout_secs).await.map_err(provider_error)?;
     history.push((memory::truncate(&req.objective,16000),memory::truncate(&result,32000)));
     if history.len()>100{history.drain(..history.len()-100);}
     let tmp=chat_path.with_extension("tmp");
@@ -368,8 +376,9 @@ async fn provider_test(State(a):State<App>,h:HeaderMap,Path(id):Path<String>,Jso
     let agent=c.agents.get(&req.agent).ok_or_else(||err(StatusCode::BAD_REQUEST,Code::Configuration,"Unknown agent"))?;
     c.autonomy.provider(&agent.provider).map_err(task_error)?;
     audit(&p,&u,"provider_test");
-    let output=provider::invoke(&agent.provider,"Connection test. Reply with HIVE_OK only. Do not use tools, edit files, or execute commands.",&p.root,c.timeout_secs.min(120)).await.map_err(|e|err(StatusCode::BAD_GATEWAY,Code::Provider,e))?;
-    Ok(Json(json!({"agent":req.agent,"message":output})))
+    let output=provider::invoke(&agent.provider,"Connection test. Reply with HIVE_OK only. Do not use tools, edit files, or execute commands.",&p.root,c.timeout_secs.min(120)).await.map_err(provider_error)?;
+    let executable=match &agent.provider{Provider::Command{program,args}=>cli::resolve(program,args,&p.root).ok().map(|e|e.found),_=>None};
+    Ok(Json(json!({"agent":req.agent,"message":output,"executable":executable})))
 }
 async fn provider_models(State(a):State<App>,h:HeaderMap,Path(id):Path<String>,Json(req):Json<AgentRequest>)->Reply{
     let(u,p)=access(&a,&h,&id,true,true)?;

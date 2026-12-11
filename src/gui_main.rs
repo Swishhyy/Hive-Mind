@@ -196,6 +196,11 @@ impl App{
                         }
                     }
                     "provider_config"|"config"=>{self.config=serde_json::to_string_pretty(&value).unwrap_or_default();self.draft=Some(value);},
+                    "provider_test"=>{
+                        let reply=value["message"].as_str().unwrap_or_default().trim();
+                        let found=value["executable"].as_str().map(|path|format!("Executable on server: {path}\n")).unwrap_or_default();
+                        self.output=format!("Connection OK.\n{found}Reply: {reply}");
+                    }
                     "provider_models"=>{self.provider_models=value["models"].as_array().into_iter().flatten().filter_map(|v|v.as_str().map(str::to_owned)).collect();self.output=serde_json::to_string_pretty(&value).unwrap_or_default();},
                     "provider_saved"=>{self.output="Provider saved. Test connection before using it.".into();self.start(ctx,"assistants",Method::GET,self.path("assistants"),None);},
                     "chat"=>{let text=value["message"].as_str().unwrap_or("").to_string();self.history.push(("Assistant".into(),text.clone()));self.output=text;self.start(ctx,"chat_list",Method::GET,self.path("chats"),None);},
@@ -206,7 +211,13 @@ impl App{
                     _=>{if let Some(id)=value["id"].as_str(){self.run=id.to_string();}self.output=value["message"].as_str().or_else(||value["notes"].as_str()).map(str::to_owned).unwrap_or_else(||serde_json::to_string_pretty(&value).unwrap_or_default());}
                 }
             }
-            Some(Ok(Err(e)))=>{self.pending=None;self.report(e);}
+            Some(Ok(Err(e)))=>{
+                self.pending=None;
+                match e.downcast_ref::<hive_mind::api::Failure>() {
+                    Some(failure) if failure.code.is_some() => self.error=Some(errors::log(&self.root,failure.to_string())),
+                    _ => self.report(e),
+                }
+            }
             Some(Err(mpsc::TryRecvError::Disconnected))=>{self.pending=None;self.report("Background worker failed");}
             _=>{}
         }
@@ -1011,7 +1022,10 @@ impl eframe::App for App{
                                         if !self.provider_models.is_empty(){egui::ComboBox::from_id_salt("available_models").selected_text(&self.provider_model).show_ui(ui,|ui|{for model in &self.provider_models{ui.selectable_value(&mut self.provider_model,model.clone(),model);}});}
                                         if self.provider_kind==1{ui.label("API key environment variable (not the key itself; restart server after setting it)");ui.text_edit_singleline(&mut self.provider_key);}
                                     }else{
-                                        ui.label("Optional executable path override");ui.text_edit_singleline(&mut self.provider_executable);
+                                        ui.label("Optional executable path override");
+                                        let found=["codex","claude","grok"][self.provider_kind-2];
+                                        ui.add(egui::TextEdit::singleline(&mut self.provider_executable).desired_width(420.0)
+                                            .hint_text(format!("Leave blank to find {found} on the server")));
                                         ui.label("Install and authenticate the official client on the server first. Use only a subscription or API access authorized for this integration. Command agents can use their native tools.");
                                     }
                                     ui.label("Role");ui.text_edit_singleline(&mut self.provider_role);
@@ -1038,8 +1052,8 @@ impl eframe::App for App{
                                         }
                                     }
                                     ui.separator();ui.label("Tests use the saved agent ID. Listing does not generate tokens; a connection test sends a real prompt and may consume usage.");
-                                    if ui.button("List available models").clicked(){self.start(ctx,"provider_models",Method::POST,self.path("providers/models"),Some(json!({"agent":self.provider_id})));}
-                                    if ui.button("Test AI connection").clicked(){self.start(ctx,"provider_test",Method::POST,self.path("providers/test"),Some(json!({"agent":self.provider_id})));}
+                                    if self.provider_kind<=1 && ui.button("List available models").clicked(){self.start(ctx,"provider_models",Method::POST,self.path("providers/models"),Some(json!({"agent":self.provider_id})));}
+                                    if ui.button("Test AI connection").clicked(){self.output.clear();self.start(ctx,"provider_test",Method::POST,self.path("providers/test"),Some(json!({"agent":self.provider_id})));}
                                 }
                             }
                             _=>{}
@@ -1060,7 +1074,19 @@ impl eframe::App for App{
             });
             self.chat_mcp=open;
         }
-        if let Some(e)=self.error.clone(){egui::Window::new("Hive-Mind error").collapsible(false).show(ctx,|ui|{ui.label(e);if ui.button("Dismiss").clicked(){self.error=None;}});}
+        if let Some(e)=self.error.clone(){
+            egui::Window::new("Hive-Mind error").collapsible(false).resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER,egui::Vec2::ZERO).show(ctx,|ui|{
+                    ui.set_width(520.0);
+                    egui::ScrollArea::vertical().max_height(360.0).show(ui,|ui|{
+                        ui.add(egui::Label::new(e.as_str()).wrap().selectable(true));
+                    });
+                    ui.horizontal(|ui|{
+                        if ui.button("Copy").clicked(){ctx.copy_text(e.clone());}
+                        if ui.button("Dismiss").clicked(){self.error=None;}
+                    });
+                });
+        }
     }
 }
 fn startup_update_enabled() -> bool {
