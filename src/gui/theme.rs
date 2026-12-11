@@ -17,6 +17,9 @@ pub const GOOD: Color32 = Color32::from_rgb(134, 205, 130);
 
 pub fn apply(ctx: &egui::Context) {
     ctx.set_theme(egui::Theme::Dark);
+    let mut fonts = egui::FontDefinitions::default();
+    egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
+    ctx.set_fonts(fonts);
     ctx.all_styles_mut(|style| {
         style.text_styles = [
             (TextStyle::Heading, FontId::proportional(22.0)),
@@ -65,6 +68,11 @@ pub fn primary(label: &str) -> egui::Button<'_> {
 
 /// A left-aligned, full-width sidebar row. Long labels are cut to fit.
 pub fn nav_item(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Response {
+    nav_icon(ui, "", label, selected)
+}
+
+/// A sidebar row with an icon in its own column, so the labels line up.
+pub fn nav_icon(ui: &mut egui::Ui, icon: &str, label: &str, selected: bool) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::click());
     let enabled = ui.is_enabled();
     response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, enabled, selected, label));
@@ -74,9 +82,14 @@ pub fn nav_item(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Respons
     let color = if selected { HONEY } else { TEXT };
     let mut job = egui::text::LayoutJob::simple_singleline(
         label.replace('\n', " "), TextStyle::Button.resolve(ui.style()), color);
-    job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width() - 20.0);
+    let start = if icon.is_empty() { 10.0 } else { 36.0 };
+    job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width() - start - 10.0);
     let text = ui.fonts(|fonts| fonts.layout_job(job));
-    ui.painter().galley(pos2(rect.left() + 10.0, rect.center().y - text.size().y / 2.0), text, color);
+    ui.painter().galley(pos2(rect.left() + start, rect.center().y - text.size().y / 2.0), text, color);
+    if !icon.is_empty() {
+        ui.painter().text(pos2(rect.left() + 19.0, rect.center().y), egui::Align2::CENTER_CENTER, icon,
+            FontId::proportional(17.0), if selected { HONEY } else { MUTED });
+    }
     response
 }
 
@@ -145,6 +158,29 @@ pub fn list_row(ui: &mut egui::Ui, title: &str, detail: &str, tag: &str, accent:
         ui.painter().galley(pos2(left, rect.top() + 32.0), about, MUTED);
     }
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// A switch between two named choices. `right` is true when the one on the right is chosen.
+/// Returns true if it was changed.
+pub fn either(ui: &mut egui::Ui, left: &str, right_label: &str, right: &mut bool) -> bool {
+    let before = *right;
+    ui.horizontal(|ui| {
+        let name = |ui: &mut egui::Ui, text: &str, on: bool| {
+            let color = if on { HONEY } else { MUTED };
+            ui.add(egui::Label::new(egui::RichText::new(text).color(color).strong()).sense(Sense::click())).clicked()
+        };
+        if name(ui, left, !*right) { *right = false; }
+        let (rect, response) = ui.allocate_exact_size(vec2(46.0, 24.0), Sense::click());
+        response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, *right, right_label));
+        if response.clicked() { *right = !*right; }
+        let along = ui.ctx().animate_bool(response.id, *right);
+        let lit = response.hovered() || response.has_focus();
+        ui.painter().rect(rect, 12.0, SURFACE, Stroke::new(1.0_f32, if lit { HONEY } else { EDGE }), egui::StrokeKind::Inside);
+        let center = pos2(egui::lerp((rect.left() + 12.0)..=(rect.right() - 12.0), along), rect.center().y);
+        ui.painter().circle_filled(center, 8.0, HONEY);
+        if name(ui, right_label, *right) { *right = true; }
+    });
+    before != *right
 }
 
 /// A small heading that splits a list into kinds.

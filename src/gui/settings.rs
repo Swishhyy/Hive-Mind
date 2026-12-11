@@ -221,6 +221,26 @@ impl App {
         }
     }
 
+    pub(super) fn accessibility_page(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Accessibility");
+        card(ui, |ui| {
+            ui.strong("On quit");
+            if cfg!(windows) {
+                let mut close = !self.close_to_tray;
+                if either(ui, "Minimize to tray", "Fully close", &mut close) {
+                    self.set_close_to_tray(!close);
+                }
+                ui.label(egui::RichText::new(if close {
+                    "Closing the window ends Hive Mind, after active work finishes."
+                } else {
+                    "Closing the window keeps Hive Mind running beside the clock. Right-click its icon to quit."
+                }).color(MUTED).small());
+            } else {
+                ui.label(egui::RichText::new("Closing the window ends Hive Mind. The tray option is on Windows only for now.").color(MUTED));
+            }
+        });
+    }
+
     pub(super) fn advanced_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.heading("Advanced");
         #[cfg(windows)]

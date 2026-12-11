@@ -4,10 +4,13 @@ use super::chat::{chat_key, Chat};
 use super::theme::*;
 use super::{App, Page};
 use eframe::egui;
+use egui_phosphor::regular as icons;
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeMap;
+
+const ISSUES: &str = "https://github.com/Swishhyy/Hive-Mind/issues";
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(super) struct Section {
@@ -93,7 +96,7 @@ impl App {
     }
 
     fn settings_menu(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        if nav_item(ui, "‹  Back to chat", false).clicked() {
+        if nav_icon(ui, icons::ARROW_LEFT, "Back to chat", false).clicked() {
             self.open_page(ctx, Page::Chat);
             return;
         }
@@ -101,11 +104,12 @@ impl App {
         egui::ScrollArea::vertical().show(ui, |ui| {
             for (group, pages) in [
                 ("AI", &[Page::Providers, Page::Team, Page::Roles, Page::Skills, Page::Connectors, Page::Tools][..]),
-                ("Workspace", &[Page::Git, Page::Instructions, Page::Memory, Page::Connection, Page::Advanced][..]),
+                ("Workspace", &[Page::Git, Page::Instructions, Page::Memory, Page::Connection][..]),
+                ("App", &[Page::Accessibility, Page::Advanced][..]),
             ] {
                 ui.label(egui::RichText::new(group).color(MUTED).small());
                 for &page in pages {
-                    if nav_item(ui, page.title(), self.page == page).clicked() {
+                    if nav_icon(ui, page.icon(), page.title(), self.page == page).clicked() {
                         self.open_page(ctx, page);
                     }
                 }
@@ -130,13 +134,16 @@ impl App {
                         if before != self.project { self.open_project(ctx); }
                     });
                 }
-                if nav_item(ui, "Settings", false).clicked() {
+                if nav_icon(ui, icons::BUG, "Report a bug", false).on_hover_text("Opens the project's issues on GitHub").clicked() {
+                    ctx.open_url(egui::OpenUrl::new_tab(ISSUES));
+                }
+                if nav_icon(ui, icons::GEAR, "Settings", false).clicked() {
                     let page = if self.project.is_empty() { Page::Connection } else { Page::Providers };
                     self.open_page(ctx, page);
                 }
             });
         let mut action = None;
-        if ui.add_enabled(!self.project.is_empty(), primary("+  New chat")
+        if ui.add_enabled(!self.project.is_empty(), primary(&format!("{}  New chat", icons::PLUS))
             .min_size(egui::vec2(ui.available_width(), 36.0))).clicked()
         {
             action = Some(Do::NewChat(None));

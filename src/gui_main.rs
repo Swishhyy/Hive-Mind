@@ -20,7 +20,11 @@ mod settings;
 mod sidebar;
 #[path = "gui/theme.rs"]
 mod theme;
+#[cfg(windows)]
+#[path = "gui/tray.rs"]
+mod tray;
 use eframe::egui;
+use egui_phosphor::regular as icons;
 use hive_mind::{api::Client, errors::{self, Code}};
 use reqwest::Method;
 use serde_json::Value;
@@ -47,6 +51,7 @@ enum Page {
     Instructions,
     Memory,
     Connection,
+    Accessibility,
     Advanced,
 }
 
@@ -64,7 +69,26 @@ impl Page {
             Page::Instructions => "Project instructions",
             Page::Memory => "Memory",
             Page::Connection => "Connection",
+            Page::Accessibility => "Accessibility",
             Page::Advanced => "Advanced",
+        }
+    }
+
+    fn icon(self) -> &'static str {
+        match self {
+            Page::Chat => icons::CHAT_CIRCLE,
+            Page::Providers => icons::ROBOT,
+            Page::Team => icons::USERS_THREE,
+            Page::Roles => icons::IDENTIFICATION_BADGE,
+            Page::Skills => icons::LIGHTNING,
+            Page::Connectors => icons::PLUGS,
+            Page::Git => icons::GIT_BRANCH,
+            Page::Tools => icons::PUZZLE_PIECE,
+            Page::Instructions => icons::FILE_TEXT,
+            Page::Memory => icons::BRAIN,
+            Page::Connection => icons::GLOBE,
+            Page::Accessibility => icons::PERSON,
+            Page::Advanced => icons::SLIDERS_HORIZONTAL,
         }
     }
 }
@@ -137,6 +161,12 @@ struct App {
     mcp_args: String,
     mcp_approved: bool,
     output: String,
+    /// Closing the window keeps the app running beside the clock.
+    close_to_tray: bool,
+    #[cfg(windows)]
+    window: Option<isize>,
+    #[cfg(windows)]
+    tray: Option<tray_icon::TrayIcon>,
     #[cfg(windows)]
     update_pending: Option<Receiver<Result<UpdateEvent>>>,
     #[cfg(windows)]
@@ -154,7 +184,7 @@ struct App {
 
 impl App {
     fn new(client_only: bool) -> Self {
-        Self {
+        let mut app = Self {
             client_only,
             first_frame: true,
             root: std::env::current_dir().unwrap_or_else(|_| ".".into()),
@@ -165,6 +195,51 @@ impl App {
             #[cfg(windows)]
             startup_update: startup_update_enabled(),
             ..Self::default()
+        };
+        app.close_to_tray = app.preferences()["close_to_tray"] == true;
+        app
+    }
+
+    /// Choices about the app on this computer, apart from the project settings.
+    fn preferences(&self) -> Value {
+        std::fs::read(self.root.join(".hive/desktop.json")).ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
+    }
+
+    fn set_close_to_tray(&mut self, on: bool) {
+        self.close_to_tray = on;
+        let mut preferences = self.preferences();
+        if !preferences.is_object() { preferences = serde_json::json!({}); }
+        preferences["close_to_tray"] = serde_json::json!(on);
+        let folder = self.root.join(".hive");
+        let saved = std::fs::create_dir_all(&folder)
+            .and_then(|_| std::fs::write(folder.join("desktop.json"), preferences.to_string()));
+        if let Err(error) = saved { self.report(error); }
+    }
+
+    /// Keeps the tray icon in step with the setting, and turns closing into hiding.
+    #[cfg(windows)]
+    fn tray_frame(&mut self, ctx: &egui::Context) {
+        let Some(window) = self.window else { return };
+        if tray::quit_asked() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        if !self.close_to_tray {
+            self.tray = None;
+        } else if self.tray.is_none() {
+            match tray::icon(honeycomb_icon()) {
+                Ok(icon) => self.tray = Some(icon),
+                // Without an icon there would be no way back, so closing closes.
+                Err(error) => {
+                    self.set_close_to_tray(false);
+                    self.report(format!("Cannot add the tray icon: {error}"));
+                }
+            }
+        }
+        if self.tray.is_some() && ctx.input(|input| input.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            tray::hide(window);
         }
     }
 
@@ -719,7 +794,7 @@ impl App {
                 }
                 egui::ScrollArea::vertical().id_salt(self.page.title()).auto_shrink([false, false]).show(ui, |ui| {
                     ui.set_max_width(ui.available_width().min(720.0));
-                    if self.page != Page::Connection && self.project.is_empty() {
+                    if !matches!(self.page, Page::Connection | Page::Accessibility) && self.project.is_empty() {
                         ui.label("Connect a workspace first.");
                         return;
                     }
@@ -735,6 +810,7 @@ impl App {
                         Page::Instructions => self.instructions_page(ui, ctx),
                         Page::Memory => self.memory_page(ui, ctx),
                         Page::Connection => self.connection_page(ui, ctx),
+                        Page::Accessibility => self.accessibility_page(ui),
                         Page::Advanced => self.advanced_page(ui, ctx),
                     }
                 });
@@ -758,6 +834,8 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        #[cfg(windows)]
+        self.tray_frame(ctx);
         if self.startup_screen(ctx) {
             return;
         }
@@ -883,6 +961,18 @@ mod tests {
     }
 
     #[test]
+    fn closing_fully_is_the_default_and_the_choice_is_remembered() {
+        let root = std::env::temp_dir().join(format!("hive-prefs-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut app = App::new(true);
+        app.root = root.clone();
+        assert!(app.preferences()["close_to_tray"] != true);
+        app.set_close_to_tray(true);
+        assert!(app.preferences()["close_to_tray"] == true && app.error.is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn the_desktop_keeps_its_data_in_the_users_own_folder() {
         let home = std::env::temp_dir().join(format!("hive-home-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(home.join("project")).unwrap();
@@ -919,6 +1009,11 @@ fn main() {
         }
     }
     let client_only = std::env::args().any(|arg| arg == "--client");
+    // Starting it again brings back the window that is already open, or hidden in the tray.
+    #[cfg(windows)]
+    if !tray::claim(&std::env::current_dir().unwrap_or_else(|_| ".".into()), client_only) {
+        return;
+    }
     let compact = startup_update_enabled();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -929,7 +1024,17 @@ fn main() {
     };
     if let Err(error) = eframe::run_native("Hive Mind", options, Box::new(move |cc| {
         theme::apply(&cc.egui_ctx);
-        Ok(Box::new(App::new(client_only)))
+        #[allow(unused_mut)]
+        let mut app = App::new(client_only);
+        #[cfg(windows)]
+        {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            if let Ok(RawWindowHandle::Win32(handle)) = cc.window_handle().map(|handle| handle.as_raw()) {
+                app.window = Some(handle.hwnd.get());
+                tray::connect(handle.hwnd.get(), cc.egui_ctx.clone());
+            }
+        }
+        Ok(Box::new(app))
     })) {
         let report = errors::record(std::path::Path::new("."), Code::Startup, &error.to_string());
         errors::popup(&report);
