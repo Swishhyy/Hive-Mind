@@ -450,14 +450,20 @@ async fn detect(State(a):State<App>,h:HeaderMap,Path(id):Path<String>)->Reply{
     let codex:Vec<Value>=listed.into_iter().map(|(id,name)|json!({"id":id,"name":name})).collect();
     Ok(Json(json!({"tools":tools,"ollama_models":models,"codex_models":codex})))
 }
-/// Usage of the accounts behind the Codex AIs. Claude Code and Grok do not report theirs.
+/// Usage of the accounts behind the AIs. Codex is asked now; Claude Code reports its own with
+/// each reply, so the latest is shown. Grok does not report it.
 async fn usage(State(a):State<App>,h:HeaderMap,Path(id):Path<String>)->Reply{
     let p=operator(&a,&h,&id).await?;
     let c=config(&p).map_err(task_error)?;
     let mut accounts:BTreeMap<Option<String>,Value>=BTreeMap::new();
     let mut used=serde_json::Map::new();
+    let claude=cli::claude_usage(&p.root);
     for (name,agent) in &c.agents{
         let Provider::Command{program,args,account,..}=&agent.provider else{continue;};
+        if cli::Connector::identify(program,args)==Some(cli::Connector::Claude){
+            if let Some(seen)=claude.get(account.as_deref().unwrap_or_default()){used.insert(name.clone(),seen.clone());}
+            continue;
+        }
         if cli::Connector::identify(program,args)!=Some(cli::Connector::Codex)||c.autonomy.provider(&agent.provider).is_err(){continue;}
         if !accounts.contains_key(account){
             let mut windows=None;
@@ -526,25 +532,7 @@ async fn provider_test(State(a):State<App>,h:HeaderMap,Path(id):Path<String>,Jso
     let agent=c.agents.get(&req.agent).ok_or_else(||err(StatusCode::BAD_REQUEST,Code::Configuration,"Unknown agent"))?;
     c.autonomy.provider(&agent.provider).map_err(task_error)?;
     audit(&p,&u,"provider_test");
-    // Claude Code's JSON reply names the model that actually ran.
-    let mut tested=agent.provider.clone();
-    let claude=matches!(&tested,Provider::Command{program,args,..} if cli::Connector::identify(program,args)==Some(cli::Connector::Claude));
-    if claude{if let Provider::Command{args,..}=&mut tested{args.extend(["--output-format".into(),"json".into()]);}}
-    let output=provider::invoke(&tested,"Connection test. Reply with HIVE_OK only. Do not use tools, edit files, or execute commands.",&p.root,c.timeout_secs.min(120)).await.map_err(provider_error)?;
-    let (output,ran)=match serde_json::from_str::<Value>(&output){
-        Ok(reply) if claude && reply["result"].is_string()=>{
-            let text=reply["result"].as_str().unwrap_or_default().to_owned();
-            if reply["is_error"]==true{return Err(err(StatusCode::BAD_GATEWAY,Code::Provider,text));}
-            // Claude Code may also use a small helper model, so prefer the family that was asked for.
-            let asked=asked_model(&agent.provider);
-            let family=["fable","opus","sonnet","haiku"].into_iter().find(|family|asked.contains(family));
-            let ran=reply["modelUsage"].as_object().and_then(|used|used.iter()
-                .max_by_key(|(name,spent)|(family.is_some_and(|f|name.contains(f)),spent["outputTokens"].as_u64().unwrap_or(0)))
-                .map(|(name,_)|name.clone()));
-            (text,ran)
-        }
-        _=>(output,None),
-    };
+    let (output,ran)=provider::invoke_naming_model(&agent.provider,"Connection test. Reply with HIVE_OK only. Do not use tools, edit files, or execute commands.",&p.root,c.timeout_secs.min(120)).await.map_err(provider_error)?;
     if let Some(ran)=&ran{
         let mut all=ran_models(&p.root);
         all.insert(req.agent.clone(),Ran{asked:asked_model(&agent.provider),ran:ran.clone()});

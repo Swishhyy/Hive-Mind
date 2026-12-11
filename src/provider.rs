@@ -8,11 +8,42 @@ pub async fn invoke(provider: &Provider, prompt: &str, cwd: &Path, seconds: u64)
     invoke_in(provider, prompt, cwd, seconds, None).await
 }
 
+/// Like `invoke`, also saying which model ran, when the tool reports it.
+pub async fn invoke_naming_model(provider: &Provider, prompt: &str, cwd: &Path, seconds: u64) -> Result<(String, Option<String>)> {
+    run(provider, prompt, cwd, seconds, None).await
+}
+
 /// Like `invoke`, with the user's folder and whether it may be changed. Only Codex CLI,
 /// Claude Code and Grok Build run there, because only their permissions are known.
 pub async fn invoke_in(provider: &Provider, prompt: &str, cwd: &Path, seconds: u64, folder: Option<(&Path, bool)>) -> Result<String> {
+    Ok(run(provider, prompt, cwd, seconds, folder).await?.0)
+}
+
+async fn run(provider: &Provider, prompt: &str, cwd: &Path, seconds: u64, folder: Option<(&Path, bool)>) -> Result<(String, Option<String>)> {
     timeout(Duration::from_secs(seconds), async {
-        match provider {
+        if let Provider::Command { program, args, account, model, effort } = provider {
+            let connector = cli::Connector::identify(program, args);
+            let mut args = match model {
+                Some(model) => cli::model_args(connector, args, model)?,
+                None => args.clone(),
+            };
+            args = cli::effort_args(connector, &args, effort.as_deref())?;
+            let folder = connector.and_then(|known| folder.map(|(path, edits)| (known, path, edits)));
+            if let Some((known, _, edits)) = folder {
+                args = cli::access_args(known, &args, edits);
+            }
+            // Claude Code's streamed form also reports the model and the account's usage.
+            let streamed = connector == Some(cli::Connector::Claude);
+            if streamed {
+                args = ["--output-format", "stream-json", "--verbose"].map(String::from).into_iter()
+                    .chain(cli::without_output_format(&args)).collect();
+            }
+            let folder = folder.map(|(_, path, _)| path);
+            let result = command(program, &args, account.as_deref(), prompt, cwd, folder).await;
+            if !streamed { return Ok((result?, None)); }
+            return claude_result(result, cwd, account.as_deref(), model.as_deref().unwrap_or_default());
+        }
+        let text: Result<String> = match provider {
             Provider::Ollama { endpoint, model } => ollama(endpoint, model, prompt).await,
             Provider::OpenAiCompatible { endpoint, model, api_key_env } => {
                 let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build()?;
@@ -42,21 +73,35 @@ pub async fn invoke_in(provider: &Provider, prompt: &str, cwd: &Path, seconds: u
                 if reply.trim().is_empty() { bail!("MCP provider tool returned no text"); }
                 Ok(reply)
             }
-            Provider::Command { program, args, account, model, effort } => {
-                let connector = cli::Connector::identify(program, args);
-                let mut args = match model {
-                    Some(model) => cli::model_args(connector, args, model)?,
-                    None => args.clone(),
-                };
-                args = cli::effort_args(connector, &args, effort.as_deref())?;
-                let folder = connector.and_then(|known| folder.map(|(path, edits)| (known, path, edits)));
-                if let Some((known, _, edits)) = folder {
-                    args = cli::access_args(known, &args, edits);
+            Provider::Command { .. } => unreachable!("handled above"),
+        };
+        Ok((text?, None))
+    }).await.context("Agent timed out")?
+}
+
+/// Turns Claude Code's stream into its answer, keeping the usage that came with it.
+fn claude_result(result: Result<String>, root: &Path, account: Option<&str>, asked: &str) -> Result<(String, Option<String>)> {
+    match result {
+        Ok(output) => match cli::read_claude_stream(&output, asked) {
+            Some(reply) => {
+                cli::record_claude_usage(root, account, &reply.windows);
+                if reply.failed { bail!("Claude Code: {}", last_chars(&reply.text, 2000)); }
+                Ok((reply.text, reply.model))
+            }
+            None => Ok((output, None)),
+        },
+        // A failed run, such as a limit being reached, explains itself inside the stream.
+        Err(error) => {
+            let text = error.to_string();
+            match text.find('{').and_then(|at| cli::read_claude_stream(&text[at..], asked)) {
+                Some(reply) if error.downcast_ref::<cli::CliError>().is_none() => {
+                    cli::record_claude_usage(root, account, &reply.windows);
+                    bail!("Claude Code: {}", last_chars(&reply.text, 2000))
                 }
-                command(program, &args, account.as_deref(), prompt, cwd, folder.map(|(_, path, _)| path)).await
+                _ => Err(error),
             }
         }
-    }).await.context("Agent timed out")?
+    }
 }
 
 /// A local model that thinks before answering can use up its whole allowance doing so and
@@ -133,7 +178,10 @@ async fn command(program: &str, args: &[String], account: Option<&str>, prompt: 
             }
         }
         let name = connector.map(cli::Connector::name).unwrap_or("Adapter");
-        let detail = if stderr.trim().is_empty() { stdout } else { stderr };
+        let detail = if stderr.trim().is_empty() { stdout.clone() } else { stderr };
+        if let Some(line) = stdout.lines().rev().find(|line| line.starts_with("{\"type\":\"result\"")) {
+            bail!("{name} exited with {}: {line}", output.status);
+        }
         bail!("{name} exited with {}: {}", output.status, last_chars(detail.trim(), 2000));
     }
     written?;

@@ -162,10 +162,30 @@ fn running(pid: &str) -> bool {
 }
 
 #[tokio::test]
+async fn claude_replies_bring_their_usage_with_them() {
+    let folder = Folder::new();
+    fs::create_dir(folder.0.join(".hive")).unwrap();
+    fs::write(folder.0.join("stream.jsonl"), concat!(
+        r#"{"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":{"five_hour":{"utilization":0.5,"resetsAt":9}}}}"#, "\n",
+        r#"{"type":"result","is_error":false,"result":"hello back"}"#, "\n")).unwrap();
+    let program = folder.write("claude.cmd", &["@echo off", "type \"%~dp0stream.jsonl\""]);
+    let reply = folder.invoke(program, &["-p"], "hi").await.unwrap();
+    assert_eq!(reply, "hello back");
+    let usage = hive_mind::cli::claude_usage(&folder.0);
+    assert_eq!(usage[""]["windows"][0]["used_percent"], 50.0);
+
+    fs::write(folder.0.join("stream.jsonl"),
+        r#"{"type":"result","is_error":true,"result":"You have hit your limit"}"#).unwrap();
+    let program = folder.write("claude.cmd", &["@echo off", "if \"%~1\"==\"auth\" exit /b 0", "type \"%~dp0stream.jsonl\"", "exit /b 1"]);
+    let error = folder.invoke(program, &["-p"], "hi").await.unwrap_err().to_string();
+    assert_eq!(error, "Claude Code: You have hit your limit");
+}
+
+#[tokio::test]
 async fn the_chosen_model_reaches_the_tool() {
     let folder = Folder::new();
     for (file, args, expected) in [
-        ("claude.cmd", &["-p"][..], "-p --model opus --effort medium"),
+        ("claude.cmd", &["-p"][..], "--output-format stream-json --verbose -p --model opus --effort medium"),
         ("codex.cmd", CODEX, "exec -c model_reasoning_effort=medium -m opus --skip-git-repo-check -"),
     ] {
         let program = folder.write(file, &["@echo off", "echo %*"]);

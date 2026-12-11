@@ -531,8 +531,9 @@ impl App {
                 let found = value["executable"].as_str().map(|path| format!("\n{path}")).unwrap_or_default();
                 let ran = value["model"].as_str().map(|model| format!(" Running {model}.")).unwrap_or_default();
                 self.tests.insert(agent, providers::Test::Passed(format!("Connected.{ran}{found}")));
-                // The card can now name the version.
+                // The card can now name the version, and Claude's usage came with the reply.
                 self.refresh_workspace(ctx);
+                self.get(ctx, "usage", "usage");
             }
             "saved" => self.notice = "Saved.".into(),
             _ => self.output = serde_json::to_string_pretty(&value).unwrap_or_default(),

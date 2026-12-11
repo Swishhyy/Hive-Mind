@@ -378,7 +378,7 @@ fn default_endpoint(kind: Kind) -> &'static str {
     match kind { Kind::Ollama => "http://127.0.0.1:11434", Kind::Api => "https://api.openai.com/v1", _ => "" }
 }
 
-/// "5-hour 12% used, resets in 1h 20m"
+/// "5-hour 12% used, resets in 1h 20m". A window that has reset since it was reported says so.
 fn window_text(window: &Value, now: u64) -> (String, f64) {
     let used = window["used_percent"].as_f64().unwrap_or(0.0);
     let label = match window["window_minutes"].as_u64().unwrap_or(0) {
@@ -386,7 +386,11 @@ fn window_text(window: &Value, now: u64) -> (String, f64) {
         minutes if minutes % 1440 == 0 => format!("{}-day", minutes / 1440),
         minutes => format!("{}-hour", minutes / 60),
     };
-    let left = window["resets_at"].as_u64().unwrap_or(0).saturating_sub(now) / 60;
+    let resets = window["resets_at"].as_u64().unwrap_or(0);
+    if resets != 0 && resets <= now {
+        return (format!("{label} has reset since last checked"), 0.0);
+    }
+    let left = resets.saturating_sub(now) / 60;
     let when = match left {
         0 => String::new(),
         m if m >= 1440 => format!(", resets in {}d {}h", m / 1440, m % 1440 / 60),
@@ -467,34 +471,35 @@ impl App {
         self.roles.iter().find(|r| r["id"] == id).and_then(|r| r["title"].as_str()).unwrap_or(id)
     }
 
-    /// The usage line of a card. Only Codex reports its numbers to other programs.
+    /// The usage line of a card. Codex is asked for it; Claude Code sends it with each reply.
     fn usage_line(&self, ui: &mut egui::Ui, name: &str, kind: Kind) {
-        match kind {
-            Kind::Codex => {
-                let Some(windows) = self.usage.get(name).and_then(Value::as_array) else {
-                    let text = if self.usage.is_null() { "Usage: checking…" } else { "Usage: not available right now" };
-                    ui.label(egui::RichText::new(text).color(MUTED).small());
-                    return;
-                };
-                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_secs());
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(egui::RichText::new("Usage:").color(MUTED).small());
-                    for window in windows {
-                        let (text, used) = window_text(window, now);
-                        let color = if used >= 95.0 { DANGER } else if used >= 80.0 { HONEY } else { TEXT };
-                        ui.label(egui::RichText::new(text).color(color).small());
-                        ui.add_space(10.0);
-                    }
-                });
+        if !matches!(kind, Kind::Codex | Kind::Claude) { return; }
+        let reported = self.usage.get(name);
+        let windows = reported.and_then(|value| value.as_array().or_else(|| value["windows"].as_array()));
+        let Some(windows) = windows else {
+            let text = match (self.usage.is_null(), kind) {
+                (true, _) => "Usage: checking…",
+                (false, Kind::Claude) => "Usage: shows after Claude answers here. Press Test to check now.",
+                (false, _) => "Usage: not available right now",
+            };
+            ui.label(egui::RichText::new(text).color(MUTED).small());
+            return;
+        };
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_secs());
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new("Usage:").color(MUTED).small());
+            for window in windows {
+                let (text, used) = window_text(window, now);
+                let color = if used >= 95.0 { DANGER } else if used >= 80.0 { HONEY } else { TEXT };
+                ui.label(egui::RichText::new(text).color(color).small());
+                ui.add_space(10.0);
             }
-            Kind::Claude => {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(egui::RichText::new("Usage: Claude Code does not report it to other apps.").color(MUTED).small());
-                    ui.hyperlink_to(egui::RichText::new("See it on claude.ai").small(), "https://claude.ai/settings/usage");
-                });
+            if let Some(at) = reported.and_then(|value| value["at"].as_u64()) {
+                let minutes = now.saturating_sub(at) / 60;
+                let age = match minutes { 0 => "just now".to_owned(), m if m < 60 => format!("{m}m ago"), m => format!("{}h ago", m / 60) };
+                ui.label(egui::RichText::new(format!("(as of {age})")).color(MUTED).small());
             }
-            _ => {}
-        }
+        });
     }
 
     pub(super) fn providers_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {

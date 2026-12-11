@@ -168,6 +168,11 @@ fn without(args: &[String], flags: &[&str], switches: &[&str]) -> Vec<String> {
     kept
 }
 
+/// The arguments without any output format a saved adapter asked for.
+pub fn without_output_format(args: &[String]) -> Vec<String> {
+    without(args, &["--output-format"], &["--verbose"])
+}
+
 /// Codex takes options after `exec`; other tools take them at the end.
 fn add_options(connector: Connector, args: &mut Vec<String>, options: &[&str]) {
     let at = match connector {
@@ -272,6 +277,67 @@ fn windows(reply: &serde_json::Value) -> Vec<Window> {
             resets_at: window["resetsAt"].as_u64().unwrap_or(0),
         })
     }).collect()
+}
+
+/// What Claude Code's streamed output says: the reply, the model that ran and the account's
+/// usage windows, which it reports with each answer.
+#[derive(Debug, Default, PartialEq)]
+pub struct ClaudeReply {
+    pub text: String,
+    pub failed: bool,
+    pub model: Option<String>,
+    pub windows: Vec<Window>,
+}
+
+/// None if the output is not Claude Code's stream, such as from a wrapper that prints text.
+pub fn read_claude_stream(output: &str, asked: &str) -> Option<ClaudeReply> {
+    let mut reply = ClaudeReply::default();
+    let mut finished = false;
+    for event in output.lines().filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok()) {
+        match event["type"].as_str() {
+            Some("rate_limit_event") => {
+                let windows = &event["rate_limit_info"]["unifiedWindows"];
+                reply.windows = [("five_hour", 300), ("seven_day", 10080)].iter().filter_map(|(name, minutes)| {
+                    let window = &windows[*name];
+                    Some(Window {
+                        used_percent: window["utilization"].as_f64()? * 100.0,
+                        window_minutes: *minutes,
+                        resets_at: window["resetsAt"].as_u64().unwrap_or(0),
+                    })
+                }).collect();
+            }
+            Some("result") => {
+                finished = true;
+                reply.text = event["result"].as_str().unwrap_or_default().to_owned();
+                reply.failed = event["is_error"] == true;
+                // Claude Code may also use a small helper model, so prefer the family asked for.
+                let family = ["fable", "opus", "sonnet", "haiku"].into_iter().find(|family| asked.contains(family));
+                reply.model = event["modelUsage"].as_object().and_then(|used| used.iter()
+                    .max_by_key(|(name, spent)| (family.is_some_and(|f| name.contains(f)), spent["outputTokens"].as_u64().unwrap_or(0)))
+                    .map(|(name, _)| name.clone()));
+            }
+            _ => {}
+        }
+    }
+    finished.then_some(reply)
+}
+
+/// Where the latest usage Claude Code reported is kept, by account ("" for the usual one).
+const CLAUDE_USAGE: &str = ".hive/claude-usage.json";
+
+pub fn claude_usage(root: &Path) -> serde_json::Map<String, serde_json::Value> {
+    std::fs::read(root.join(CLAUDE_USAGE)).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
+}
+
+/// Notes the usage that came with a reply. Only percentages and reset times are kept.
+pub fn record_claude_usage(root: &Path, account: Option<&str>, windows: &[Window]) {
+    if windows.is_empty() || !root.join(".hive").is_dir() { return; }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_secs());
+    let mut all = claude_usage(root);
+    all.insert(account.unwrap_or_default().to_owned(), serde_json::json!({"at": now, "windows": windows}));
+    if let Ok(bytes) = serde_json::to_vec_pretty(&all) {
+        let _ = std::fs::write(root.join(CLAUDE_USAGE), bytes);
+    }
 }
 
 /// Asks Codex's own app server for the sign-in's usage. Nothing is sent to a model, and only
@@ -680,6 +746,18 @@ mod tests {
         assert_eq!(model_label("sonnet"), "Sonnet (latest)");
         assert_eq!(model_label("gpt-6.1-sol"), "GPT-6.1-Sol");
         assert_eq!(model_label("qwen3:8b"), "qwen3:8b");
+    }
+
+    #[test]
+    fn reads_claude_codes_stream_with_its_usage() {
+        let stream = concat!(r#"{"type":"system","session_id":"x"}"#, "\n",
+            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","unifiedWindows":{"five_hour":{"utilization":0.2,"resetsAt":10},"seven_day":{"utilization":0.73,"resetsAt":20}}}}"#, "\n",
+            r#"{"type":"result","is_error":false,"result":"OK","modelUsage":{"claude-haiku-5-5":{"outputTokens":99},"claude-sonnet-5-5":{"outputTokens":1}}}"#);
+        let reply = read_claude_stream(stream, "sonnet").unwrap();
+        assert_eq!((reply.text.as_str(), reply.failed, reply.model.as_deref()), ("OK", false, Some("claude-sonnet-5-5")));
+        assert_eq!(reply.windows, vec![Window { used_percent: 20.0, window_minutes: 300, resets_at: 10 },
+            Window { used_percent: 73.0, window_minutes: 10080, resets_at: 20 }]);
+        assert_eq!(read_claude_stream("just text\n{\"tasks\":[]}", ""), None);
     }
 
     #[test]
