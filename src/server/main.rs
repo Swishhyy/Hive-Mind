@@ -390,7 +390,6 @@ fn finish_history(path:&FsPath,message:&str,answer:&str)->Result<()>{
     write_history(path,&mut history)
 }
 
-#[path = "server/turns.rs"]
 mod turns;
 
 async fn plan(State(a):State<App>,h:HeaderMap,Path(id):Path<String>,Json(req):Json<Objective>)->Reply{
@@ -677,7 +676,7 @@ pub async fn main()->Result<()>{
         fs::create_dir_all(path.join(".hive/runs"))?;
         if !path.join("hive.json").exists(){
             // The desktop starts with no AI so it can offer the ones it finds; servers keep the example.
-            let starter=if desktop{STARTER_CONFIG}else{include_str!("../examples/hive.json")};
+            let starter=if desktop{STARTER_CONFIG}else{include_str!("../../examples/hive.json")};
             fs::write(path.join("hive.json"),starter)?;
         }
         hive_mind::instructions::initialize(&path)?;

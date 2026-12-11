@@ -37,14 +37,18 @@ default = ["desktop"]
 desktop = ["dep:eframe", "dep:rfd", "dep:keyring", "dep:egui-phosphor"]
 
 [[bin]]
+name = "hive-mind"
+path = "src/commands/main.rs"
+
+[[bin]]
 name = "hive-mind-gui"
-path = "src/gui_main.rs"
+path = "src/desktop/main.rs"
 required-features = ["desktop"]
 
 [[bin]]
 name = "hive-mind-server"
-path = "src/server_main.rs"
+path = "src/server/main.rs"
 
 [[bin]]
 name = "hive-mind-api"
-path = "src/api_main.rs"
+path = "src/commands/api.rs"

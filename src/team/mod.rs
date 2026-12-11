@@ -6,7 +6,12 @@
 //! The head may be a small local model, so anything it returns that is not a usable plan
 //! is treated as something to recover from, never as a failure to show the user.
 
-use crate::{cli, instructions, library, memory, model::{Config, Provider, Run, Status, Task, TaskSpec}, provider};
+pub mod library;
+pub mod policy;
+pub mod scheduler;
+pub mod template;
+
+use crate::{cli, instructions, memory, model::{Config, Provider, Run, Status, Task, TaskSpec}, provider};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

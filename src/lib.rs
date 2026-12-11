@@ -1,22 +1,13 @@
-pub mod model;
-pub mod policy;
-pub mod discovery;
-pub mod mcp;
-pub mod mcp_catalog;
-pub mod memory;
-pub mod provider;
-pub mod scheduler;
-pub mod errors;
-pub mod api;
-pub mod cli;
-pub mod library;
+//! Hive Mind's engine, shared by the desktop app, the server and the commands.
+//! `docs/code-layout.md` says what lives where.
+
+pub mod ai;
+pub mod common;
+pub mod project;
 pub mod team;
-pub mod template;
-pub mod folder;
-pub mod github;
-pub mod git;
-pub mod workspace;
 
-pub mod instructions;
-
-pub mod vault_import;
+// Every module is also reachable from the top, as `hive_mind::cli` or `crate::cli`.
+pub use ai::{cli, discovery, mcp, mcp_catalog, provider};
+pub use common::{api, errors, model};
+pub use project::{folder, git, github, instructions, memory, vault_import, workspace};
+pub use team::{library, policy, scheduler, template};

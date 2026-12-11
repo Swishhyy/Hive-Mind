@@ -1,0 +1,9 @@
+//! The folder being worked on: its files, Git, instructions and notes.
+
+pub mod folder;
+pub mod git;
+pub mod github;
+pub mod instructions;
+pub mod memory;
+pub mod vault_import;
+pub mod workspace;

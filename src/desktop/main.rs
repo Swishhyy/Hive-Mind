@@ -1,34 +1,23 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
-//! The desktop app: connection, background requests and the window frame. Screens live in `gui/`.
+//! The desktop app: connection, background requests and the window frame. Each screen has its own file beside this one.
 
 use anyhow::{bail, Context, Result};
-#[path = "server_main.rs"]
+#[path = "../server/main.rs"]
 mod server;
-#[cfg(windows)]
-mod updater;
-#[path = "gui/chat.rs"]
 mod chat;
-#[path = "gui/folder.rs"]
 mod folder_picker;
-#[path = "gui/mcp.rs"]
-mod mcp_page;
-#[path = "gui/library.rs"]
 mod library_pages;
-#[path = "gui/providers.rs"]
+mod mcp_page;
 mod providers;
-#[path = "gui/settings.rs"]
 mod settings;
-#[path = "gui/signin.rs"]
-mod signin;
-#[path = "gui/sidebar.rs"]
 mod sidebar;
-#[path = "gui/templates.rs"]
+mod signin;
 mod templates;
-#[path = "gui/theme.rs"]
 mod theme;
 #[cfg(windows)]
-#[path = "gui/tray.rs"]
 mod tray;
+#[cfg(windows)]
+mod updater;
 use eframe::egui;
 use egui_phosphor::regular as icons;
 use hive_mind::{api::Client, errors::{self, Code}};
@@ -956,7 +945,7 @@ mod tests {
         assert_eq!(installer_flags(false), ["/SILENT", "/NORESTART", "/HIVEAUTO"]);
         assert_eq!(installer_flags(true)[0], "/VERYSILENT");
         // The installer only reopens the app for this flag.
-        assert!(include_str!("../packaging/windows.iss").contains("CompareText(ParamStr(Index), '/HIVEAUTO')"));
+        assert!(include_str!("../../packaging/windows.iss").contains("CompareText(ParamStr(Index), '/HIVEAUTO')"));
     }
 
     /// Stands in for the server this window started: it holds the workspace lock.

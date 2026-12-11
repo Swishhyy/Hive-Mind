@@ -37,7 +37,7 @@ async fn main()->Result<()> {
     let cli=Cli::parse();
     if matches!(&cli.command,Commands::Init) {
         if cli.config.exists(){bail!("Configuration already exists");}
-        fs::write(&cli.config,include_str!("../examples/hive.json"))?;
+        fs::write(&cli.config,include_str!("../../examples/hive.json"))?;
         hive_mind::instructions::initialize(std::path::Path::new("."))?;
         fs::create_dir_all("vault")?;
         fs::create_dir_all(".hive/runs")?;

@@ -6,7 +6,7 @@ use std::{
 };
 
 pub const HEAD: &str = "hive-mind.md";
-const TEMPLATE: &str = include_str!("../hive-mind.md");
+const TEMPLATE: &str = include_str!("../../hive-mind.md");
 const START: &str = "<!-- hive-mind:agents:start -->";
 const END: &str = "<!-- hive-mind:agents:end -->";
 const AGENTS: &str = "agents";

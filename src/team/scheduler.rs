@@ -187,7 +187,7 @@ fn apply_delegation(config:&Config,assistant:&Assistant,run:&mut Run,index:usize
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn config()->Config {serde_json::from_str(include_str!("../examples/hive.json")).unwrap()}
+    fn config()->Config {serde_json::from_str(include_str!("../../examples/hive.json")).unwrap()}
     fn task(id:&str,agent:&str,deps:&[&str])->TaskSpec {
         TaskSpec{id:id.into(),agent:agent.into(),objective:"test".into(),depends_on:deps.iter().map(|s|s.to_string()).collect()}
     }

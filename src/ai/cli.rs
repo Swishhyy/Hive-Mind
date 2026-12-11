@@ -1135,7 +1135,7 @@ mod tests {
 
     #[test]
     fn the_installer_uses_the_same_install_commands() {
-        let installer = include_str!("../packaging/windows.iss");
+        let installer = include_str!("../../packaging/windows.iss");
         for connector in [Connector::Codex, Connector::Claude, Connector::Grok, Connector::Antigravity] {
             assert!(installer.contains(connector.install_script(true)), "{}", connector.name());
         }

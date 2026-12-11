@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 
 pub const FILE_NAME: &str = "hivemind-template.md";
 /// The setup offered on first start.
-pub const STARTER: &str = include_str!("../templates/hivemind-template.md");
+pub const STARTER: &str = include_str!("../../templates/hivemind-template.md");
 
 const VERSION: u64 = 1;
 const OPEN: &str = "```json hivemind";
