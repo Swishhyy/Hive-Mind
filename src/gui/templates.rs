@@ -66,6 +66,7 @@ fn ticked(share: &Share) -> Template {
     template.skills.retain(|skill| on("skill", &skill.id));
     let kept: BTreeSet<&str> = template.ais.iter().map(|ai| ai.name.as_str()).collect();
     template.team.preferred.retain(|_, who| kept.contains(who.as_str()));
+    if !on("team", "setup") { template.team = Default::default(); }
     template
 }
 
@@ -208,6 +209,10 @@ impl App {
         if !share.template.skills.is_empty() { group(ui, "SKILLS"); }
         for id in share.template.skills.iter().map(|skill| skill.id.clone()).collect::<Vec<_>>() {
             tick(ui, &mut share, format!("skill:{id}"), &format!("/{id}"), true);
+        }
+        if share.template.team != Default::default() {
+            group(ui, "TEAM");
+            tick(ui, &mut share, "team:setup".into(), "Who goes first for each role, and whether work is checked", true);
         }
         if let Some(left) = share.notes.get("left") {
             ui.label(egui::RichText::new(left).small().color(MUTED));

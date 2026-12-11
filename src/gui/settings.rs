@@ -11,8 +11,11 @@ use serde_json::{json, Value};
 impl App {
     pub(super) fn connectors_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.heading("AI Connectors");
-        ui.label("Install and sign in as the OS user running Hive Mind's server. For a remote workspace, do this on the server.");
-        ui.label("The official tools manage their own sign-in. Hive Mind runs them to send prompts and read replies.");
+        let here = self.can_open_terminal();
+        ui.label(egui::RichText::new("Each company's own tool signs you in and keeps the sign-in. Hive Mind only sends it prompts.").color(MUTED));
+        if !here {
+            ui.label("Install and sign in as the OS user running Hive Mind's server. For a remote workspace, do this on the server.");
+        }
 
         let connectors = [
             ("Claude Code", Some(Kind::Claude), "claude auth login", "claude auth status",
@@ -36,22 +39,26 @@ impl App {
         for (name, kind, login, status, docs, description) in connectors {
             card(ui, |ui| {
                 ui.strong(name);
-                ui.label(description);
-                if !login.is_empty() { ui.hyperlink_to("Official setup guide", docs); }
-                for command in [login, status].into_iter().filter(|command| !command.is_empty()) {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.monospace(command);
-                        if ui.button("Copy command").clicked() {
-                            ctx.copy_text(command.to_owned());
-                        }
-                    });
-                }
+                ui.label(egui::RichText::new(description).color(MUTED));
                 ui.horizontal(|ui| {
                     if let Some(kind) = kind { self.connector_buttons(ui, kind); }
                     if ui.button("Set up in Hive Mind").clicked() {
                         set_up = Some(kind);
                     }
                 });
+                if !login.is_empty() {
+                    egui::CollapsingHeader::new("Do it by hand").id_salt(name).default_open(!here).show(ui, |ui| {
+                        ui.hyperlink_to("Official setup guide", docs);
+                        for command in [login, status].into_iter().filter(|command| !command.is_empty()) {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.monospace(command);
+                                if ui.button("Copy command").clicked() {
+                                    ctx.copy_text(command.to_owned());
+                                }
+                            });
+                        }
+                    });
+                }
             });
         }
         if let Some(Some(kind)) = set_up {
@@ -240,7 +247,7 @@ impl App {
                     self.transfer_update(ctx, update);
                 }
             });
-            ui.label(&self.update_status);
+            if !self.update_status.is_empty() { ui.label(&self.update_status); }
         });
         if let Some(draft) = &mut self.config {
             card(ui, |ui| {
