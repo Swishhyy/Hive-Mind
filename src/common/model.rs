@@ -57,6 +57,9 @@ pub struct Assistant {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     pub vault: PathBuf,
+    /// The imported vaults a chat reads. Set for each reply; None reads every note.
+    #[serde(skip)]
+    pub chat_vaults: Option<Vec<String>>,
     #[serde(default)]
     pub autonomy: crate::policy::Policy,
     #[serde(default)]

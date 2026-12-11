@@ -1,13 +1,15 @@
 use anyhow::Result;
 use std::{fs, path::{Path, PathBuf}};
 
-fn collect(root: &Path, files: &mut Vec<PathBuf>, depth: usize) -> Result<()> {
+fn collect(root: &Path, files: &mut Vec<PathBuf>, depth: usize, skip: Option<&Path>) -> Result<()> {
     if depth > 12 || files.len() >= 5000 { return Ok(()); }
     for item in fs::read_dir(root)? {
         let item = item?;
         let kind = item.file_type()?;
         if kind.is_symlink() || item.file_name().to_string_lossy().starts_with('.') { continue; }
-        if kind.is_dir() { collect(&item.path(), files, depth+1)?; }
+        if kind.is_dir() {
+            if skip != Some(item.path().as_path()) { collect(&item.path(), files, depth+1, skip)?; }
+        }
         else if item.path().extension().and_then(|s| s.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("md")) { files.push(item.path()); }
         if files.len() >= 5000 { break; }
     }
@@ -28,9 +30,49 @@ pub fn recent_transcript(history: &[(String,String)], budget: usize) -> String {
     turns.reverse();
     turns.concat()
 }
+/// Imported vaults live here, one folder each.
+pub const IMPORTS: &str = "Imports";
+
+/// The imported vaults, oldest first: the folder name, and what to call it.
+pub fn vaults(root: &Path) -> Vec<(String, String)> {
+    let mut found: Vec<_> = fs::read_dir(root.join(IMPORTS)).into_iter().flatten().flatten()
+        .filter(|item| item.file_type().is_ok_and(|kind| kind.is_dir()))
+        .filter_map(|item| {
+            let folder = item.file_name().into_string().ok()?;
+            let age = item.metadata().and_then(|data| data.created().or_else(|_| data.modified())).ok();
+            (!folder.starts_with('.')).then_some((age, folder))
+        })
+        .collect();
+    found.sort();
+    let mut seen = std::collections::BTreeMap::<String, usize>::new();
+    found.into_iter().map(|(_, folder)| {
+        // An import's folder ends in a random id that means nothing to the user.
+        let name = folder.len().checked_sub(37).and_then(|at| folder.get(..at).zip(folder.get(at + 1..)))
+            .filter(|(_, id)| uuid::Uuid::parse_str(id).is_ok())
+            .map_or(folder.as_str(), |(name, _)| name);
+        let name = if name == "markdown" { "Imported files" } else { name }.to_owned();
+        let count = seen.entry(name.clone()).or_default();
+        *count += 1;
+        let name = if *count > 1 { format!("{name} ({count})") } else { name };
+        (folder, name)
+    }).collect()
+}
 pub fn retrieve(root: &Path, query: &str, budget: usize) -> Result<String> {
+    retrieve_picked(root, query, budget, None)
+}
+/// Notes that match `query`. With `picked`, an imported vault is read only if it is named there.
+pub fn retrieve_picked(root: &Path, query: &str, budget: usize, picked: Option<&[String]>) -> Result<String> {
     let mut files = Vec::new();
-    collect(root, &mut files, 0)?;
+    match picked {
+        None => collect(root, &mut files, 0, None)?,
+        Some(picked) => {
+            let imports = root.join(IMPORTS);
+            collect(root, &mut files, 0, Some(&imports))?;
+            for (folder, _) in vaults(root) {
+                if picked.contains(&folder) { collect(&imports.join(folder), &mut files, 2, None)?; }
+            }
+        }
+    }
     let terms: std::collections::BTreeSet<_> = query.split(|c: char| !c.is_alphanumeric()).filter(|w| w.len()>2).map(str::to_lowercase).collect();
     let mut notes = Vec::new();
     for path in files {
@@ -93,6 +135,26 @@ mod tests{
         let result=retrieve(&root,"zebra zebra",200).unwrap();
         assert!(result.contains("Important zebra detail"));
         assert!(result.chars().count()<=200);
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn an_imported_vault_is_read_only_when_picked(){
+        let root=std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let id=uuid::Uuid::new_v4();
+        let folder=format!("Roblox-{id}");
+        fs::create_dir_all(root.join(IMPORTS).join(&folder).join("Design")).unwrap();
+        fs::create_dir_all(root.join(IMPORTS).join(".staging.tmp")).unwrap();
+        fs::write(root.join(IMPORTS).join(&folder).join("Design/rules.md"),"zebra from the game vault").unwrap();
+        fs::write(root.join("own.md"),"zebra from the project").unwrap();
+        assert_eq!(vaults(&root),vec![(folder.clone(),"Roblox".to_owned())]);
+        let none=retrieve_picked(&root,"zebra",500,Some(&[])).unwrap();
+        assert!(none.contains("from the project") && !none.contains("game vault"));
+        let picked=retrieve_picked(&root,"zebra",500,Some(&[folder])).unwrap();
+        assert!(picked.contains("game vault") && picked.contains("from the project"));
+        // Only a listed vault counts, so a name cannot walk out of the Imports folder.
+        let outside=retrieve_picked(&root,"zebra",500,Some(&["..".to_owned(),"../..".to_owned()])).unwrap();
+        assert_eq!(outside,none);
+        assert!(retrieve(&root,"zebra",500).unwrap().contains("game vault"));
         fs::remove_dir_all(root).unwrap();
     }
     #[test]

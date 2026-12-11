@@ -14,11 +14,57 @@ pub const DANGER: Color32 = Color32::from_rgb(240, 120, 108);
 pub const SELECTED: Color32 = Color32::from_rgb(72, 54, 24);
 pub const OWN_MESSAGE: Color32 = Color32::from_rgb(63, 50, 29);
 pub const GOOD: Color32 = Color32::from_rgb(134, 205, 130);
+pub const LINK: Color32 = Color32::from_rgb(130, 180, 255);
+
+/// The font replies are written in, and its heavier face for bold text.
+pub fn reply_font(size: f32, bold: bool) -> FontId {
+    FontId::new(size, egui::FontFamily::Name(if bold { "reply-bold" } else { "reply" }.into()))
+}
+
+/// Windows' own text font reads better than the built-in one and has a bold face. Elsewhere
+/// replies keep the built-in font, and bold is only brighter.
+fn reply_fonts(fonts: &mut egui::FontDefinitions) {
+    let built_in = fonts.families.get(&egui::FontFamily::Proportional).cloned().unwrap_or_default();
+    let windows = std::env::var_os("SystemRoot").filter(|_| cfg!(windows)).map(std::path::PathBuf::from);
+    for (name, file) in [("reply", "segoeui.ttf"), ("reply-bold", "seguisb.ttf")] {
+        let mut faces = built_in.clone();
+        if let Some(bytes) = windows.as_ref().and_then(|root| std::fs::read(root.join("Fonts").join(file)).ok()) {
+            fonts.font_data.insert(name.into(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
+            faces.insert(0, name.into());
+        }
+        fonts.families.insert(egui::FontFamily::Name(name.into()), faces);
+    }
+}
+
+/// Room and rhythm shared by every right-click menu and its submenus.
+pub fn menu(ui: &mut egui::Ui) {
+    ui.set_min_width(220.0);
+    let spacing = ui.spacing_mut();
+    spacing.item_spacing.y = 2.0;
+    spacing.button_padding = vec2(10.0, 6.0);
+    spacing.interact_size.y = 30.0;
+}
+
+/// One choice in a menu, which closes when it is picked.
+pub fn menu_item(ui: &mut egui::Ui, icon: &str, label: &str, color: Color32) -> bool {
+    let clicked = ui.add(egui::Button::new(egui::RichText::new(format!("{icon}   {label}")).color(color))).clicked();
+    if clicked { ui.close_menu(); }
+    clicked
+}
+
+/// A quiet line at the top of a menu or under a list, saying what it is about.
+pub fn menu_note(ui: &mut egui::Ui, text: &str) {
+    ui.horizontal(|ui| {
+        ui.add_space(8.0);
+        ui.add(egui::Label::new(egui::RichText::new(hive_mind::memory::truncate(text, 34)).small().color(MUTED)).extend());
+    });
+}
 
 pub fn apply(ctx: &egui::Context) {
     ctx.set_theme(egui::Theme::Dark);
     let mut fonts = egui::FontDefinitions::default();
     egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
+    reply_fonts(&mut fonts);
     ctx.set_fonts(fonts);
     ctx.all_styles_mut(|style| {
         style.text_styles = [
@@ -33,14 +79,17 @@ pub fn apply(ctx: &egui::Context) {
         style.spacing.interact_size.y = 32.0;
         style.spacing.icon_width = 18.0;
         style.spacing.icon_width_inner = 10.0;
+        style.spacing.menu_margin = egui::Margin::same(6);
 
         let visuals = &mut style.visuals;
         visuals.panel_fill = CANVAS;
         visuals.window_fill = FIELD;
         visuals.window_stroke = Stroke::new(1.0_f32, EDGE);
+        visuals.menu_corner_radius = CornerRadius::same(10);
+        visuals.popup_shadow = egui::Shadow { offset: [0, 6], blur: 18, spread: 0, color: Color32::from_black_alpha(130) };
         // Text fields use this fill, so it has to stand apart from the page.
         visuals.extreme_bg_color = FIELD;
-        visuals.hyperlink_color = Color32::from_rgb(130, 180, 255);
+        visuals.hyperlink_color = LINK;
         visuals.selection.bg_fill = SELECTED;
         visuals.selection.stroke = Stroke::new(1.0_f32, HONEY);
         visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT);

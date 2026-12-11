@@ -7,6 +7,7 @@ mod server;
 mod chat;
 mod folder_picker;
 mod library_pages;
+mod markdown;
 mod mcp_page;
 mod providers;
 mod settings;
@@ -616,8 +617,9 @@ impl App {
             }
             "memory_import" => {
                 let count = value["count"].as_u64().unwrap_or_default();
-                let folder = value["folder"].as_str().unwrap_or_default();
-                self.output = format!("Imported {count} Markdown notes into {folder}.");
+                self.output = format!("Imported {count} notes. A chat uses them once you tick the vault: \
+                    use the button under the message box, or right-click a chat or section.");
+                self.refresh_workspace(ctx);
             }
             "memory" => self.output = value["notes"].as_str().unwrap_or("No matching notes.").to_owned(),
             tag if tag.starts_with("test:") => {

@@ -121,7 +121,8 @@ async fn assistants(State(a):State<App>,h:HeaderMap,Path(id):Path<String>)->Repl
         Some(work)=>hive_mind::git::detect(FsPath::new(&work.path)).await,
         None=>None,
     };
-    Ok(Json(json!({"repository":repository,"assistants":c.assistants,"agents":agents,"head":head,"advisor":advisor,"preferred":c.team.preferred,"head_reviews":c.team.head_reviews,
+    let vaults:Vec<Value>=memory::vaults(&c.vault).into_iter().map(|(id,name)|json!({"id":id,"name":name})).collect();
+    Ok(Json(json!({"vaults":vaults,"repository":repository,"assistants":c.assistants,"agents":agents,"head":head,"advisor":advisor,"preferred":c.team.preferred,"head_reviews":c.team.head_reviews,
         "admin":user.admin,"folder":c.work_folder.filter(|_|user.admin)})))
 }
 async fn get_config(State(a):State<App>,h:HeaderMap,Path(id):Path<String>)->Reply{
@@ -623,9 +624,11 @@ async fn put_library(State(a):State<App>,h:HeaderMap,Path((id,kind,name)):Path<(
 }
 
 #[derive(Serialize,Deserialize,Default)]
-struct Section{id:String,name:String,#[serde(default)] members:Vec<String>}
+struct Section{id:String,name:String,#[serde(default)] members:Vec<String>,#[serde(default)] vaults:Vec<String>}
 #[derive(Serialize,Deserialize,Default)]
-struct Sections{#[serde(default)] sections:Vec<Section>,#[serde(default)] chats:BTreeMap<String,String>}
+struct Sections{#[serde(default)] sections:Vec<Section>,#[serde(default)] chats:BTreeMap<String,String>,
+    /// Chat key to the vaults picked for that chat, in place of its section's.
+    #[serde(default)] vaults:BTreeMap<String,Vec<String>>}
 fn sections_path(p:&Project,user:&str)->PathBuf{p.root.join(".hive/sections").join(format!("{user}.json"))}
 fn read_sections(p:&Project,user:&str)->Sections{
     fs::read(sections_path(p,user)).ok().and_then(|bytes|serde_json::from_slice(&bytes).ok()).unwrap_or_default()
@@ -636,7 +639,9 @@ async fn get_sections(State(a):State<App>,h:HeaderMap,Path(id):Path<String>)->Re
 }
 async fn put_sections(State(a):State<App>,h:HeaderMap,Path(id):Path<String>,Json(req):Json<Sections>)->Reply{
     let(u,p)=access(&a,&h,&id,true,false)?;
-    if req.sections.len()>100||req.chats.len()>2000||req.sections.iter().any(|s|!valid_id(&s.id)||s.name.trim().is_empty()||s.name.len()>80||s.members.len()>64){
+    if req.sections.len()>100||req.chats.len()>2000||req.vaults.len()>2000
+        ||req.sections.iter().any(|s|!valid_id(&s.id)||s.name.trim().is_empty()||s.name.len()>80||s.members.len()>64||s.vaults.len()>32)
+        ||req.vaults.values().any(|v|v.len()>32){
         return Err(err(StatusCode::BAD_REQUEST,Code::Configuration,"Invalid sections"));
     }
     let path=sections_path(&p,&u.name);

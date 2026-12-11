@@ -94,6 +94,29 @@ impl Drop for Setup {
     }
 }
 
+/// The reported bug: a game vault must not reach a chat that did not pick it.
+#[tokio::test]
+async fn a_chat_is_sent_only_the_vaults_it_picked() {
+    let mut setup = Setup::new(&[PLAN, PLAN], false, false).await;
+    let vault = format!("Games-{}", uuid::Uuid::new_v4());
+    let folder = setup.root.join("vault").join("Imports").join(&vault);
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("rules.md"), "zebra rule from the game vault").unwrap();
+    let sent = |setup: &Setup| std::mem::take(&mut setup.script.lock().unwrap().prompts).join("\n");
+    let records = |path: PathBuf| fs::read_dir(path.join("Sessions")).map_or(0, |found| found.count());
+
+    setup.config.chat_vaults = Some(Vec::new());
+    setup.ask("zebra").await.unwrap();
+    assert!(!sent(&setup).contains("from the game vault"));
+    assert_eq!((records(setup.root.join("vault")), records(folder.clone())), (1, 0));
+
+    setup.config.chat_vaults = Some(vec![vault]);
+    setup.ask("zebra").await.unwrap();
+    assert!(sent(&setup).contains("from the game vault"));
+    // The record of that reply stays with the vault, out of other chats' reach.
+    assert_eq!((records(setup.root.join("vault")), records(folder)), (1, 1));
+}
+
 #[tokio::test]
 async fn the_orchestrator_is_chosen_never_guessed() {
     let mut config: Config = serde_json::from_str(include_str!("../examples/hive.json")).unwrap();

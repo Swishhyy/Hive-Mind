@@ -215,6 +215,9 @@ async fn tools_run_in_the_users_folder_only_with_the_permission_given() {
     // A connection test has no folder, so it runs in the workspace with no added permission.
     let reply = provider::invoke(&provider, "hi", &workspace.0, 60).await.unwrap();
     assert!(!reply.contains("acceptEdits") && reply.starts_with(&workspace.0.display().to_string()), "{reply}");
+    // A chat without a folder must not start beside the imported notes.
+    let reply = provider::invoke_with(&provider, "hi", &workspace.0, 60, None, &[]).await.unwrap().replace('"', "");
+    assert_eq!(reply.lines().next().unwrap(), workspace.0.join(".hive").join("no-files").display().to_string(), "{reply}");
 }
 
 /// Antigravity cannot be limited to reading, so it only enters the folder when it may edit.

@@ -225,7 +225,8 @@ pub fn briefing(request: &Request<'_>, agent: &str, job: Job, may_edit: bool) ->
     let profile = config.agents.get(agent).context("Unknown AI")?;
     let project = instructions::prompt(request.root, agent, config.context_chars / 3)?;
     let guidance = library::guidance(request.root, &acting(config, agent, job), &profile.rule_files, config.context_chars / 3)?;
-    let notes = memory::retrieve(&config.vault, request.message, config.context_chars / 2)?;
+    let notes = memory::retrieve_picked(&config.vault, request.message, config.context_chars / 2,
+        config.chat_vaults.as_deref())?;
     let place = match request.folder {
         Some((folder, edits)) if connector(&profile.provider).is_some_and(|tool| cli::sees_files(tool, edits && may_edit)) => format!(
             "You are working in the user's folder {}. {} Never commit, push or publish.\n", folder.display(),
@@ -364,7 +365,7 @@ fn lead_prompt(request: &Request<'_>, head: &str, members: &[&str], advisor: Opt
     let mut rules = String::new();
     if !members.is_empty() {
         rules.push_str(&format!(
-            "You are the head of a team. Answer simple messages yourself in plain text. \
+            "You are the head of a team. Answer simple messages yourself, briefly and clearly. \
              When specialists would do a better job, reply with ONLY this JSON: \
              {{\"tasks\":[{{\"to\":\"name\",\"task\":\"complete instructions\"}}]}}\n\
              Write each task so the specialist needs no other context. Give separate work to separate \
@@ -442,7 +443,7 @@ pub async fn plan(request: &Request<'_>, report: Report<'_>) -> Result<(Plan, Pr
         }
     }
     let direct = ask_any(request, head, Job::Lead, &mut progress, report, alone, own_tools, |id| {
-        Ok(format!("{}Answer the user yourself, in plain text.\nUser:\n{}", briefing(request, id, Job::Lead, alone)?, request.message))
+        Ok(format!("{}Answer the user yourself, clearly. Use simple Markdown where it helps.\nUser:\n{}", briefing(request, id, Job::Lead, alone)?, request.message))
     }).await?;
     Ok((Plan::Answer(progress.noted(direct)), progress))
 }
@@ -609,9 +610,9 @@ pub async fn run(request: &Request<'_>, tasks: &[Assignment], mut progress: Prog
             let verdict = if remaining > 0 {
                 "If something is wrong, unfinished or missing, or a specialist stopped to ask whether to continue, \
                  reply with ONLY {\"redo\":[{\"to\":\"name\",\"task\":\"what to finish or fix\"}]}. \
-                 Otherwise write the answer for the user, short and in plain text."
+                 Otherwise write the answer for the user: short, easy to read, in simple Markdown."
             } else {
-                "Write the answer for the user now, short and in plain text. Do not ask for more work."
+                "Write the answer for the user now: short, easy to read, in simple Markdown. Do not ask for more work."
             };
             let body = format!("You asked specialists for help. Check their reports critically.\n{}{verdict}\nUser:\n{}",
                 reports(&progress, config.context_chars), request.message);
@@ -631,7 +632,12 @@ pub async fn run(request: &Request<'_>, tasks: &[Assignment], mut progress: Prog
     };
     let answer = progress.noted(answer);
     // A searchable note for later chats. The answer matters more than recording it.
-    let _ = memory::archive(&config.vault, &record(request, head, &progress, &answer));
+    // What was written with a vault's help is kept in that vault, so other chats do not see it.
+    let kept = match config.chat_vaults.as_ref().and_then(|picked| picked.first()) {
+        Some(vault) => config.vault.join(memory::IMPORTS).join(vault),
+        None => config.vault.clone(),
+    };
+    let _ = memory::archive(&kept, &record(request, head, &progress, &answer));
     report(&progress);
     Ok(answer)
 }

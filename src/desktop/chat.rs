@@ -1,8 +1,10 @@
 //! The conversation screen: transcript, team progress, and the composer.
 
+use super::sidebar::vault_ticks;
 use super::theme::*;
-use super::{App, Page};
-use eframe::egui::{self, vec2, Stroke, TextStyle};
+use super::{markdown, App, Page};
+use eframe::egui::{self, vec2, Stroke};
+use egui_phosphor::regular as icons;
 use reqwest::Method;
 use serde_json::{json, Value};
 use std::{sync::mpsc::Receiver, time::{Duration, Instant}};
@@ -184,11 +186,13 @@ impl App {
             .frame(egui::Frame::new().fill(CANVAS).inner_margin(egui::Margin { left: 0, right: 0, top: 10, bottom: 0 }))
             .show_inside(ui, |ui| self.composer(ui, ctx));
         if self.with != before {
+            let (old, unsent) = (chat_key(&(before, self.thread)), self.history.is_empty());
             self.preferred = Some(self.with.clone());
             // A message that never got a reply moves with the user to the other AI.
             self.take_back_failed_message();
             self.thread = Some(uuid::Uuid::new_v4());
             self.history.clear();
+            self.carry_vaults(ctx, &old, unsent);
         }
         self.transcript(ui, ctx);
     }
@@ -316,13 +320,15 @@ impl App {
                     ui.horizontal(|ui| {
                         self.ai_menu(ui);
                         self.folder_menu(ui, ctx);
+                        self.vault_menu(ui, ctx);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if here {
                                 if ui.button("Stop").on_hover_text("Stop this reply").clicked() { self.stop(ctx); }
                             } else if send_button(ui, can_send).on_hover_text("Send (Enter)").clicked() {
                                 send = true;
                             }
-                            if width > 700.0 {
+                            // The vault button takes the room this hint needs.
+                            if width > 700.0 && self.vaults().is_empty() {
                                 ui.label(egui::RichText::new("Shift+Enter for a new line").small().color(MUTED));
                             }
                         });
@@ -347,6 +353,34 @@ impl App {
         }).response.on_hover_text("Who you are talking to");
     }
 
+    /// Which imported vaults this chat reads, beside the folder it works in.
+    fn vault_menu(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let vaults = self.vaults();
+        if vaults.is_empty() { return; }
+        let key = chat_key(&self.current());
+        let on = self.chat_vaults(&key, self.section.as_deref());
+        let names: Vec<&str> = vaults.iter().filter(|(id, _)| on.contains(id)).map(|(_, name)| name.as_str()).collect();
+        let label = match names.as_slice() {
+            [] => "No vault".to_owned(),
+            [one] => hive_mind::memory::truncate(one, 18),
+            many => format!("{} vaults", many.len()),
+        };
+        let hover = if names.is_empty() { "This chat reads no imported notes".to_owned() }
+            else { format!("This chat reads: {}", names.join(", ")) };
+        ui.menu_button(format!("{}  {label}", icons::NOTEBOOK), |ui| {
+            menu(ui);
+            menu_note(ui, "Notes this chat may read");
+            if let Some(list) = vault_ticks(ui, &vaults, &on) {
+                self.set_chat_vaults(ctx, key.clone(), Some(list));
+            }
+            if self.section.is_some() && self.sections.vaults.contains_key(&key)
+                && menu_item(ui, icons::ARROW_COUNTER_CLOCKWISE, "Same as the section", TEXT)
+            {
+                self.set_chat_vaults(ctx, key.clone(), None);
+            }
+        }).response.on_hover_text(hover);
+    }
+
     pub(super) fn send_message(&mut self, ctx: &egui::Context) {
         if self.turn.is_some() { return; }
         let message = std::mem::take(&mut self.input);
@@ -366,6 +400,7 @@ impl App {
         let body = json!({
             "with": chat.0, "message": message, "thread": chat.1,
             "skill": self.skill_of(&message), "section": self.section,
+            "vaults": self.chat_vaults(&chat_key(&chat), self.section.as_deref()),
         });
         if let Some(section) = self.section.clone() {
             self.file_chat(ctx, chat_key(&chat), Some(section));
@@ -597,7 +632,7 @@ fn progress(ui: &mut egui::Ui, view: &Value) -> Option<Action> {
             let output = step["output"].as_str().unwrap_or_default();
             if !output.is_empty() {
                 egui::CollapsingHeader::new("What it reported").id_salt(("step", index)).show(ui, |ui| {
-                    ui.add(egui::Label::new(output).wrap().selectable(true));
+                    markdown::show(ui, output);
                 });
             }
         }
@@ -633,8 +668,8 @@ fn centered(ui: &mut egui::Ui, width: f32, contents: impl FnOnce(&mut egui::Ui))
 
 /// A bubble only as wide as its text, against the right edge of the column.
 fn own_message(ui: &mut egui::Ui, message: &str, width: f32) {
-    let font = TextStyle::Body.resolve(ui.style());
-    let text = ui.fonts(|fonts| fonts.layout(message.to_owned(), font, TEXT, width * 0.8 - 28.0)).size();
+    let font = reply_font(15.5, false);
+    let text = ui.fonts(|fonts| fonts.layout(message.to_owned(), font.clone(), TEXT, width * 0.8 - 28.0)).size();
     let side = (width - text.x.ceil() - 30.0).max(0.0);
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
@@ -643,7 +678,7 @@ fn own_message(ui: &mut egui::Ui, message: &str, width: f32) {
             .inner_margin(egui::Margin::symmetric(14, 10)).show(ui, |ui| {
                 ui.vertical(|ui| {
                     ui.set_max_width(text.x.ceil() + 1.0);
-                    ui.add(egui::Label::new(message).wrap().selectable(true));
+                    ui.add(egui::Label::new(egui::RichText::new(message).font(font)).wrap().selectable(true));
                 });
             });
     });
@@ -651,29 +686,7 @@ fn own_message(ui: &mut egui::Ui, message: &str, width: f32) {
 
 fn reply(ui: &mut egui::Ui, speaker: &str, message: &str) {
     ui.label(egui::RichText::new(speaker).small().strong().color(HONEY));
-    for (index, block) in blocks(message).into_iter().enumerate() {
-        match block {
-            Block::Text(text) => {
-                ui.add(egui::Label::new(text).wrap().selectable(true));
-            }
-            Block::Code { language, code } => {
-                egui::Frame::new().fill(SIDEBAR).stroke(Stroke::new(1.0_f32, EDGE)).corner_radius(10)
-                    .inner_margin(12).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new(language).small().color(MUTED));
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                let copy = egui::Button::new(egui::RichText::new("Copy code").small().color(MUTED)).frame(false);
-                                if ui.add(copy).clicked() { ui.ctx().copy_text(code.clone()); }
-                            });
-                        });
-                        egui::ScrollArea::horizontal().id_salt(index).show(ui, |ui| {
-                            ui.add(egui::Label::new(egui::RichText::new(&code).monospace()).extend().selectable(true));
-                        });
-                    });
-            }
-        }
-    }
+    markdown::show(ui, message);
     if ui.add(egui::Button::new(egui::RichText::new("Copy reply").small().color(MUTED)).frame(false)).clicked() {
         ui.ctx().copy_text(message.to_owned());
     }
@@ -703,58 +716,9 @@ fn failed(ui: &mut egui::Ui, failure: &Failure) -> Option<Action> {
     action
 }
 
-#[derive(Debug, PartialEq)]
-enum Block {
-    Text(String),
-    Code { language: String, code: String },
-}
-
-/// Splits a reply on Markdown code fences. Everything else is shown as written.
-fn blocks(message: &str) -> Vec<Block> {
-    fn flush(lines: &mut Vec<&str>, found: &mut Vec<Block>) {
-        let text = lines.join("\n");
-        if !text.trim().is_empty() { found.push(Block::Text(text.trim_matches('\n').to_owned())); }
-        lines.clear();
-    }
-    let mut found = Vec::new();
-    let mut lines = Vec::new();
-    let mut language: Option<String> = None;
-    for line in message.lines() {
-        match (line.trim_start().strip_prefix("```"), language.take()) {
-            (Some(label), None) => {
-                flush(&mut lines, &mut found);
-                language = Some(label.trim().to_owned());
-            }
-            (Some(rest), Some(label)) if rest.trim().is_empty() => {
-                found.push(Block::Code { language: label, code: lines.join("\n") });
-                lines.clear();
-            }
-            (_, open) => {
-                language = open;
-                lines.push(line);
-            }
-        }
-    }
-    match language {
-        // A reply cut off inside a fence is still code.
-        Some(language) => found.push(Block::Code { language, code: lines.join("\n") }),
-        None => flush(&mut lines, &mut found),
-    }
-    found
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn separates_code_from_prose() {
-        let code = |language: &str, code: &str| Block::Code { language: language.into(), code: code.into() };
-        assert_eq!(blocks("Before\n\n```lua\nlocal a\n\n  return a\n```\nAfter"),
-            vec![Block::Text("Before".into()), code("lua", "local a\n\n  return a"), Block::Text("After".into())]);
-        assert_eq!(blocks("```\nunfinished"), vec![code("", "unfinished")]);
-        assert_eq!(blocks("plain"), vec![Block::Text("plain".into())]);
-    }
 
     /// Drives the real chat screen without a window.
     struct Screen {
@@ -854,6 +818,25 @@ mod tests {
 
         screen.app.show_history(json!({"assistant": "codex", "thread": thread, "turns": [["first", "answered"]]}));
         assert!(screen.app.chat_error.is_none());
+    }
+
+    #[test]
+    fn a_chat_reads_its_own_vaults_and_otherwise_its_sections() {
+        let mut screen = Screen::new();
+        screen.app.sections.sections.push(crate::sidebar::Section {
+            id: "games".into(), vaults: vec!["roblox".into()], ..Default::default()
+        });
+        let key = chat_key(&screen.app.current());
+        assert!(screen.app.chat_vaults(&key, None).is_empty(), "nothing is read until it is picked");
+        assert_eq!(screen.app.chat_vaults(&key, Some("games")), ["roblox"]);
+        screen.app.set_chat_vaults(&screen.ctx, key.clone(), Some(Vec::new()));
+        assert!(screen.app.chat_vaults(&key, Some("games")).is_empty(), "unticking beats the section");
+        // Switching AI before sending keeps the choice on the new, empty chat.
+        screen.app.set_chat_vaults(&screen.ctx, key.clone(), Some(vec!["work".into()]));
+        screen.app.thread = Some(uuid::Uuid::new_v4());
+        screen.app.carry_vaults(&screen.ctx, &key, true);
+        assert_eq!(screen.app.chat_vaults(&chat_key(&screen.app.current()), None), ["work"]);
+        assert!(!screen.app.sections.vaults.contains_key(&key));
     }
 
     #[test]

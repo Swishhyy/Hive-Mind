@@ -28,6 +28,9 @@ pub(super) struct Request {
     thread: Option<uuid::Uuid>,
     skill: Option<String>,
     section: Option<String>,
+    /// The imported vaults this chat reads, by folder name.
+    #[serde(default)]
+    vaults: Vec<String>,
 }
 
 pub(super) struct Turn {
@@ -120,6 +123,9 @@ fn launch(app: &App, user: &Identity, project: &Project, id: String, request: Re
         .map_err(|_| err(StatusCode::CONFLICT, Code::Task, "Server capacity reached"))?;
     let mut config = config(project).map_err(task_error)?;
     restrict(user, &config)?;
+    // Only a vault that is really there counts.
+    config.chat_vaults = Some(memory::vaults(&config.vault).into_iter().map(|(folder, _)| folder)
+        .filter(|folder| request.vaults.contains(folder)).collect());
     if !valid_id(&request.with) {
         return Err(err(StatusCode::BAD_REQUEST, Code::Configuration, "Invalid AI name"));
     }

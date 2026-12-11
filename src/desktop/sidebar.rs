@@ -19,6 +19,9 @@ pub(super) struct Section {
     /// The AIs the head may use here. Empty means all of them.
     #[serde(default)]
     pub(super) members: Vec<String>,
+    /// The imported vaults its chats read. Empty means none.
+    #[serde(default)]
+    pub(super) vaults: Vec<String>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -28,6 +31,23 @@ pub(super) struct Sections {
     /// Chat key to section id.
     #[serde(default)]
     pub(super) chats: BTreeMap<String, String>,
+    /// Chat key to the vaults picked for that chat, in place of its section's.
+    #[serde(default)]
+    pub(super) vaults: BTreeMap<String, Vec<String>>,
+}
+
+/// A tick box for each vault. Returns the new list when one is ticked or unticked.
+pub(super) fn vault_ticks(ui: &mut egui::Ui, vaults: &[(String, String)], on: &[String]) -> Option<Vec<String>> {
+    let mut changed = None;
+    for (id, name) in vaults {
+        let mut ticked = on.contains(id);
+        if ui.checkbox(&mut ticked, name).changed() {
+            let mut list: Vec<String> = on.iter().filter(|other| *other != id).cloned().collect();
+            if ticked { list.push(id.clone()); }
+            changed = Some(list);
+        }
+    }
+    changed
 }
 
 enum Do {
@@ -38,12 +58,46 @@ enum Do {
     Rename(String, String),
     Remove(String),
     Toggle(String, String),
+    ChatVaults(String, Option<Vec<String>>),
+    SectionVaults(String, Vec<String>),
 }
 
 impl App {
     fn save_sections(&mut self, ctx: &egui::Context) {
         let path = self.path("sections");
         self.start(ctx, "saved_sections", Method::PUT, path, Some(json!(self.sections)));
+    }
+
+    /// The imported vaults the server has: each folder and what to call it.
+    pub(super) fn vaults(&self) -> Vec<(String, String)> {
+        self.workspace["vaults"].as_array().into_iter().flatten()
+            .filter_map(|vault| Some((vault["id"].as_str()?.to_owned(), vault["name"].as_str()?.to_owned())))
+            .collect()
+    }
+
+    /// What a chat reads: its own choice, otherwise its section's, otherwise nothing imported.
+    pub(super) fn chat_vaults(&self, key: &str, section: Option<&str>) -> Vec<String> {
+        self.sections.vaults.get(key).cloned().unwrap_or_else(|| {
+            section.and_then(|id| self.sections.sections.iter().find(|s| s.id == id))
+                .map(|s| s.vaults.clone()).unwrap_or_default()
+        })
+    }
+
+    /// Sets a chat's own choice, or with None goes back to its section's.
+    pub(super) fn set_chat_vaults(&mut self, ctx: &egui::Context, key: String, vaults: Option<Vec<String>>) {
+        match vaults {
+            Some(vaults) => { self.sections.vaults.insert(key, vaults); }
+            None => { self.sections.vaults.remove(&key); }
+        }
+        self.save_sections(ctx);
+    }
+
+    /// Switching AI starts a new chat, which keeps the vaults picked for the one on screen.
+    pub(super) fn carry_vaults(&mut self, ctx: &egui::Context, old: &str, unsent: bool) {
+        let Some(picked) = self.sections.vaults.get(old).cloned() else { return };
+        if unsent { self.sections.vaults.remove(old); }
+        let key = chat_key(&(self.with.clone(), self.thread));
+        self.set_chat_vaults(ctx, key, Some(picked));
     }
 
     /// Puts a chat in a section, or back under recent chats.
@@ -167,8 +221,9 @@ impl App {
             // Right-clicking the empty space below also offers the two basics.
             let rest = ui.available_size().max(egui::vec2(0.0, 40.0));
             ui.allocate_response(rest, egui::Sense::click()).context_menu(|ui| {
-                if ui.button("New chat").clicked() { action = Some(Do::NewChat(None)); ui.close_menu(); }
-                if ui.button("New section").clicked() { action = Some(Do::NewSection(None)); ui.close_menu(); }
+                menu(ui);
+                if menu_item(ui, icons::PLUS, "New chat", TEXT) { action = Some(Do::NewChat(None)); }
+                if menu_item(ui, icons::FOLDER_PLUS, "New section", TEXT) { action = Some(Do::NewSection(None)); }
             });
         });
         if let Some(action) = action {
@@ -200,26 +255,43 @@ impl App {
             *action = Some(Do::Open(row.chat.clone()));
         }
         let key = chat_key(&row.chat);
+        let vaults = self.vaults();
         response.context_menu(|ui| {
-            if ui.button("New chat").clicked() { *action = Some(Do::NewChat(None)); ui.close_menu(); }
-            if ui.button("New section with this chat").clicked() {
-                *action = Some(Do::NewSection(Some(key.clone())));
-                ui.close_menu();
+            menu(ui);
+            menu_note(ui, &row.title);
+            let section = self.sections.chats.get(&key);
+            if !vaults.is_empty() {
+                ui.menu_button(format!("{}   Vaults", icons::NOTEBOOK), |ui| {
+                    menu(ui);
+                    let on = self.chat_vaults(&key, section.map(String::as_str));
+                    if let Some(list) = vault_ticks(ui, &vaults, &on) {
+                        *action = Some(Do::ChatVaults(key.clone(), Some(list)));
+                    }
+                    if section.is_some() && self.sections.vaults.contains_key(&key)
+                        && menu_item(ui, icons::ARROW_COUNTER_CLOCKWISE, "Same as the section", TEXT)
+                    {
+                        *action = Some(Do::ChatVaults(key.clone(), None));
+                    }
+                });
             }
             if !sections.is_empty() {
-                ui.menu_button("Move to", |ui| {
-                    for section in sections {
-                        if ui.button(&section.name).clicked() {
-                            *action = Some(Do::File(key.clone(), Some(section.id.clone())));
-                            ui.close_menu();
+                ui.menu_button(format!("{}   Move to", icons::ARROW_BEND_UP_RIGHT), |ui| {
+                    menu(ui);
+                    for target in sections {
+                        if menu_item(ui, icons::FOLDER_SIMPLE, &target.name, TEXT) {
+                            *action = Some(Do::File(key.clone(), Some(target.id.clone())));
                         }
                     }
                 });
             }
-            if self.sections.chats.contains_key(&key) && ui.button("Remove from section").clicked() {
-                *action = Some(Do::File(key.clone(), None));
-                ui.close_menu();
+            if menu_item(ui, icons::FOLDER_PLUS, "New section with this chat", TEXT) {
+                *action = Some(Do::NewSection(Some(key.clone())));
             }
+            if section.is_some() && menu_item(ui, icons::MINUS_CIRCLE, "Remove from section", TEXT) {
+                *action = Some(Do::File(key.clone(), None));
+            }
+            ui.separator();
+            if menu_item(ui, icons::PLUS, "New chat", TEXT) { *action = Some(Do::NewChat(None)); }
         });
     }
 
@@ -234,11 +306,16 @@ impl App {
             return;
         }
         let agents = self.agents();
+        let vaults = self.vaults();
+        let reads: Vec<&str> = vaults.iter().filter(|(id, _)| section.vaults.contains(id)).map(|(_, name)| name.as_str()).collect();
         let sections = self.sections.sections.clone();
         let header = egui::CollapsingHeader::new(egui::RichText::new(&section.name).strong())
             .id_salt(&section.id).default_open(true).show(ui, |ui| {
                 if !section.members.is_empty() {
                     ui.label(egui::RichText::new(section.members.join(", ")).color(MUTED).small());
+                }
+                if !reads.is_empty() {
+                    ui.label(egui::RichText::new(format!("{}  {}", icons::NOTEBOOK, reads.join(", "))).color(MUTED).small());
                 }
                 for row in rows.iter().filter(|row| self.sections.chats.get(&chat_key(&row.chat)) == Some(&section.id)) {
                     self.chat_row(ui, row, &sections, action);
@@ -248,28 +325,39 @@ impl App {
                 }
             });
         header.header_response.context_menu(|ui| {
-            if ui.button("New chat here").clicked() {
+            menu(ui);
+            menu_note(ui, &section.name);
+            if menu_item(ui, icons::PLUS, "New chat here", TEXT) {
                 *action = Some(Do::NewChat(Some(section.id.clone())));
-                ui.close_menu();
             }
-            ui.menu_button("AIs in this section", |ui| {
+            if !vaults.is_empty() {
+                ui.menu_button(format!("{}   Vaults", icons::NOTEBOOK), |ui| {
+                    menu(ui);
+                    if let Some(list) = vault_ticks(ui, &vaults, &section.vaults) {
+                        *action = Some(Do::SectionVaults(section.id.clone(), list));
+                    }
+                    menu_note(ui, "Used by chats in this section");
+                });
+            }
+            ui.menu_button(format!("{}   AIs in this section", icons::USERS_THREE), |ui| {
+                menu(ui);
                 for (id, _) in &agents {
                     let mut on = section.members.contains(id);
                     if ui.checkbox(&mut on, id).changed() {
                         *action = Some(Do::Toggle(section.id.clone(), id.clone()));
                     }
                 }
-                ui.label(egui::RichText::new("None ticked means all of them").color(MUTED).small());
+                menu_note(ui, "None ticked means all of them");
             });
-            if ui.button("Rename").clicked() {
+            if menu_item(ui, icons::PENCIL_SIMPLE, "Rename", TEXT) {
                 self.renaming = Some((section.id.clone(), section.name.clone()));
-                ui.close_menu();
             }
-            if ui.button("New section").clicked() { *action = Some(Do::NewSection(None)); ui.close_menu(); }
-            if ui.button("Delete section (keeps its chats)").clicked() {
+            if menu_item(ui, icons::FOLDER_PLUS, "New section", TEXT) { *action = Some(Do::NewSection(None)); }
+            ui.separator();
+            if menu_item(ui, icons::TRASH, "Delete section", DANGER) {
                 *action = Some(Do::Remove(section.id.clone()));
-                ui.close_menu();
             }
+            menu_note(ui, "Its chats are kept");
         });
     }
 
@@ -279,7 +367,7 @@ impl App {
             Do::Open(chat) => self.open_chat(ctx, chat),
             Do::NewSection(chat) => {
                 let id = uuid::Uuid::new_v4().simple().to_string();
-                self.sections.sections.push(Section { id: id.clone(), name: "New section".into(), members: Vec::new() });
+                self.sections.sections.push(Section { id: id.clone(), name: "New section".into(), ..Section::default() });
                 if let Some(chat) = chat {
                     self.sections.chats.insert(chat, id.clone());
                 }
@@ -306,6 +394,13 @@ impl App {
                         Some(index) => { section.members.remove(index); }
                         None => section.members.push(agent),
                     }
+                }
+                self.save_sections(ctx);
+            }
+            Do::ChatVaults(key, vaults) => self.set_chat_vaults(ctx, key, vaults),
+            Do::SectionVaults(id, vaults) => {
+                if let Some(section) = self.sections.sections.iter_mut().find(|s| s.id == id) {
+                    section.vaults = vaults;
                 }
                 self.save_sections(ctx);
             }

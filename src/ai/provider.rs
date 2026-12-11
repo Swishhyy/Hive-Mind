@@ -34,23 +34,23 @@ pub async fn invoke(provider: &Provider, prompt: &str, cwd: &Path, seconds: u64)
 
 /// Like `invoke`, also saying which model ran, when the tool reports it.
 pub async fn invoke_naming_model(provider: &Provider, prompt: &str, cwd: &Path, seconds: u64) -> Result<(String, Option<String>)> {
-    run(provider, prompt, cwd, seconds, None, &[]).await
+    run(provider, prompt, cwd, seconds, None, &[], false).await
 }
 
 /// Like `invoke`, with the user's folder and whether it may be changed. Only Codex CLI,
 /// Claude Code and Grok Build run there, because only their permissions are known.
 pub async fn invoke_in(provider: &Provider, prompt: &str, cwd: &Path, seconds: u64, folder: Option<(&Path, bool)>) -> Result<String> {
-    Ok(run(provider, prompt, cwd, seconds, folder, &[]).await?.0)
+    Ok(run(provider, prompt, cwd, seconds, folder, &[], false).await?.0)
 }
 
 /// Like `invoke_in`, also handing a command-line AI the MCP servers it may use.
 pub async fn invoke_with(provider: &Provider, prompt: &str, cwd: &Path, seconds: u64, folder: Option<(&Path, bool)>,
     tools: &[(String, crate::mcp::Server)]) -> Result<String> {
-    Ok(run(provider, prompt, cwd, seconds, folder, tools).await?.0)
+    Ok(run(provider, prompt, cwd, seconds, folder, tools, true).await?.0)
 }
 
 async fn run(provider: &Provider, prompt: &str, cwd: &Path, seconds: u64, folder: Option<(&Path, bool)>,
-    tools: &[(String, crate::mcp::Server)]) -> Result<(String, Option<String>)> {
+    tools: &[(String, crate::mcp::Server)], chat: bool) -> Result<(String, Option<String>)> {
     timeout(Duration::from_secs(seconds), async {
         if let Provider::Command { program, args, account, model, effort } = provider {
             let connector = cli::Connector::identify(program, args);
@@ -79,6 +79,12 @@ async fn run(provider: &Provider, prompt: &str, cwd: &Path, seconds: u64, folder
                 }
                 _ => folder,
             };
+            // A chat with no folder starts somewhere empty too, not beside the notes it was not given.
+            if chat && connector.is_some() && folder.is_none() && empty.is_none() {
+                let place = cwd.join(".hive").join("no-files");
+                std::fs::create_dir_all(&place)?;
+                empty = Some(place);
+            }
             // Claude Code's streamed form also reports the model and the account's usage.
             let streamed = connector == Some(cli::Connector::Claude);
             if streamed {

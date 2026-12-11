@@ -115,7 +115,19 @@ impl App {
         use hive_mind::vault_import::Import;
 
         ui.heading("Memory");
-        ui.label(egui::RichText::new("Notes in this vault are available to your assistants as project context.").color(MUTED));
+        ui.label(egui::RichText::new("A chat reads an imported vault only when you tick it for that chat or its section.").color(MUTED));
+        let vaults = self.vaults();
+        if !vaults.is_empty() {
+            ui.add_space(8.0);
+            card(ui, |ui| {
+                ui.strong("Your vaults");
+                for (_, name) in &vaults {
+                    ui.label(format!("{}   {name}", egui_phosphor::regular::NOTEBOOK));
+                }
+                ui.label(egui::RichText::new("Tick one with the button under the message box, or right-click a chat or section.")
+                    .color(MUTED).small());
+            });
+        }
         ui.add_space(8.0);
         let mut import = None;
         card(ui, |ui| {
