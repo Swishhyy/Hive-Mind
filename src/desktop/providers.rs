@@ -346,6 +346,8 @@ fn service_picker(ui: &mut egui::Ui, form: &mut Form, detected: &Value) {
 
 pub(super) enum Test {
     Running,
+    /// A terminal was opened for it, and this says what to do there.
+    Waiting(String),
     Passed(String),
     Failed(String),
 }
@@ -715,6 +717,10 @@ impl App {
                 self.usage_line(ui, name, kind);
                 match self.tests.get(name) {
                     Some(Test::Running) => { ui.horizontal(|ui| { ui.spinner(); ui.label("Testing…"); }); }
+                    Some(Test::Waiting(text)) => {
+                        ui.add(egui::Label::new(egui::RichText::new(text).color(HONEY)).wrap());
+                        sign_in = ui.button("Open sign-in").clicked();
+                    }
                     Some(Test::Passed(text)) => {
                         ui.add(egui::Label::new(egui::RichText::new(text).color(GOOD)).wrap().selectable(true));
                     }
@@ -734,8 +740,8 @@ impl App {
                     None => {}
                 }
             });
-            if sign_in { self.sign_in(Kind::of(&agent["provider"]), &agent["provider"]); }
-            if install { self.install_tool(Kind::of(&agent["provider"])); }
+            if sign_in { self.sign_in(Some(name), Kind::of(&agent["provider"]), &agent["provider"]); }
+            if install { self.install_tool(Some(name), Kind::of(&agent["provider"])); }
             if test { self.test(ctx, name); }
             if edit { self.provider_form = Some(self.edit_form(name, agent)); }
         }
@@ -1010,7 +1016,7 @@ impl App {
             if kind.connector().is_some() && self.can_open_terminal() && changed
                 && signin::new_account(&config, name, &provider)
             {
-                self.sign_in(kind, &provider);
+                self.sign_in(Some(name), kind, &provider);
             } else {
                 self.sign_in_next = (!form.editing).then(|| name.to_owned());
                 self.test(ctx, name);

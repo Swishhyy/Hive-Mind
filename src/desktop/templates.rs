@@ -238,7 +238,8 @@ impl App {
             }
             let runs: Vec<String> = chosen.ais.iter().filter(|ai| ai.is_command()).map(Ai::kind).collect();
             if !runs.is_empty() {
-                ui.label(egui::RichText::new(format!("Importing lets {} run on this computer.", runs.join(" and "))).color(MUTED));
+                let signs_in = if self.can_open_terminal() { " If one is not signed in, its sign-in window opens." } else { "" };
+                ui.label(egui::RichText::new(format!("Importing lets {} run on this computer.{signs_in}", runs.join(" and "))).color(MUTED));
             }
             if chosen.ais.iter().any(|ai| ai.service().is_some()) {
                 ui.label(egui::RichText::new("API AIs send your messages to that company and are billed to your key.").color(MUTED));
@@ -299,7 +300,10 @@ impl App {
             }
             self.config = Some(config.clone());
             let path = self.path("config");
+            let imported = chosen.ais.iter().filter(|ai| ai.is_command())
+                .map(|ai| config["agents"][ai.name.as_str()]["provider"].clone()).collect();
             self.start(ctx, "config_saved", Method::PUT, path, Some(config));
+            self.sign_in_missing(imported);
         }
         self.get(ctx, "skills", "skills");
         self.get(ctx, "roles", "library/roles");

@@ -1,6 +1,6 @@
 //! Opens a terminal on this computer to sign an AI's tool in, or to install it.
 
-use super::providers::Kind;
+use super::providers::{Kind, Test};
 use super::App;
 use hive_mind::cli;
 use serde_json::Value;
@@ -26,8 +26,16 @@ impl App {
         cfg!(windows) && self.local_server_lifetime.is_some()
     }
 
+    /// Says what to do next on that AI's card, or at the top when there is no AI yet.
+    fn waiting(&mut self, name: Option<&str>, text: String) {
+        match name {
+            Some(name) => { self.tests.insert(name.to_owned(), Test::Waiting(text)); }
+            None => self.notice = text,
+        }
+    }
+
     /// Opens the tool's own sign-in, or says why it could not. `provider` is as stored.
-    pub(super) fn sign_in(&mut self, kind: Kind, provider: &Value) {
+    pub(super) fn sign_in(&mut self, name: Option<&str>, kind: Kind, provider: &Value) {
         let Some(connector) = kind.connector() else { return };
         let program = provider["program"].as_str().filter(|program| !program.is_empty())
             .unwrap_or_else(|| connector.command().0);
@@ -41,15 +49,16 @@ impl App {
             None => Err(anyhow::anyhow!("Run `{}` in a terminal on this computer.", connector.login())),
         });
         match opened {
-            Ok(()) => self.notice = "Finish signing in in the window that opened, then press Test.".into(),
+            Ok(()) => self.waiting(name, "Sign in in the window that opened, then press Test.".into()),
             Err(error) => self.report(&format!("{error:#}")),
         }
     }
 
-    pub(super) fn install_tool(&mut self, kind: Kind) {
+    pub(super) fn install_tool(&mut self, name: Option<&str>, kind: Kind) {
         let Some(connector) = kind.connector() else { return };
         match connector.install_terminal().map(|mut command| command.spawn()) {
-            Some(Ok(_)) => self.notice = format!("Installing {}. When the window is done, press Sign in.", connector.name()),
+            Some(Ok(_)) => self.waiting(name, format!("Installing {} in the window that opened. When it is done, press {}.",
+                connector.name(), if name.is_some() { "Test" } else { "Sign in" })),
             Some(Err(error)) => self.report(&format!("Could not open a terminal: {error}")),
             None => {}
         }
@@ -60,7 +69,27 @@ impl App {
         if self.sign_in_next.take_if(|next| next == name).is_none() { return; }
         if fix_for(report) != Some(Fix::SignIn) || !self.can_open_terminal() { return; }
         let Some(provider) = self.config.as_ref().map(|config| config["agents"][name]["provider"].clone()) else { return };
-        self.sign_in(Kind::of(&provider), &provider);
+        self.sign_in(Some(name), Kind::of(&provider), &provider);
+    }
+
+    /// After a setup is imported: opens the sign-in of each tool that says it has none. Asking
+    /// sends nothing to a model and happens off the window's thread. Grok and Antigravity have
+    /// no way to be asked, so their card offers it after a test.
+    pub(super) fn sign_in_missing(&self, providers: Vec<Value>) {
+        if !self.can_open_terminal() || providers.is_empty() { return; }
+        let root = self.root.clone();
+        std::thread::spawn(move || {
+            let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
+            for provider in providers {
+                let Some(connector) = Kind::of(&provider).connector() else { continue };
+                let program = provider["program"].as_str().unwrap_or_else(|| connector.command().0);
+                let Ok(tool) = cli::resolve(program, &[], &root) else { continue };
+                if !runtime.block_on(cli::signed_out(connector, &tool, &root, "")) { continue; }
+                if let Some(mut command) = tool.sign_in_terminal(connector) {
+                    let _ = command.spawn();
+                }
+            }
+        });
     }
 
     /// The tools that sign in with an account, for the AI Connectors page.
@@ -68,10 +97,10 @@ impl App {
         if !self.can_open_terminal() || kind.connector().is_none() { return; }
         let installed = kind.installed(&self.detected);
         if !installed && !self.detected["tools"].is_null() && ui.button("Install it").clicked() {
-            self.install_tool(kind);
+            self.install_tool(None, kind);
         }
         if ui.button("Sign in").clicked() {
-            self.sign_in(kind, &Value::Null);
+            self.sign_in(None, kind, &Value::Null);
         }
     }
 }
