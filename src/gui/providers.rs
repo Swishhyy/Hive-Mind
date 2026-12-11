@@ -1,5 +1,6 @@
 //! The list of AIs, the form that adds one, and who leads the team.
 
+use super::signin;
 use super::theme::*;
 use super::{App, Page};
 use eframe::egui::{self, Stroke};
@@ -38,6 +39,17 @@ impl Kind {
         match self { Kind::Codex => "codex", Kind::Claude => "claude", Kind::Grok => "grok", Kind::Gemini => "gemini", Kind::Ollama => "local", Kind::Api => "api", Kind::Custom => "custom" }
     }
 
+    /// The tool behind it, for the kinds that sign in with an account.
+    pub(super) fn connector(self) -> Option<Connector> {
+        match self {
+            Kind::Codex => Some(Connector::Codex),
+            Kind::Claude => Some(Connector::Claude),
+            Kind::Grok => Some(Connector::Grok),
+            Kind::Gemini => Some(Connector::Antigravity),
+            Kind::Ollama | Kind::Api | Kind::Custom => None,
+        }
+    }
+
     /// The program and arguments for the tools that sign in with an account.
     fn command(self) -> Option<(&'static str, &'static [&'static str])> {
         match self {
@@ -49,7 +61,7 @@ impl Kind {
         }
     }
 
-    fn of(provider: &Value) -> Kind {
+    pub(super) fn of(provider: &Value) -> Kind {
         match provider["kind"].as_str() {
             Some("ollama") => Kind::Ollama,
             Some("command") => {
@@ -68,7 +80,7 @@ impl Kind {
         }
     }
 
-    fn installed(self, detected: &Value) -> bool {
+    pub(super) fn installed(self, detected: &Value) -> bool {
         let has = |name: &str| detected["tools"].as_array().is_some_and(|tools| tools.iter().any(|t| t == name));
         match self {
             Kind::Codex => has("codex"),
@@ -659,7 +671,7 @@ impl App {
             let detail = self.workspace["agents"].as_array().into_iter().flatten().find(|a| a["id"] == name.as_str())
                 .and_then(|a| a["detail"].as_str()).unwrap_or_default().to_owned();
             let behind = behind_in(&config, name);
-            let (mut test, mut edit) = (false, false);
+            let (mut test, mut edit, mut sign_in, mut install) = (false, false, false, false);
             card(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new(name).strong().size(16.0));
@@ -708,11 +720,22 @@ impl App {
                     }
                     Some(Test::Failed(text)) => {
                         ui.add(egui::Label::new(egui::RichText::new(text).color(DANGER)).wrap().selectable(true));
-                        if ui.button("Copy error").clicked() { ui.ctx().copy_text(text.clone()); }
+                        ui.horizontal(|ui| {
+                            if self.can_open_terminal() && kind.connector().is_some() {
+                                match signin::fix_for(text) {
+                                    Some(signin::Fix::SignIn) => sign_in = ui.add(primary("Sign in")).clicked(),
+                                    Some(signin::Fix::Install) => install = ui.add(primary("Install it")).clicked(),
+                                    None => {}
+                                }
+                            }
+                            if ui.button("Copy error").clicked() { ui.ctx().copy_text(text.clone()); }
+                        });
                     }
                     None => {}
                 }
             });
+            if sign_in { self.sign_in(Kind::of(&agent["provider"]), &agent["provider"]); }
+            if install { self.install_tool(Kind::of(&agent["provider"])); }
             if test { self.test(ctx, name); }
             if edit { self.provider_form = Some(self.edit_form(name, agent)); }
         }
@@ -799,7 +822,7 @@ impl App {
             Kind::Grok => {}
             Kind::Gemini => {
                 ui.label(egui::RichText::new("It can open your folder only when AIs may edit it, because it has no read-only mode.").color(MUTED).small());
-                ui.label(egui::RichText::new("Sign in first: run agy once in a terminal and choose your Google account.").color(MUTED).small());
+                ui.label(egui::RichText::new("Not signed in yet? A window opens for it when you add this.").color(MUTED).small());
             }
             Kind::Codex | Kind::Claude => {
                 ui.add_space(6.0);
@@ -811,7 +834,7 @@ impl App {
                 });
                 if form.separate_account {
                     ui.add(egui::TextEdit::singleline(&mut form.account).desired_width(300.0).hint_text("a short name, such as work"));
-                    ui.label(egui::RichText::new("The test shows the one command that signs this account in.").color(MUTED).small());
+                    ui.label(egui::RichText::new("A window opens to sign this account in when you add it.").color(MUTED).small());
                 }
             }
         }
@@ -980,7 +1003,18 @@ impl App {
         self.start(ctx, "config_saved", Method::PUT, path, Some(config));
         if test {
             self.tests.remove(name);
-            self.test(ctx, name);
+            let config = self.config.clone().unwrap_or_default();
+            let provider = config["agents"][name]["provider"].clone();
+            let kind = Kind::of(&provider);
+            let changed = provider["account"] != form.original["account"];
+            if kind.connector().is_some() && self.can_open_terminal() && changed
+                && signin::new_account(&config, name, &provider)
+            {
+                self.sign_in(kind, &provider);
+            } else {
+                self.sign_in_next = (!form.editing).then(|| name.to_owned());
+                self.test(ctx, name);
+            }
         }
         self.get(ctx, "usage", "usage");
     }

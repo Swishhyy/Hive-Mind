@@ -18,6 +18,8 @@ mod library_pages;
 mod providers;
 #[path = "gui/settings.rs"]
 mod settings;
+#[path = "gui/signin.rs"]
+mod signin;
 #[path = "gui/sidebar.rs"]
 mod sidebar;
 #[path = "gui/templates.rs"]
@@ -154,6 +156,8 @@ struct App {
     // Settings forms
     provider_form: Option<providers::Form>,
     tests: BTreeMap<String, providers::Test>,
+    /// The AI just added, whose sign-in opens if its first test says it has none.
+    sign_in_next: Option<String>,
     team_form: Option<providers::TeamForm>,
     entry_form: Option<library_pages::EntryForm>,
     skill_form: Option<library_pages::SkillForm>,
@@ -522,7 +526,9 @@ impl App {
                     self.advance(ctx);
                 } else if let Some(agent) = self.pending_tag.strip_prefix("test:") {
                     // A failed test is shown on that AI, not in a popup.
-                    self.tests.insert(agent.to_owned(), providers::Test::Failed(report));
+                    let agent = agent.to_owned();
+                    self.tests.insert(agent.clone(), providers::Test::Failed(report.clone()));
+                    self.after_failed_test(&agent, &report);
                     self.advance(ctx);
                 } else {
                     // Steps that depended on this one must not run.

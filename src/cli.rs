@@ -71,21 +71,60 @@ impl Connector {
         match self { Self::Codex => Some("CODEX_HOME"), Self::Claude => Some("CLAUDE_CONFIG_DIR"), Self::Grok | Self::Antigravity => None }
     }
 
-    fn login(self) -> &'static str {
+    pub fn login(self) -> &'static str {
         match self { Self::Codex => "codex login", Self::Claude => "claude auth login", Self::Grok => "grok login", Self::Antigravity => "agy" }
     }
 
-    fn install(self) -> &'static str {
-        match (self, cfg!(windows)) {
-            (Self::Codex, true) => "powershell -ExecutionPolicy ByPass -c \"irm https://chatgpt.com/codex/install.ps1 | iex\"\n  or: npm install -g @openai/codex",
-            (Self::Codex, false) => "curl -fsSL https://chatgpt.com/codex/install.sh | sh\n  or: npm install -g @openai/codex",
-            (Self::Claude, true) => "irm https://claude.ai/install.ps1 | iex   (in PowerShell)",
+    /// The company's own install command.
+    fn install_script(self, windows: bool) -> &'static str {
+        match (self, windows) {
+            (Self::Codex, true) => "irm https://chatgpt.com/codex/install.ps1 | iex",
+            (Self::Codex, false) => "curl -fsSL https://chatgpt.com/codex/install.sh | sh",
+            (Self::Claude, true) => "irm https://claude.ai/install.ps1 | iex",
             (Self::Claude, false) => "curl -fsSL https://claude.ai/install.sh | bash",
-            (Self::Grok, true) => "irm https://x.ai/cli/unified/install.ps1 | iex   (in PowerShell)",
+            (Self::Grok, true) => "irm https://x.ai/cli/unified/install.ps1 | iex",
             (Self::Grok, false) => "curl -fsSL https://x.ai/cli/unified/install.sh | bash",
-            (Self::Antigravity, true) => "irm https://antigravity.google/cli/install.ps1 | iex   (in PowerShell)",
+            (Self::Antigravity, true) => "irm https://antigravity.google/cli/install.ps1 | iex",
             (Self::Antigravity, false) => "curl -fsSL https://antigravity.google/cli/install.sh | bash",
         }
+    }
+
+    fn install(self) -> String {
+        let mut text = self.install_script(cfg!(windows)).to_owned();
+        if cfg!(windows) { text.push_str("   (in PowerShell)"); }
+        if self == Self::Codex { text.push_str("\n  or: npm install -g @openai/codex"); }
+        text
+    }
+
+    /// A window that installs the tool. None where Hive Mind cannot open one.
+    pub fn install_terminal(self) -> Option<std::process::Command> {
+        let script = self.install_script(true);
+        let mut command = terminal(script, script)?;
+        // Codex's installer otherwise stops to ask questions and offers to start itself.
+        command.env("CODEX_NON_INTERACTIVE", "1");
+        Some(command)
+    }
+}
+
+/// A new console window that says what it is about to run, runs it and stays open, so its
+/// answer can be read. `shown` and `script` are always Hive Mind's own text. None outside
+/// Windows, where there is no one terminal to open.
+fn terminal(shown: &str, script: &str) -> Option<std::process::Command> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let windows = env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
+        let mut command = std::process::Command::new(windows.join(r"System32\WindowsPowerShell\v1.0\powershell.exe"));
+        command.args(["-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-NoExit", "-Command"])
+            .arg(format!("Write-Host '> {shown}'; {script}"))
+            .creation_flags(0x0000_0010);
+        if let Some(home) = env::var_os("USERPROFILE") { command.current_dir(home); }
+        Some(command)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (shown, script);
+        None
     }
 }
 
@@ -132,6 +171,23 @@ impl Executable {
         #[cfg(windows)]
         command.creation_flags(0x0800_0000);
         command
+    }
+
+    /// A window that runs the tool's own sign-in, for the account this is set to. The person
+    /// signs in there; nothing is read back.
+    pub fn sign_in_terminal(&self, connector: Connector) -> Option<std::process::Command> {
+        // Paths go through variables, so no part of one is read as PowerShell.
+        let mut script = String::from("& $env:HIVE_TOOL");
+        if !self.leading.is_empty() { script.push_str(" $env:HIVE_TOOL_SCRIPT"); }
+        for word in connector.login().split_whitespace().skip(1) {
+            script.push(' ');
+            script.push_str(word);
+        }
+        let mut command = terminal(connector.login(), &script)?;
+        command.env("HIVE_TOOL", &self.program);
+        if let Some(first) = self.leading.first() { command.env("HIVE_TOOL_SCRIPT", first); }
+        if let Some((variable, folder)) = &self.account { command.env(variable, folder); }
+        Some(command)
     }
 
     /// Uses a named account. The tool signs in and stores credentials in that folder itself;
@@ -1075,6 +1131,26 @@ mod tests {
             {"slug":"h","visibility":"hide","priority":0},{"slug":"a","visibility":"list","priority":1}]}"#;
         assert_eq!(listed_models(catalog), vec![("a".into(), "a".into()), ("b".into(), "B".into())]);
         assert!(listed_models(b"not json").is_empty());
+    }
+
+    #[test]
+    fn the_installer_uses_the_same_install_commands() {
+        let installer = include_str!("../packaging/windows.iss");
+        for connector in [Connector::Codex, Connector::Claude, Connector::Grok, Connector::Antigravity] {
+            assert!(installer.contains(connector.install_script(true)), "{}", connector.name());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_sign_in_window_keeps_paths_out_of_the_script() {
+        let mut tool = Executable::direct(r"C:\odd'; Remove-Item x\codex.exe".into());
+        tool.account = Some(("CODEX_HOME", r"C:\accounts\work".into()));
+        let command = tool.sign_in_terminal(Connector::Codex).unwrap();
+        let script = command.get_args().last().unwrap().to_string_lossy().into_owned();
+        assert_eq!(script, "Write-Host '> codex login'; & $env:HIVE_TOOL login");
+        let set: Vec<_> = command.get_envs().map(|(name, _)| name.to_string_lossy().into_owned()).collect();
+        assert!(set.contains(&"HIVE_TOOL".to_owned()) && set.contains(&"CODEX_HOME".to_owned()));
     }
 
     #[test]

@@ -46,9 +46,12 @@ impl App {
                         }
                     });
                 }
-                if ui.button("Set up in Hive Mind").clicked() {
-                    set_up = Some(kind);
-                }
+                ui.horizontal(|ui| {
+                    if let Some(kind) = kind { self.connector_buttons(ui, kind); }
+                    if ui.button("Set up in Hive Mind").clicked() {
+                        set_up = Some(kind);
+                    }
+                });
             });
         }
         if let Some(Some(kind)) = set_up {
