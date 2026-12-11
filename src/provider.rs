@@ -8,10 +8,20 @@ pub async fn invoke(provider: &Provider, prompt: &str, cwd: &Path, seconds: u64)
     timeout(Duration::from_secs(seconds), async {
         match provider {
             Provider::Ollama { endpoint, model } => {
-                let response: Value = reqwest::Client::new()
+                let reply = reqwest::Client::new()
                     .post(format!("{}/api/chat", endpoint.trim_end_matches('/')))
                     .json(&json!({"model":model,"stream":false,"messages":[{"role":"user","content":prompt}]}))
-                    .send().await?.error_for_status()?.json().await?;
+                    .send().await.with_context(|| format!("Cannot reach Ollama at {endpoint}. Start Ollama on the Hive-Mind server, or change the endpoint in AI Providers"))?;
+                if reply.status() == reqwest::StatusCode::NOT_FOUND {
+                    let detail = reply.json::<Value>().await.ok()
+                        .and_then(|body| body["error"].as_str().map(str::to_owned));
+                    match detail {
+                        Some(detail) if detail.contains("model") && detail.contains("not found") => bail!("Ollama says: {detail}. On the Hive-Mind server run `ollama pull {model}`, or choose an installed model in Settings > AI Providers."),
+                        detail => bail!("{endpoint} answered 404 Not Found{}. Check the Ollama endpoint in Settings > AI Providers.",
+                            detail.map(|text| format!(" ({text})")).unwrap_or_default()),
+                    }
+                }
+                let response: Value = reply.error_for_status()?.json().await?;
                 response["message"]["content"].as_str().map(str::to_owned)
                     .context("Missing Ollama message content")
             }
@@ -107,4 +117,27 @@ pub async fn models(provider:&Provider)->Result<Vec<String>>{
     let data:Value=request.send().await?.error_for_status()?.json().await?;
     let (items,key)=if matches!(provider,Provider::Ollama{..}){(&data["models"],"name")}else{(&data["data"],"id")};
     Ok(items.as_array().context("Invalid model list")?.iter().filter_map(|m|m[key].as_str().map(str::to_owned)).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn ollama_404_suggests_a_download_only_for_a_missing_model() {
+        use axum::{http::StatusCode, routing::post, Json, Router};
+        let app = Router::new()
+            .route("/api/chat", post(|| async { (StatusCode::NOT_FOUND, Json(json!({"error":"model 'absent' not found"}))) }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let ask = |endpoint: String| async move {
+            let provider = Provider::Ollama { endpoint, model: "absent".into() };
+            invoke(&provider, "hello", Path::new("."), 30).await.unwrap_err().to_string()
+        };
+        assert!(ask(address.clone()).await.contains("ollama pull absent"));
+        let wrong_path = ask(format!("{address}/wrong")).await;
+        assert!(wrong_path.contains("Check the Ollama endpoint") && !wrong_path.contains("pull"), "{wrong_path}");
+        server.abort();
+    }
 }
