@@ -957,10 +957,13 @@ impl App {
         let provider = provider_of(form);
         let test = needs_test(form);
         let name = form.name.as_str();
+        // The editor tools are ticked on their own page, so editing an AI must keep them.
+        let tools = config["agents"][name]["mcp"].clone();
         config["agents"][name] = json!({
             "role": "general", "rules": form.extra, "rule_files": form.rules,
             "provider": provider, "concurrency": form.slots,
         });
+        if tools.is_array() { config["agents"][name]["mcp"] = tools; }
         if form.allow {
             let key = if form.kind == Kind::Api { "allow_external_api" } else { "allow_command_agents" };
             config["autonomy"][key] = json!(true);

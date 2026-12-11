@@ -10,6 +10,8 @@ mod updater;
 mod chat;
 #[path = "gui/folder.rs"]
 mod folder_picker;
+#[path = "gui/mcp.rs"]
+mod mcp_page;
 #[path = "gui/library.rs"]
 mod library_pages;
 #[path = "gui/providers.rs"]
@@ -156,10 +158,7 @@ struct App {
     notice: String,
     memory_query: String,
     instructions: String,
-    mcp_server: String,
-    mcp_tool: String,
-    mcp_args: String,
-    mcp_approved: bool,
+    mcp_form: Option<mcp_page::Form>,
     output: String,
     /// Closing the window keeps the app running beside the clock.
     close_to_tray: bool,
@@ -191,7 +190,6 @@ impl App {
             url: std::env::var("HIVE_API_URL").unwrap_or_else(|_| "http://127.0.0.1:8787".into()),
             token: std::env::var("HIVE_API_TOKEN").unwrap_or_default(),
             thread: Some(uuid::Uuid::new_v4()),
-            mcp_args: "{}".into(),
             #[cfg(windows)]
             startup_update: startup_update_enabled(),
             ..Self::default()
@@ -416,6 +414,7 @@ impl App {
         self.team_form = None;
         self.entry_form = None;
         self.skill_form = None;
+        self.mcp_form = None;
         self.notice.clear();
         self.memory_query.clear();
         self.instructions.clear();
@@ -440,6 +439,7 @@ impl App {
         self.provider_form = None;
         self.entry_form = None;
         self.skill_form = None;
+        self.mcp_form = None;
         self.team_form = None;
         if page == Page::Chat {
             self.focus_composer = true;
@@ -456,7 +456,7 @@ impl App {
                 self.get(ctx, "detect", "detect");
                 self.get(ctx, "usage", "usage");
             }
-            Page::Team | Page::Advanced => self.get(ctx, "config", "config"),
+            Page::Team | Page::Advanced | Page::Tools => self.get(ctx, "config", "config"),
             Page::Git => {
                 self.get(ctx, "config", "config");
                 // The folder may have gained or lost a repository since it was chosen.
@@ -501,6 +501,9 @@ impl App {
                 } else if matches!(self.pending_tag.as_str(), "config" | "detect" | "usage") {
                     if self.pending_tag == "config" { self.notice = report; }
                     if self.pending_tag == "usage" { self.usage = serde_json::json!({}); }
+                    self.advance(ctx);
+                } else if self.pending_tag == "mcp_check" {
+                    if let Some(form) = &mut self.mcp_form { form.checked = Some((false, report)); }
                     self.advance(ctx);
                 } else if let Some(agent) = self.pending_tag.strip_prefix("test:") {
                     // A failed test is shown on that AI, not in a popup.
@@ -560,6 +563,7 @@ impl App {
                 self.refresh_workspace(ctx);
                 self.get(ctx, "config", "config");
             }
+            "mcp_check" => self.mcp_checked(&value),
             "autostart" => self.save_autostart(ctx, value),
             "folder_config" => self.save_folder(ctx, value),
             "github_repos" => {

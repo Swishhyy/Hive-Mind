@@ -2,6 +2,7 @@ pub mod model;
 pub mod policy;
 pub mod discovery;
 pub mod mcp;
+pub mod mcp_catalog;
 pub mod memory;
 pub mod provider;
 pub mod scheduler;

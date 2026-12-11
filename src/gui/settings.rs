@@ -57,34 +57,6 @@ impl App {
         }
     }
 
-    pub(super) fn tools_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.heading("Tools & MCP");
-        if ui.button("Discover tools").clicked() {
-            self.get(ctx, "tools", "tools");
-        }
-        field(ui, "Configured MCP server");
-        ui.text_edit_singleline(&mut self.mcp_server);
-        field(ui, "Tool name (leave blank to list tools)");
-        ui.text_edit_singleline(&mut self.mcp_tool);
-        field(ui, "Arguments");
-        ui.text_edit_multiline(&mut self.mcp_args);
-        ui.checkbox(&mut self.mcp_approved, "Approve MCP operation");
-        if ui.add_enabled(!self.mcp_server.trim().is_empty(), egui::Button::new("Invoke")).clicked() {
-            match serde_json::from_str::<Value>(&self.mcp_args) {
-                Ok(arguments) => {
-                    let tool = (!self.mcp_tool.trim().is_empty()).then(|| self.mcp_tool.trim());
-                    let request = json!({"server": self.mcp_server.trim(), "tool": tool, "arguments": arguments, "approved": self.mcp_approved});
-                    self.output.clear();
-                    self.mcp_approved = false;
-                    let path = self.path("mcp");
-                    self.start(ctx, "mcp", Method::POST, path, Some(request));
-                }
-                Err(error) => self.report(error),
-            }
-        }
-        self.show_output(ui);
-    }
-
     fn show_output(&mut self, ui: &mut egui::Ui) {
         if !self.output.is_empty() {
             ui.separator();

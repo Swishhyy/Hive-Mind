@@ -32,16 +32,23 @@ pub async fn invoke(provider: &Provider, prompt: &str, cwd: &Path, seconds: u64)
 
 /// Like `invoke`, also saying which model ran, when the tool reports it.
 pub async fn invoke_naming_model(provider: &Provider, prompt: &str, cwd: &Path, seconds: u64) -> Result<(String, Option<String>)> {
-    run(provider, prompt, cwd, seconds, None).await
+    run(provider, prompt, cwd, seconds, None, &[]).await
 }
 
 /// Like `invoke`, with the user's folder and whether it may be changed. Only Codex CLI,
 /// Claude Code and Grok Build run there, because only their permissions are known.
 pub async fn invoke_in(provider: &Provider, prompt: &str, cwd: &Path, seconds: u64, folder: Option<(&Path, bool)>) -> Result<String> {
-    Ok(run(provider, prompt, cwd, seconds, folder).await?.0)
+    Ok(run(provider, prompt, cwd, seconds, folder, &[]).await?.0)
 }
 
-async fn run(provider: &Provider, prompt: &str, cwd: &Path, seconds: u64, folder: Option<(&Path, bool)>) -> Result<(String, Option<String>)> {
+/// Like `invoke_in`, also handing a command-line AI the MCP servers it may use.
+pub async fn invoke_with(provider: &Provider, prompt: &str, cwd: &Path, seconds: u64, folder: Option<(&Path, bool)>,
+    tools: &[(String, crate::mcp::Server)]) -> Result<String> {
+    Ok(run(provider, prompt, cwd, seconds, folder, tools).await?.0)
+}
+
+async fn run(provider: &Provider, prompt: &str, cwd: &Path, seconds: u64, folder: Option<(&Path, bool)>,
+    tools: &[(String, crate::mcp::Server)]) -> Result<(String, Option<String>)> {
     timeout(Duration::from_secs(seconds), async {
         if let Provider::Command { program, args, account, model, effort } = provider {
             let connector = cli::Connector::identify(program, args);
@@ -77,6 +84,11 @@ async fn run(provider: &Provider, prompt: &str, cwd: &Path, seconds: u64, folder
                     .chain(cli::without_output_format(&args)).collect();
             }
             let folder = empty.as_deref().or(folder.map(|(_, path, _)| path));
+            // Claude Code reads its list from a file, kept only for this run.
+            let list = cwd.join(".hive").join("mcp").join(format!("{}.json", uuid::Uuid::new_v4()));
+            // It may hold headers, so it goes even if this run is stopped or times out.
+            let _list = Removed(list.clone());
+            args = cli::tool_args(connector, &args, tools, &list)?;
             let result = command(program, &args, account.as_deref(), prompt, cwd, folder).await;
             if !streamed { return Ok((result?, None)); }
             return claude_result(result, cwd, account.as_deref(), model.as_deref().unwrap_or_default());
@@ -114,6 +126,14 @@ async fn run(provider: &Provider, prompt: &str, cwd: &Path, seconds: u64, folder
         };
         Ok((text?, None))
     }).await.context("Agent timed out")?
+}
+
+/// Deletes the file when dropped.
+struct Removed(std::path::PathBuf);
+impl Drop for Removed {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 fn api_key(name: &str) -> Result<String> {

@@ -261,15 +261,17 @@ fn stands_in(request: &Request<'_>, first: &str, other: &str) -> bool {
 /// One agent answering by itself, without a team. The user picked it, so nobody stands in.
 pub async fn direct(request: &Request<'_>, agent: &str) -> Result<String> {
     let prompt = format!("{}User:\n{}", briefing(request, agent, Job::Direct, true)?, request.message);
-    ask(request, agent, prompt, true).await
+    ask(request, agent, prompt, true, true).await
 }
 
-/// `may_edit` is false for planning, advice and review, which only need to read.
-async fn ask(request: &Request<'_>, agent: &str, prompt: String, may_edit: bool) -> Result<String> {
+/// `may_edit` is false for planning, advice and review, which only need to read. `tools` says
+/// whether the AI gets its editor tools, which can change things whatever `may_edit` says.
+async fn ask(request: &Request<'_>, agent: &str, prompt: String, may_edit: bool, tools: bool) -> Result<String> {
     let profile = request.config.agents.get(agent).context("Unknown AI")?;
     request.config.autonomy.provider(&profile.provider)?;
     let folder = request.folder.map(|(path, edits)| (path, edits && may_edit));
-    let output = provider::invoke_in(&profile.provider, &prompt, request.root, request.config.timeout_secs, folder).await?;
+    let tools = if tools { request.config.tools_for(agent) } else { Vec::new() };
+    let output = provider::invoke_with(&profile.provider, &prompt, request.root, request.config.timeout_secs, folder, &tools).await?;
     if output.trim().is_empty() {
         anyhow::bail!("{agent} returned an empty reply");
     }
@@ -295,7 +297,7 @@ fn chain<'a>(config: &'a Config, agent: &'a str, job: Job, down: &[String]) -> V
 
 /// Asks an AI, and if it fails, the others who can do the same job in turn.
 async fn ask_any<P: Fn(&str) -> Result<String> + Sync>(request: &Request<'_>, agent: &str, job: Job, progress: &mut Progress,
-    report: Report<'_>, may_edit: bool, prompt: P) -> Result<String> {
+    report: Report<'_>, may_edit: bool, tools: bool, prompt: P) -> Result<String> {
     let mut first = None;
     let mut reason = String::new();
     let candidates: Vec<&str> = chain(request.config, agent, job, &progress.down).into_iter()
@@ -305,7 +307,7 @@ async fn ask_any<P: Fn(&str) -> Result<String> + Sync>(request: &Request<'_>, ag
             progress.phase = format!("{id} is taking over from {}", candidates[index - 1]);
             report(progress);
         }
-        match async { ask(request, id, prompt(id)?, may_edit).await }.await {
+        match async { ask(request, id, prompt(id)?, may_edit, tools).await }.await {
             Ok(output) => {
                 if index > 0 { progress.took_over(candidates[0], id, &reason); }
                 return Ok(output);
@@ -339,6 +341,10 @@ fn roster(request: &Request<'_>, head: &str, members: &[&str]) -> String {
                 Some(_) if edits => " (can read and change the user's files)",
                 Some(_) => " (can read the user's files)",
             });
+        }
+        let tools: Vec<String> = config.tools_for(id).into_iter().map(|(name, _)| name).collect();
+        if !tools.is_empty() {
+            mark.push_str(&format!(" (has editor tools for: {})", tools.join(", ")));
         }
         let strengths: Vec<String> = roles.iter().map(|role| library::strengths(request.root, role)).collect();
         format!("- {id}: {}{mark}\n", strengths.join(" Also: "))
@@ -385,7 +391,9 @@ pub async fn plan(request: &Request<'_>, report: Report<'_>) -> Result<(Plan, Pr
     // With nobody to hand changes to, the orchestrator makes them itself.
     let allowed = request.folder.is_some_and(|(_, edits)| edits);
     let alone = !members.iter().any(|id| reach(config, id, allowed) == 2);
-    let first = ask_any(request, head, Job::Lead, &mut progress, report, alone, |id| {
+    // Likewise the editor tools: the orchestrator uses its own only if no specialist has any.
+    let own_tools = members.iter().all(|id| *id == head || config.tools_for(id).is_empty());
+    let first = ask_any(request, head, Job::Lead, &mut progress, report, alone, own_tools, |id| {
         Ok(format!("{}{}", briefing(request, id, Job::Lead, alone)?, lead_prompt(request, head, &members, advisor, true)))
     }).await?;
     let question = match read(&first) {
@@ -400,7 +408,7 @@ pub async fn plan(request: &Request<'_>, report: Report<'_>) -> Result<(Plan, Pr
         let at = progress.steps.len();
         progress.steps.push(Step { who: advisor.into(), task: question.clone(), status: "working".into(), output: String::new() });
         report(&progress);
-        let advice = ask_any(request, advisor, Job::Advise, &mut progress, report, false, |id| {
+        let advice = ask_any(request, advisor, Job::Advise, &mut progress, report, false, false, |id| {
             Ok(format!("{}You advise the head of a team. Be specific and brief.\nUser:\n{}\nThe head asks:\n{question}",
                 briefing(request, id, Job::Advise, false)?, request.message))
         }).await;
@@ -410,7 +418,7 @@ pub async fn plan(request: &Request<'_>, report: Report<'_>) -> Result<(Plan, Pr
                 progress.steps[at].output = advice.clone();
                 progress.phase = format!("{} is planning", chain(config, head, Job::Lead, &progress.down)[0]);
                 report(&progress);
-                let second = ask_any(request, head, Job::Lead, &mut progress, report, alone, |id| {
+                let second = ask_any(request, head, Job::Lead, &mut progress, report, alone, own_tools, |id| {
                     Ok(format!("{}Advice from {advisor}:\n{advice}\n\n{}",
                         briefing(request, id, Job::Lead, alone)?, lead_prompt(request, head, &members, Some(advisor), false)))
                 }).await?;
@@ -428,7 +436,7 @@ pub async fn plan(request: &Request<'_>, report: Report<'_>) -> Result<(Plan, Pr
             }
         }
     }
-    let direct = ask_any(request, head, Job::Lead, &mut progress, report, alone, |id| {
+    let direct = ask_any(request, head, Job::Lead, &mut progress, report, alone, own_tools, |id| {
         Ok(format!("{}Answer the user yourself, in plain text.\nUser:\n{}", briefing(request, id, Job::Lead, alone)?, request.message))
     }).await?;
     Ok((Plan::Answer(progress.noted(direct)), progress))
@@ -439,7 +447,7 @@ fn is_command(config: &Config, agent: &str) -> bool {
 }
 
 /// One AI that can do a task: its name, how to run it and what to tell it.
-type Attempt = (String, Provider, String);
+type Attempt = (String, Provider, String, Vec<(String, crate::mcp::Server)>);
 
 /// Runs tasks side by side, within limits, and returns how many were done. Command-line
 /// agents can edit files and share the project folder, so only one of them works at a time.
@@ -474,17 +482,17 @@ async fn work(request: &Request<'_>, tasks: &[Assignment], progress: &mut Progre
                 "{}{before}{standing_in}Your task from the head of the team:\n{}\n\nThe user's message:\n{}\n\
                  Handled by others, so do not do these:\n{others}\n\
                  Reply with a short report: what you did or found, and anything unresolved.",
-                briefing(request, id, Job::Work, true)?, task.task, request.message)));
+                briefing(request, id, Job::Work, true)?, task.task, request.message), config.tools_for(id)));
         }
-        commands_in.push(queue.iter().any(|(id, _, _)| is_command(config, id)));
+        commands_in.push(queue.iter().any(|(id, _, _, _)| is_command(config, id)));
         queues.push(queue);
     }
-    let start = |running: &mut JoinSet<(usize, Result<String>)>, index: usize, (_, provider, prompt): Attempt| {
+    let start = |running: &mut JoinSet<(usize, Result<String>)>, index: usize, (_, provider, prompt, tools): Attempt| {
         let (root, seconds) = (request.root.to_owned(), config.timeout_secs);
         let folder = request.folder.map(|(path, edits)| (path.to_owned(), edits));
         running.spawn(async move {
             let folder = folder.as_ref().map(|(path, edits)| (path.as_path(), *edits));
-            let result = provider::invoke_in(&provider, &prompt, &root, seconds, folder).await.and_then(|output| {
+            let result = provider::invoke_with(&provider, &prompt, &root, seconds, folder, &tools).await.and_then(|output| {
                 if output.trim().is_empty() { anyhow::bail!("returned an empty reply"); }
                 Ok(output)
             });
@@ -602,7 +610,7 @@ pub async fn run(request: &Request<'_>, tasks: &[Assignment], mut progress: Prog
             };
             let body = format!("You asked specialists for help. Check their reports critically.\n{}{verdict}\nUser:\n{}",
                 reports(&progress, config.context_chars), request.message);
-            let reply = ask_any(request, head, Job::Lead, &mut progress, report, false,
+            let reply = ask_any(request, head, Job::Lead, &mut progress, report, false, false,
                 |id| Ok(format!("{}{body}", briefing(request, id, Job::Lead, false)?))).await;
             match reply.map(|output| read(&output)) {
                 Ok(Wants::Say(answer)) => break answer,

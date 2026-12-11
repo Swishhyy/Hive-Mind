@@ -34,6 +34,9 @@ pub struct Agent {
     pub rule_files: Vec<String>,
     pub provider: Provider,
     pub concurrency: usize,
+    /// MCP servers this AI may use, by name. Their tools act outside the folder permissions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp: Vec<String>,
 }
 impl Agent {
     pub fn roles(&self) -> impl Iterator<Item = &str> {
@@ -77,6 +80,18 @@ pub struct Config {
     pub work_folder: Option<WorkFolder>,
     #[serde(default)]
     pub git: GitSettings,
+}
+
+impl Config {
+    /// The MCP servers to hand an AI, if the workspace allows them at all.
+    pub fn tools_for(&self, agent: &str) -> Vec<(String, crate::mcp::Server)> {
+        if !(self.autonomy.allow_mcp_servers && self.autonomy.allow_mcp_calls) { return Vec::new(); }
+        self.agents.get(agent).into_iter().flat_map(|profile| &profile.mcp)
+            .filter(|name| crate::library::valid_id(name))
+            .filter_map(|name| Some((name.clone(), self.mcp_servers.get(name)?.clone())))
+            .filter(|(_, server)| server.check().is_ok())
+            .collect()
+    }
 }
 
 /// What Hive-Mind does with Git after the AIs change files. Both are off unless asked for.

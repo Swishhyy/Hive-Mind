@@ -136,6 +136,10 @@ async fn put_config(State(a):State<App>,h:HeaderMap,Path(id):Path<String>,Json(r
     let _guard=p.gate.try_lock().map_err(|_|err(StatusCode::CONFLICT,Code::Task,"Project busy"))?;
     let c:Config=serde_json::from_value(raw.clone()).map_err(|e|err(StatusCode::BAD_REQUEST,Code::Configuration,e))?;
     if c.max_parallel==0||c.max_tasks==0||c.timeout_secs==0||c.agents.values().any(|a|a.concurrency==0)||c.vault.is_absolute()||c.vault.components().any(|x|matches!(x,std::path::Component::ParentDir)){return Err(err(StatusCode::BAD_REQUEST,Code::Configuration,"Invalid limits or vault path"));}
+    for (name,server) in &c.mcp_servers{
+        if !valid_id(name){return Err(err(StatusCode::BAD_REQUEST,Code::Configuration,"Server names use letters, digits, - and _"));}
+        server.check().map_err(|e|err(StatusCode::BAD_REQUEST,Code::Configuration,format!("{name}: {e}")))?;
+    }
     let stored=config(&p).ok().and_then(|old|old.work_folder);
     if let Some(work)=c.work_folder.as_ref().filter(|work|stored.as_ref()!=Some(*work)){
         hive_mind::folder::check(&work.path,work.edits).map_err(|e|err(StatusCode::BAD_REQUEST,Code::Configuration,e))?;
@@ -522,7 +526,9 @@ async fn mcp(State(a):State<App>,h:HeaderMap,Path(id):Path<String>,Json(req):Jso
     let c=config(&p).map_err(task_error)?;c.autonomy.mcp(req.tool.is_some(),req.approved).map_err(task_error)?;
     let s=c.mcp_servers.get(&req.server).ok_or_else(||err(StatusCode::BAD_REQUEST,Code::Tool,"Unknown MCP server"))?;
     let call=req.tool.as_deref().map(|n|(n,req.arguments.clone()));if call.as_ref().is_some_and(|(_,v)|!v.is_object()){return Err(err(StatusCode::BAD_REQUEST,Code::Tool,"Arguments must be an object"));}
-    audit(&p,&u,"mcp_operation");Ok(Json(hive_mind::mcp::operation(s,&p.root,call,c.timeout_secs).await.map_err(task_error)?))
+    // Listing is a quick check; the app waits on it, so a stuck server must not hold it long.
+    let seconds=if call.is_some(){c.timeout_secs}else{c.timeout_secs.min(30)};
+    audit(&p,&u,"mcp_operation");Ok(Json(hive_mind::mcp::operation(s,&p.root,call,seconds).await.map_err(task_error)?))
 }
 
 #[derive(Deserialize)]

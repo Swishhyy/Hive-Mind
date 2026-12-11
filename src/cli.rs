@@ -243,6 +243,65 @@ pub fn access_args(connector: Connector, args: &[String], edits: bool) -> Vec<St
     kept
 }
 
+/// Hands an AI its MCP servers and lets it use their tools without asking, since nobody is
+/// there to answer. Only Claude Code and Codex CLI accept them this way; others are left as
+/// they were. `file` is where Claude Code's copy of the list is written.
+pub fn tool_args(connector: Option<Connector>, args: &[String], servers: &[(String, crate::mcp::Server)], file: &Path)
+    -> anyhow::Result<Vec<String>> {
+    let mut args = args.to_vec();
+    if servers.is_empty() { return Ok(args); }
+    match connector {
+        Some(Connector::Claude) => {
+            let mut list = serde_json::Map::new();
+            for (name, server) in servers {
+                let server = server.expanded();
+                let entry = match &server.url {
+                    Some(url) => serde_json::json!({"type": if server.sse { "sse" } else { "http" }, "url": url, "headers": server.headers}),
+                    None => serde_json::json!({"command": server.program, "args": server.args, "env": server.env}),
+                };
+                list.insert(name.clone(), entry);
+            }
+            if let Some(folder) = file.parent() { std::fs::create_dir_all(folder)?; }
+            std::fs::write(file, serde_json::to_vec_pretty(&serde_json::json!({"mcpServers": list}))?)?;
+            let allowed = servers.iter().map(|(name, _)| format!("mcp__{name}")).collect::<Vec<_>>().join(",");
+            add_options(Connector::Claude, &mut args, &["--mcp-config", &file.display().to_string(), "--allowedTools", &allowed]);
+        }
+        Some(Connector::Codex) => {
+            // Values are written as JSON, which TOML reads the same way for text and lists.
+            let text = |value: &str| serde_json::Value::from(value).to_string();
+            let table = |pairs: &std::collections::BTreeMap<String, String>| format!("{{{}}}",
+                pairs.iter().map(|(name, value)| format!("{}={}", text(name), text(value))).collect::<Vec<_>>().join(","));
+            let mut options = Vec::new();
+            for (name, server) in servers {
+                let server = server.expanded();
+                // Codex has no support for the older streaming style.
+                if server.sse { continue; }
+                let mut set = |key: &str, value: String| {
+                    options.push("-c".to_owned());
+                    options.push(format!("mcp_servers.{name}.{key}={value}"));
+                };
+                match &server.url {
+                    Some(url) => {
+                        set("url", text(url));
+                        if !server.headers.is_empty() { set("http_headers", table(&server.headers)); }
+                    }
+                    None => {
+                        set("command", text(&server.program));
+                        set("args", serde_json::json!(server.args).to_string());
+                        if !server.env.is_empty() { set("env", table(&server.env)); }
+                    }
+                }
+                set("default_tools_approval_mode", text("approve"));
+                set("startup_timeout_sec", "30".into());
+                set("tool_timeout_sec", "600".into());
+            }
+            add_options(Connector::Codex, &mut args, &options.iter().map(String::as_str).collect::<Vec<_>>());
+        }
+        _ => {}
+    }
+    Ok(args)
+}
+
 /// Whether a tool may be started in the user's folder. One that cannot be limited to reading
 /// is only let in when editing is allowed.
 pub fn sees_files(connector: Connector, edits: bool) -> bool {

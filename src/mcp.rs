@@ -1,16 +1,75 @@
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{path::Path, process::Stdio, time::Duration};
+use std::{collections::BTreeMap, path::Path, process::Stdio, time::Duration};
 use tokio::{io::{AsyncBufReadExt, AsyncWriteExt, BufReader}, process::{Child, ChildStdin, ChildStdout, Command}, time::timeout};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Stands in a ready-made entry for something only the user knows.
+pub const UNFILLED: &str = "PUT-THE-FOLDER-HERE";
+
+/// An MCP server: a program to start (`program`), or one already listening (`url`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Server {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub program: String,
     #[serde(default)]
     pub args: Vec<String>,
+    /// Tools that may be called by hand from the app.
     #[serde(default)]
     pub allowed_tools: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+    /// The older streaming style some editors still offer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sse: bool,
+}
+
+impl Server {
+    pub fn check(&self) -> Result<()> {
+        if self.args.iter().any(|arg| arg == UNFILLED) {
+            bail!("Replace {UNFILLED} with the folder you downloaded");
+        }
+        match (&self.url, self.program.trim().is_empty()) {
+            (Some(url), true) if url.starts_with("http://") || url.starts_with("https://") => Ok(()),
+            (None, false) => Ok(()),
+            (Some(_), true) => bail!("The address must start with http:// or https://"),
+            _ => bail!("Give either a command to run or an address, not both or neither"),
+        }
+    }
+
+    /// The same server with `%NAME%` replaced by this computer's variables.
+    pub fn expanded(&self) -> Self {
+        let mut server = self.clone();
+        server.program = expand(&server.program);
+        server.args = server.args.iter().map(|arg| expand(arg)).collect();
+        server.url = server.url.as_deref().map(expand);
+        for value in server.env.values_mut() { *value = expand(value); }
+        server
+    }
+}
+
+fn expand(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some((before, after)) = rest.split_once('%') {
+        out.push_str(before);
+        match after.split_once('%') {
+            Some((name, tail)) if !name.is_empty() && std::env::var(name).is_ok() => {
+                out.push_str(&std::env::var(name).unwrap_or_default());
+                rest = tail;
+            }
+            _ => {
+                out.push('%');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 struct Client { _child: Child, input: ChildStdin, output: BufReader<ChildStdout>, id: u64 }
 impl Client {
@@ -43,8 +102,12 @@ pub async fn operation(server: &Server, cwd: &Path, call: Option<(&str, Value)>,
     if let Some((name, _)) = &call {
         if !server.allowed_tools.iter().any(|tool| tool == name) { bail!("Tool not in configured allowlist"); }
     }
+    let server = &server.expanded();
+    if server.url.is_some() {
+        return timeout(Duration::from_secs(seconds), over_http(server, call)).await.context("MCP operation timed out")?;
+    }
     timeout(Duration::from_secs(seconds), async {
-        let mut child = Command::new(&server.program).args(&server.args).current_dir(cwd)
+        let mut child = Command::new(&server.program).args(&server.args).envs(&server.env).current_dir(cwd)
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).kill_on_drop(true).spawn()?;
         let input = child.stdin.take().context("Missing MCP stdin")?;
         let output = BufReader::new(child.stdout.take().context("Missing MCP stdout")?);
@@ -70,4 +133,93 @@ pub async fn operation(server: &Server, cwd: &Path, call: Option<(&str, Value)>,
             }
         }
     }).await.context("MCP operation timed out")?
+}
+
+/// One message to a listening server, and its answer to it. The answer may arrive as plain
+/// JSON or as an event stream, which is read only until the answer is seen.
+async fn post(client: &reqwest::Client, server: &Server, session: &mut Option<String>, message: Value) -> Result<Value> {
+    let url = server.url.as_deref().context("No address")?;
+    let mut request = client.post(url).header("accept", "application/json, text/event-stream").json(&message);
+    for (name, value) in &server.headers { request = request.header(name, value); }
+    if let Some(session) = session { request = request.header("mcp-session-id", session.as_str()); }
+    let mut reply = request.send().await.with_context(|| format!("Nothing answered at {url}. Is the editor open?"))?;
+    if !reply.status().is_success() { bail!("{url} answered {}", reply.status()); }
+    if let Some(id) = reply.headers().get("mcp-session-id").and_then(|value| value.to_str().ok()) {
+        *session = Some(id.to_owned());
+    }
+    let Some(id) = message["id"].as_u64() else { return Ok(Value::Null) };
+    let streamed = reply.headers().get("content-type").and_then(|v| v.to_str().ok()).is_some_and(|v| v.contains("event-stream"));
+    let mut body = Vec::new();
+    while let Some(chunk) = reply.chunk().await? {
+        body.extend_from_slice(&chunk);
+        if body.len() > 4_000_000 { bail!("MCP answer is too large"); }
+        if streamed && answer(&String::from_utf8_lossy(&body), id).is_some() { break; }
+    }
+    let text = String::from_utf8_lossy(&body);
+    let value = if streamed { answer(&text, id) } else { serde_json::from_str(&text).ok() }.context("Invalid MCP answer")?;
+    if let Some(error) = value.get("error") { bail!("MCP error: {error}"); }
+    value.get("result").cloned().context("MCP response missing result")
+}
+
+fn answer(events: &str, id: u64) -> Option<Value> {
+    events.lines().filter_map(|line| line.strip_prefix("data:"))
+        .filter_map(|data| serde_json::from_str::<Value>(data.trim()).ok())
+        .find(|value| value["id"].as_u64() == Some(id))
+}
+
+async fn over_http(server: &Server, call: Option<(&str, Value)>) -> Result<Value> {
+    if server.sse { bail!("This kind of address cannot be checked here. The AIs can still use it"); }
+    let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build()?;
+    let mut session = None;
+    post(&client, server, &mut session, json!({"jsonrpc":"2.0","id":1,"method":"initialize",
+        "params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"Hive-Mind","version":"0.1.0"}}})).await?;
+    post(&client, server, &mut session, json!({"jsonrpc":"2.0","method":"notifications/initialized"})).await?;
+    if let Some((name, arguments)) = call {
+        return post(&client, server, &mut session,
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":name,"arguments":arguments}})).await;
+    }
+    let mut tools = Vec::new();
+    let mut cursor = None::<String>;
+    for page in 0..100u64 {
+        let params = match &cursor { Some(c) => json!({"cursor":c}), None => json!({}) };
+        let result = post(&client, server, &mut session, json!({"jsonrpc":"2.0","id":2 + page,"method":"tools/list","params":params})).await?;
+        tools.extend(result["tools"].as_array().context("MCP missing tools")?.iter().cloned());
+        cursor = result["nextCursor"].as_str().map(str::to_owned);
+        if cursor.is_none() { return Ok(json!({"tools":tools})); }
+    }
+    bail!("MCP tool pagination limit reached")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_listening_server_can_be_checked() {
+        use axum::{http::{header, HeaderMap, StatusCode}, response::IntoResponse, routing::post, Json, Router};
+        let app = Router::new().route("/mcp", post(|headers: HeaderMap, Json(body): Json<Value>| async move {
+            match body["method"].as_str() {
+                Some("initialize") => ([("mcp-session-id", "s1")], Json(json!({"id": body["id"], "result": {}}))).into_response(),
+                // Everything after the greeting must carry the session.
+                _ if headers.get("mcp-session-id").is_none() => StatusCode::BAD_REQUEST.into_response(),
+                Some("tools/list") => ([(header::CONTENT_TYPE, "text/event-stream")],
+                    format!("event: message\ndata: {}\n\n", json!({"id": body["id"], "result": {"tools": [{"name": "open"}]}}))).into_response(),
+                _ => StatusCode::ACCEPTED.into_response(),
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let server = Server { url: Some(url), ..Server::default() };
+        let found = operation(&server, Path::new("."), None, 20).await.unwrap();
+        assert_eq!(found["tools"][0]["name"], "open");
+        task.abort();
+    }
+
+    #[test]
+    fn only_known_variables_are_replaced() {
+        let path = std::env::var("PATH").unwrap();
+        assert_eq!(expand("%PATH%"), path);
+        assert_eq!(expand("100% sure %NOT_A_SET_NAME% ok"), "100% sure %NOT_A_SET_NAME% ok");
+    }
 }
