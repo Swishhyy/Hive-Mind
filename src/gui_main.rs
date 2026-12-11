@@ -20,6 +20,8 @@ mod providers;
 mod settings;
 #[path = "gui/sidebar.rs"]
 mod sidebar;
+#[path = "gui/templates.rs"]
+mod templates;
 #[path = "gui/theme.rs"]
 mod theme;
 #[cfg(windows)]
@@ -159,6 +161,11 @@ struct App {
     memory_query: String,
     instructions: String,
     mcp_form: Option<mcp_page::Form>,
+    /// A setup being exported or imported.
+    share: Option<templates::Share>,
+    export_skills: Vec<hive_mind::template::Skill>,
+    /// Whether the first-start template question has been answered.
+    template_asked: bool,
     output: String,
     /// Closing the window keeps the app running beside the clock.
     close_to_tray: bool,
@@ -194,7 +201,9 @@ impl App {
             startup_update: startup_update_enabled(),
             ..Self::default()
         };
-        app.close_to_tray = app.preferences()["close_to_tray"] == true;
+        let preferences = app.preferences();
+        app.close_to_tray = preferences["close_to_tray"] == true;
+        app.template_asked = preferences["template_asked"] == true;
         app
     }
 
@@ -206,9 +215,13 @@ impl App {
 
     fn set_close_to_tray(&mut self, on: bool) {
         self.close_to_tray = on;
+        self.set_preference("close_to_tray", serde_json::json!(on));
+    }
+
+    fn set_preference(&mut self, name: &str, value: Value) {
         let mut preferences = self.preferences();
         if !preferences.is_object() { preferences = serde_json::json!({}); }
-        preferences["close_to_tray"] = serde_json::json!(on);
+        preferences[name] = value;
         let folder = self.root.join(".hive");
         let saved = std::fs::create_dir_all(&folder)
             .and_then(|_| std::fs::write(folder.join("desktop.json"), preferences.to_string()));
@@ -415,6 +428,7 @@ impl App {
         self.entry_form = None;
         self.skill_form = None;
         self.mcp_form = None;
+        self.share = None;
         self.notice.clear();
         self.memory_query.clear();
         self.instructions.clear();
@@ -440,6 +454,7 @@ impl App {
         self.entry_form = None;
         self.skill_form = None;
         self.mcp_form = None;
+        self.share = None;
         self.team_form = None;
         if page == Page::Chat {
             self.focus_composer = true;
@@ -564,6 +579,8 @@ impl App {
                 self.get(ctx, "config", "config");
             }
             "mcp_check" => self.mcp_checked(&value),
+            "export_skill" => self.export_skill(&value),
+            "export_ready" => self.export_ready(),
             "autostart" => self.save_autostart(ctx, value),
             "folder_config" => self.save_folder(ctx, value),
             "github_repos" => {

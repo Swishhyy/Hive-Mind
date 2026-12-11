@@ -6,6 +6,8 @@ use tokio::{io::{AsyncReadExt, AsyncWriteExt}, time::timeout};
 
 /// A company whose API key Hive-Mind can use through its OpenAI-compatible address.
 pub struct Service {
+    /// The short name used in templates.
+    pub id: &'static str,
     pub name: &'static str,
     pub endpoint: &'static str,
     /// The variable suggested for the key. Not the company's usual name, because their own
@@ -16,13 +18,13 @@ pub struct Service {
 }
 
 pub const SERVICES: [Service; 4] = [
-    Service { name: "OpenAI (ChatGPT)", endpoint: "https://api.openai.com/v1", key: "HIVE_OPENAI_KEY",
+    Service { id: "openai", name: "OpenAI (ChatGPT)", endpoint: "https://api.openai.com/v1", key: "HIVE_OPENAI_KEY",
         vendor_key: "OPENAI_API_KEY", keys_page: "https://platform.openai.com/api-keys" },
-    Service { name: "Anthropic (Claude)", endpoint: "https://api.anthropic.com/v1", key: "HIVE_ANTHROPIC_KEY",
+    Service { id: "anthropic", name: "Anthropic (Claude)", endpoint: "https://api.anthropic.com/v1", key: "HIVE_ANTHROPIC_KEY",
         vendor_key: "ANTHROPIC_API_KEY", keys_page: "https://platform.claude.com/settings/keys" },
-    Service { name: "xAI (Grok)", endpoint: "https://api.x.ai/v1", key: "HIVE_XAI_KEY",
+    Service { id: "xai", name: "xAI (Grok)", endpoint: "https://api.x.ai/v1", key: "HIVE_XAI_KEY",
         vendor_key: "XAI_API_KEY", keys_page: "https://console.x.ai" },
-    Service { name: "Google (Gemini)", endpoint: "https://generativelanguage.googleapis.com/v1beta/openai", key: "HIVE_GEMINI_KEY",
+    Service { id: "google", name: "Google (Gemini)", endpoint: "https://generativelanguage.googleapis.com/v1beta/openai", key: "HIVE_GEMINI_KEY",
         vendor_key: "GEMINI_API_KEY", keys_page: "https://aistudio.google.com/apikey" },
 ];
 

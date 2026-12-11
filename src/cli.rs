@@ -25,6 +25,16 @@ pub enum Connector {
 }
 
 impl Connector {
+    /// How the app starts it: the program and its arguments.
+    pub fn command(self) -> (&'static str, &'static [&'static str]) {
+        match self {
+            Self::Codex => ("codex", &["exec", "--skip-git-repo-check", "-"]),
+            Self::Claude => ("claude", &["-p"]),
+            Self::Grok => ("grok", &["-p", "{prompt}", "--tools", "read_file,grep,list_dir,web_search,web_fetch"]),
+            Self::Antigravity => ("agy", &["-p", "{prompt}"]),
+        }
+    }
+
     pub fn identify(program: &str, args: &[String]) -> Option<Self> {
         let file = unquote(program).rsplit(['/', '\\']).next().unwrap_or_default().to_ascii_lowercase();
         let stem = [".exe", ".cmd", ".bat", ".ps1"].iter()

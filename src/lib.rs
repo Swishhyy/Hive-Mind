@@ -11,6 +11,7 @@ pub mod api;
 pub mod cli;
 pub mod library;
 pub mod team;
+pub mod template;
 pub mod folder;
 pub mod github;
 pub mod git;

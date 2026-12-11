@@ -193,29 +193,51 @@ impl App {
         self.transcript(ui, ctx);
     }
 
-    /// Nothing to talk to yet: offer what is already installed.
+    /// Nothing to talk to yet: first ask about a template, then offer what is installed.
     fn first_run(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         if self.detected.is_null() && self.pending.is_none() {
             self.detected = json!({});
             self.get(ctx, "detect", "detect");
         }
-        ui.vertical_centered(|ui| {
-            ui.add_space(60.0);
-            logo(ui, 44.0);
-            ui.add_space(6.0);
-            ui.label(egui::RichText::new("Connect your first AI").size(25.0).strong());
-            ui.label(egui::RichText::new("Use an account you already pay for, a local model, or an API.").color(MUTED));
-            ui.add_space(18.0);
-            let mut picked = None;
-            for (kind, title, detail) in super::providers::offers(&self.detected) {
-                if choice(ui, title, &detail).clicked() { picked = Some(kind); }
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            if self.share.is_some() {
+                let width = 560.0_f32.min(ui.available_width() - 40.0);
+                ui.horizontal(|ui| {
+                    ui.add_space((ui.available_width() - width) / 2.0);
+                    ui.vertical(|ui| {
+                        ui.set_width(width);
+                        ui.add_space(40.0);
+                        self.share_screen(ui, ctx);
+                    });
+                });
+                return;
+            }
+            ui.vertical_centered(|ui| {
+                ui.add_space(60.0);
+                logo(ui, 44.0);
                 ui.add_space(6.0);
-            }
-            if let Some(kind) = picked {
-                self.open_page(ctx, Page::Providers);
-                self.provider_form = Some(self.new_form(kind));
-            }
+                if self.template_asked {
+                    self.connect_first(ui, ctx);
+                } else {
+                    self.template_question(ui, ctx);
+                }
+            });
         });
+    }
+
+    fn connect_first(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.label(egui::RichText::new("You don't have any AIs set up yet").size(25.0).strong());
+        ui.label(egui::RichText::new("Would you like to connect one? Use an account you already pay for, a local model, or an API.").color(MUTED));
+        ui.add_space(18.0);
+        let mut picked = None;
+        for (kind, title, detail) in super::providers::offers(&self.detected) {
+            if choice(ui, title, &detail).clicked() { picked = Some(kind); }
+            ui.add_space(6.0);
+        }
+        if let Some(kind) = picked {
+            self.open_page(ctx, Page::Providers);
+            self.provider_form = Some(self.new_form(kind));
+        }
     }
 
     /// The skills offered while the user is typing "/name".

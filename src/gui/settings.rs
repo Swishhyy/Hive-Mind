@@ -214,7 +214,14 @@ impl App {
     }
 
     pub(super) fn advanced_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        if self.share.is_some() {
+            self.share_screen(ui, ctx);
+            return;
+        }
         ui.heading("Advanced");
+        if !self.project.is_empty() {
+            card(ui, |ui| self.share_buttons(ui, ctx));
+        }
         #[cfg(windows)]
         card(ui, |ui| {
             ui.strong("App updates");

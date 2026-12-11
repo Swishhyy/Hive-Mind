@@ -41,10 +41,10 @@ impl Kind {
     /// The program and arguments for the tools that sign in with an account.
     fn command(self) -> Option<(&'static str, &'static [&'static str])> {
         match self {
-            Kind::Codex => Some(("codex", &["exec", "--skip-git-repo-check", "-"])),
-            Kind::Claude => Some(("claude", &["-p"])),
-            Kind::Grok => Some(("grok", &["-p", "{prompt}", "--tools", "read_file,grep,list_dir,web_search,web_fetch"])),
-            Kind::Gemini => Some(("agy", &["-p", "{prompt}"])),
+            Kind::Codex => Some(Connector::Codex.command()),
+            Kind::Claude => Some(Connector::Claude.command()),
+            Kind::Grok => Some(Connector::Grok.command()),
+            Kind::Gemini => Some(Connector::Antigravity.command()),
             Kind::Ollama | Kind::Api | Kind::Custom => None,
         }
     }

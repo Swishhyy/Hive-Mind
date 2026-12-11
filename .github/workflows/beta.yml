@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: ["src/**", "tests/**", "Cargo.toml", "hive-mind.md", "packaging/**", ".github/workflows/beta.yml"]
+    paths: ["src/**", "tests/**", "templates/**", "Cargo.toml", "hive-mind.md", "packaging/**", ".github/workflows/beta.yml"]
 permissions:
   contents: read
 jobs:

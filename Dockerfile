@@ -2,6 +2,7 @@ FROM rust:1-bookworm AS builder
 WORKDIR /src
 COPY Cargo.toml hive-mind.md ./
 COPY src ./src
+COPY templates ./templates
 COPY examples ./examples
 RUN cargo build --release --no-default-features --bin hive-mind-server
 
