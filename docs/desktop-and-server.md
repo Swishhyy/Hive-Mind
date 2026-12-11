@@ -36,3 +36,7 @@ The desktop currently supports chat, plans, execution and resume, assistant insp
 - Use `--server` to run the API directly with a configured `HIVE_API_TOKEN` and optional `HIVE_BIND`.
 
 The Windows installer includes a single application executable. Start menu launches use a workspace under `%LOCALAPPDATA%/Hive-Mind/Workspace`.
+
+## Where the desktop app keeps your data
+
+Chats, settings and notes live in one folder per user, so updates and reinstalls keep them: `%LOCALAPPDATA%\Hive-Mind\Workspace` on Windows, `~/.local/share/hive-mind/workspace` on Linux (or under `XDG_DATA_HOME`), and `~/Library/Application Support/Hive-Mind/Workspace` on macOS. A folder that already contains `hive.json` is used instead when the app is started there, and `HIVE_WORKSPACE` overrides both. A message is saved as soon as it is sent, even if no reply arrives.

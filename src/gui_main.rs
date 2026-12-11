@@ -754,6 +754,32 @@ impl eframe::App for App {
     }
 }
 
+/// Where the desktop app keeps chats and settings: one place per user, apart from the
+/// program, so updates and reinstalls leave it alone.
+fn data_folder(variable: impl Fn(&str) -> Option<PathBuf>) -> Option<PathBuf> {
+    if cfg!(windows) {
+        variable("LOCALAPPDATA").map(|base| base.join("Hive-Mind").join("Workspace"))
+    } else if cfg!(target_os = "macos") {
+        variable("HOME").map(|home| home.join("Library/Application Support/Hive-Mind/Workspace"))
+    } else {
+        variable("XDG_DATA_HOME").filter(|path| path.is_absolute())
+            .or_else(|| variable("HOME").map(|home| home.join(".local/share")))
+            .map(|base| base.join("hive-mind").join("workspace"))
+    }
+}
+
+/// The folder to work in, or None to stay where the app was started because someone set up
+/// a workspace there. The installed app always uses the user's own data folder.
+fn workspace(installed: bool, current: &std::path::Path, variable: impl Fn(&str) -> Option<PathBuf>) -> Option<PathBuf> {
+    if let Some(chosen) = variable("HIVE_WORKSPACE") {
+        return Some(chosen);
+    }
+    if !installed && current.join("hive.json").exists() {
+        return None;
+    }
+    data_folder(variable)
+}
+
 fn startup_update_enabled() -> bool {
     cfg!(windows)
         && option_env!("HIVE_BUILD_NUMBER").is_some()
@@ -779,6 +805,27 @@ fn honeycomb_icon() -> egui::IconData {
     egui::IconData { rgba, width: SIZE, height: SIZE }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_desktop_keeps_its_data_in_the_users_own_folder() {
+        let home = std::env::temp_dir().join(format!("hive-home-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(home.join("project")).unwrap();
+        let variable = |name: &str| ["LOCALAPPDATA", "HOME"].contains(&name).then(|| home.clone());
+        let data = workspace(false, &home.join("project"), variable).unwrap();
+        assert!(data.starts_with(&home) && data.to_string_lossy().to_lowercase().contains("hive-mind"), "{data:?}");
+        // A workspace set up on purpose is respected, except by the installed app.
+        std::fs::write(home.join("project/hive.json"), "{}").unwrap();
+        assert_eq!(workspace(false, &home.join("project"), variable), None);
+        assert_eq!(workspace(true, &home.join("project"), variable), Some(data));
+        let chosen = |name: &str| (name == "HIVE_WORKSPACE").then(|| home.join("elsewhere"));
+        assert_eq!(workspace(true, &home, chosen), Some(home.join("elsewhere")));
+        std::fs::remove_dir_all(home).unwrap();
+    }
+}
+
 fn main() {
     if std::env::args().any(|arg| arg == "--server") {
         if let Err(error) = server::main() {
@@ -789,13 +836,13 @@ fn main() {
         }
         return;
     }
-    if std::env::args().any(|arg| arg == "--installed") {
-        if let Some(base) = std::env::var_os("LOCALAPPDATA") {
-            let data = PathBuf::from(base).join("Hive-Mind").join("Workspace");
-            if let Err(error) = std::fs::create_dir_all(&data).and_then(|_| std::env::set_current_dir(&data)) {
-                errors::popup(&format!("Cannot open Hive-Mind workspace: {error}"));
-                std::process::exit(1);
-            }
+    let installed = std::env::args().any(|arg| arg == "--installed");
+    let current = std::env::current_dir().unwrap_or_else(|_| ".".into());
+    let variable = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty()).map(PathBuf::from);
+    if let Some(data) = workspace(installed, &current, variable) {
+        if let Err(error) = std::fs::create_dir_all(&data).and_then(|_| std::env::set_current_dir(&data)) {
+            errors::popup(&format!("Cannot open Hive-Mind workspace: {error}"));
+            std::process::exit(1);
         }
     }
     let client_only = std::env::args().any(|arg| arg == "--client");

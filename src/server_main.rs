@@ -359,15 +359,31 @@ fn read_history(path:&FsPath)->Result<Vec<(String,String)>>{
     if !path.exists(){return Ok(Vec::new());}
     Ok(serde_json::from_slice(&fs::read(path)?)?)
 }
-fn add_to_history(path:&FsPath,message:&str,answer:&str)->Result<()>{
-    let mut history=read_history(path)?;
-    history.push((memory::truncate(message,16000),memory::truncate(answer,32000)));
+fn write_history(path:&FsPath,history:&mut Vec<(String,String)>)->Result<()>{
     if history.len()>100{history.drain(..history.len()-100);}
     fs::create_dir_all(path.parent().context("Missing chat folder")?)?;
     let tmp=path.with_extension("tmp");
-    fs::write(&tmp,serde_json::to_vec(&history)?)?;
+    fs::write(&tmp,serde_json::to_vec(history)?)?;
     fs::rename(tmp,path)?;
     Ok(())
+}
+/// Saves a message the moment it is sent, with no answer yet, so a failed, stopped or
+/// interrupted reply cannot lose it. An earlier unanswered one is replaced. Returns the
+/// conversation before this message.
+fn begin_history(path:&FsPath,message:&str)->Result<Vec<(String,String)>>{
+    let mut history=read_history(path)?;
+    if history.last().is_some_and(|(_,answer)|answer.is_empty()){history.pop();}
+    let earlier=history.clone();
+    history.push((memory::truncate(message,16000),String::new()));
+    write_history(path,&mut history)?;
+    Ok(earlier)
+}
+fn finish_history(path:&FsPath,message:&str,answer:&str)->Result<()>{
+    let mut history=read_history(path)?;
+    let message=memory::truncate(message,16000);
+    if history.last().is_some_and(|(asked,reply)|reply.is_empty()&&*asked==message){history.pop();}
+    history.push((message,memory::truncate(answer,32000)));
+    write_history(path,&mut history)
 }
 
 #[path = "server/turns.rs"]
@@ -715,6 +731,21 @@ mod tests {
         write_skill(&root, "code-review", "# Updated review").unwrap();
         assert_eq!(selected_skill(&root, "code-review", 500).unwrap(), "# Updated review");
         assert!(write_skill(&root, "../outside", "ignored").is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_message_is_kept_even_when_no_reply_comes() {
+        let root = std::env::temp_dir().join(format!("hive-history-{}", uuid::Uuid::new_v4()));
+        let path = history_path(&root, "admin", "team", None);
+        assert!(begin_history(&path, "first").unwrap().is_empty());
+        assert_eq!(read_history(&path).unwrap(), [("first".into(), String::new())]);
+        // Sending again replaces the unanswered one instead of piling up.
+        assert!(begin_history(&path, "first, again").unwrap().is_empty());
+        finish_history(&path, "first, again", "done").unwrap();
+        assert_eq!(read_history(&path).unwrap(), [("first, again".into(), "done".into())]);
+        assert_eq!(begin_history(&path, "second").unwrap().len(), 1);
+        assert_eq!(read_history(&path).unwrap().len(), 2);
         fs::remove_dir_all(root).unwrap();
     }
 

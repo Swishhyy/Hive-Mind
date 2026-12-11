@@ -127,12 +127,12 @@ fn launch(app: &App, user: &Identity, project: &Project, id: String, request: Re
         .and_then(|wanted| read_sections(project, &user.name).sections.into_iter().find(|s| s.id == *wanted))
         .map(|section| section.members).unwrap_or_default();
     let lead = lead(&config, &request.with, section_members).map_err(task_error)?;
+    let history_path = history_path(&project.root, &user.name, &request.with, request.thread);
+    let history = begin_history(&history_path, &request.message).map_err(task_error)?;
     let first = match &lead { Lead::Team { head, .. } => head, Lead::Direct(agent) => agent };
     let provider = &config.agents.get(first)
         .ok_or_else(|| err(StatusCode::BAD_REQUEST, Code::Configuration, "That AI is no longer set up"))?.provider;
     config.autonomy.provider(provider).map_err(task_error)?;
-    let history_path = history_path(&project.root, &user.name, &request.with, request.thread);
-    let history = read_history(&history_path).map_err(task_error)?;
     let skill = request.skill.as_deref().map(|name| selected_skill(&project.root, name, config.context_chars / 4))
         .transpose().map_err(task_error)?;
     let rules = config.assistants.get(&request.with).map(|assistant| assistant.rules.clone()).unwrap_or_default();
@@ -235,7 +235,7 @@ fn launch(app: &App, user: &Identity, project: &Project, id: String, request: Re
         }));
         let outcome = outcome.and_then(|answer| {
             if let Some(answer) = &answer {
-                add_to_history(&history_path, &request.message, answer)?;
+                finish_history(&history_path, &request.message, answer)?;
             }
             Ok(answer)
         });

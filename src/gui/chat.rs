@@ -143,11 +143,20 @@ impl App {
         self.thread = value["thread"].as_str().and_then(|id| uuid::Uuid::parse_str(id).ok());
         self.history.clear();
         self.input.clear();
+        self.chat_error = None;
+        let mut unanswered = false;
         for turn in value["turns"].as_array().into_iter().flatten() {
             if let (Some(question), Some(answer)) = (turn[0].as_str(), turn[1].as_str()) {
                 self.history.push((OWN.into(), question.into()));
-                self.history.push((REPLY.into(), answer.into()));
+                unanswered = answer.is_empty();
+                if !unanswered { self.history.push((REPLY.into(), answer.into())); }
             }
+        }
+        if unanswered {
+            self.chat_error = Some(Failure {
+                chat: self.current(), title: "No reply was saved for this message",
+                detail: "It failed, was stopped, or the app closed first. Send it again, or edit it.".into(),
+            });
         }
     }
 
@@ -394,6 +403,8 @@ impl App {
                             turn.id = value["turn"].as_str().map(str::to_owned);
                             turn.next_check = Instant::now();
                             if turn.stop_wanted { self.stop(ctx); }
+                            // The message is saved now, so list the chat.
+                            self.get(ctx, "chat_list", "chats");
                         }
                         "check" => {
                             turn.view = value;
@@ -803,6 +814,24 @@ mod tests {
         screen.app.take_back_failed_message();
         assert_eq!(screen.app.input, "hello\nworld");
         assert!(screen.app.history.is_empty());
+    }
+
+    #[test]
+    fn a_saved_message_without_a_reply_offers_to_send_it_again() {
+        let mut screen = Screen::new();
+        let thread = uuid::Uuid::new_v4().to_string();
+        screen.app.show_history(json!({"assistant": "codex", "thread": thread,
+            "turns": [["first", "answered"], ["second", ""]]}));
+        let bubbles: Vec<&str> = screen.app.history.iter().map(|(_, text)| text.as_str()).collect();
+        assert_eq!(bubbles, ["first", "answered", "second"], "no blank reply bubble");
+        let failure = screen.app.chat_error.as_ref().expect("the card with Try again");
+        assert!(failure.chat == screen.app.current() && failure.title.contains("No reply"));
+        screen.frame(Vec::new(), egui::Modifiers::NONE);
+        screen.app.take_back_failed_message();
+        assert_eq!(screen.app.input, "second");
+
+        screen.app.show_history(json!({"assistant": "codex", "thread": thread, "turns": [["first", "answered"]]}));
+        assert!(screen.app.chat_error.is_none());
     }
 
     #[test]

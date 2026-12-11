@@ -18,8 +18,11 @@ pub struct Repo {
 }
 
 fn missing() -> CliError {
-    CliError::Unavailable("GitHub CLI was not found on the Hive-Mind computer. Install it there \
-        (in PowerShell: winget install --id GitHub.cli), run `gh auth login`, then restart Hive-Mind.".into())
+    let how = if cfg!(windows) { "in PowerShell: winget install --id GitHub.cli" }
+        else if cfg!(target_os = "macos") { "brew install gh" }
+        else { "see https://github.com/cli/cli/blob/trunk/docs/install_linux.md" };
+    CliError::Unavailable(format!("GitHub CLI was not found on the Hive-Mind computer. Install it there \
+        ({how}), run `gh auth login`, then restart Hive-Mind."))
 }
 
 /// Runs `program` (normally `gh`) with no prompts, ending everything it started if abandoned.
