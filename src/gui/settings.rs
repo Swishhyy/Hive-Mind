@@ -24,9 +24,12 @@ impl App {
             ("Grok Build", Some(Kind::Grok), "grok login", "",
              "https://docs.grok.com/build/overview",
              "On a remote host, you can also use grok login --device-auth."),
-            ("Gemini API", None, "", "",
-             "https://aistudio.google.com/apikey",
-             "Create an API key and set GEMINI_API_KEY in the server's environment before starting it. Enter a Gemini model ID in the provider form."),
+            ("Gemini via Antigravity", Some(Kind::Gemini), "agy", "",
+             "https://antigravity.google/docs/cli/headless/",
+             "Google replaced Gemini CLI with Antigravity CLI. Run agy once and sign in with your Google account."),
+            ("API keys", Some(Kind::Api), "", "",
+             "https://platform.openai.com/api-keys",
+             "Pay per use with a key from OpenAI, Anthropic, xAI or Google, or any OpenAI-compatible service."),
         ];
 
         let mut set_up = None;
@@ -34,7 +37,7 @@ impl App {
             card(ui, |ui| {
                 ui.strong(name);
                 ui.label(description);
-                ui.hyperlink_to(if login.is_empty() { "Open Google AI Studio" } else { "Official setup guide" }, docs);
+                if !login.is_empty() { ui.hyperlink_to("Official setup guide", docs); }
                 for command in [login, status].into_iter().filter(|command| !command.is_empty()) {
                     ui.horizontal_wrapped(|ui| {
                         ui.monospace(command);
@@ -48,13 +51,9 @@ impl App {
                 }
             });
         }
-        if let Some(kind) = set_up {
+        if let Some(Some(kind)) = set_up {
             self.open_page(ctx, Page::Providers);
-            let mut form = self.new_form(kind.unwrap_or(Kind::Api));
-            if kind.is_none() {
-                form.use_gemini();
-            }
-            self.provider_form = Some(form);
+            self.provider_form = Some(self.new_form(kind));
         }
     }
 

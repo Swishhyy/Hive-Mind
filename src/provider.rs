@@ -4,6 +4,28 @@ use serde_json::{json, Value};
 use std::{path::Path, process::Stdio, time::Duration};
 use tokio::{io::{AsyncReadExt, AsyncWriteExt}, time::timeout};
 
+/// A company whose API key Hive-Mind can use through its OpenAI-compatible address.
+pub struct Service {
+    pub name: &'static str,
+    pub endpoint: &'static str,
+    /// The variable suggested for the key. Not the company's usual name, because their own
+    /// command-line tools read that one and would switch from a plan to paying per request.
+    pub key: &'static str,
+    pub vendor_key: &'static str,
+    pub keys_page: &'static str,
+}
+
+pub const SERVICES: [Service; 4] = [
+    Service { name: "OpenAI (ChatGPT)", endpoint: "https://api.openai.com/v1", key: "HIVE_OPENAI_KEY",
+        vendor_key: "OPENAI_API_KEY", keys_page: "https://platform.openai.com/api-keys" },
+    Service { name: "Anthropic (Claude)", endpoint: "https://api.anthropic.com/v1", key: "HIVE_ANTHROPIC_KEY",
+        vendor_key: "ANTHROPIC_API_KEY", keys_page: "https://platform.claude.com/settings/keys" },
+    Service { name: "xAI (Grok)", endpoint: "https://api.x.ai/v1", key: "HIVE_XAI_KEY",
+        vendor_key: "XAI_API_KEY", keys_page: "https://console.x.ai" },
+    Service { name: "Google (Gemini)", endpoint: "https://generativelanguage.googleapis.com/v1beta/openai", key: "HIVE_GEMINI_KEY",
+        vendor_key: "GEMINI_API_KEY", keys_page: "https://aistudio.google.com/apikey" },
+];
+
 pub async fn invoke(provider: &Provider, prompt: &str, cwd: &Path, seconds: u64) -> Result<String> {
     invoke_in(provider, prompt, cwd, seconds, None).await
 }
@@ -32,13 +54,29 @@ async fn run(provider: &Provider, prompt: &str, cwd: &Path, seconds: u64, folder
             if let Some((known, _, edits)) = folder {
                 args = cli::access_args(known, &args, edits);
             }
+            // A tool with no read-only mode gets an empty folder unless it may edit the user's.
+            // Without this it would start in the workspace, beside the settings file.
+            let mut empty = None;
+            let folder = match connector {
+                Some(known @ cli::Connector::Antigravity) => {
+                    let allowed = folder.filter(|(_, _, edits)| cli::sees_files(known, *edits));
+                    if allowed.is_none() {
+                        args = cli::access_args(known, &args, false);
+                        let place = cwd.join(".hive").join("no-files");
+                        std::fs::create_dir_all(&place)?;
+                        empty = Some(place);
+                    }
+                    allowed
+                }
+                _ => folder,
+            };
             // Claude Code's streamed form also reports the model and the account's usage.
             let streamed = connector == Some(cli::Connector::Claude);
             if streamed {
                 args = ["--output-format", "stream-json", "--verbose"].map(String::from).into_iter()
                     .chain(cli::without_output_format(&args)).collect();
             }
-            let folder = folder.map(|(_, path, _)| path);
+            let folder = empty.as_deref().or(folder.map(|(_, path, _)| path));
             let result = command(program, &args, account.as_deref(), prompt, cwd, folder).await;
             if !streamed { return Ok((result?, None)); }
             return claude_result(result, cwd, account.as_deref(), model.as_deref().unwrap_or_default());
@@ -57,10 +95,9 @@ async fn run(provider: &Provider, prompt: &str, cwd: &Path, seconds: u64, folder
                     if parsed.scheme() != "https" && !matches!(parsed.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")) {
                         bail!("API credentials require HTTPS or loopback");
                     }
-                    let key = std::env::var(name).context("Configured API credential is missing")?;
-                    request = request.bearer_auth(key);
+                    request = request.bearer_auth(api_key(name)?);
                 }
-                let response: Value = request.send().await?.error_for_status()?.json().await?;
+                let response: Value = answered(request.send().await?).await?;
                 response["choices"][0]["message"]["content"].as_str().map(str::to_owned)
                     .context("Missing compatible API message content")
             }
@@ -77,6 +114,24 @@ async fn run(provider: &Provider, prompt: &str, cwd: &Path, seconds: u64, folder
         };
         Ok((text?, None))
     }).await.context("Agent timed out")?
+}
+
+fn api_key(name: &str) -> Result<String> {
+    std::env::var(name).ok().filter(|key| !key.trim().is_empty()).with_context(|| format!(
+        "The key is not set. Put it in the {name} environment variable on the Hive-Mind computer, then quit Hive Mind fully and open it again"))
+}
+
+/// The service's JSON, or what it said was wrong.
+async fn answered(reply: reqwest::Response) -> Result<Value> {
+    let status = reply.status();
+    if status.is_success() { return Ok(reply.json().await?); }
+    let host = reply.url().host_str().unwrap_or("The service").to_owned();
+    let body = reply.text().await.unwrap_or_default();
+    let parsed: Value = serde_json::from_str(&body).unwrap_or_default();
+    // Most services put the reason in error.message; Google wraps it in a list.
+    let reason = [&parsed["error"]["message"], &parsed[0]["error"]["message"], &parsed["error"], &parsed["message"]]
+        .into_iter().find_map(Value::as_str).map(str::to_owned).unwrap_or_else(|| body.chars().take(300).collect());
+    bail!("{host} answered {status}: {reason}")
 }
 
 /// Turns Claude Code's stream into its answer, keeping the usage that came with it.
@@ -205,9 +260,11 @@ pub async fn models(provider:&Provider)->Result<Vec<String>>{
     let mut request=client.get(parsed.clone());
     if let Some(name)=key{
         if parsed.scheme()!="https"&&!matches!(parsed.host_str(),Some("localhost"|"127.0.0.1"|"[::1]")){bail!("API credentials require HTTPS or loopback");}
-        request=request.bearer_auth(std::env::var(name).context("API key environment variable missing")?);
+        request=request.bearer_auth(api_key(name)?);
     }
-    let data:Value=request.send().await?.error_for_status()?.json().await?;
+    // Anthropic's model list is its own API, which asks which version of it is expected.
+    if parsed.host_str()==Some("api.anthropic.com"){request=request.header("anthropic-version","2023-06-01");}
+    let data:Value=answered(request.send().await?).await?;
     let (items,key)=if matches!(provider,Provider::Ollama{..}){(&data["models"],"name")}else{(&data["data"],"id")};
     Ok(items.as_array().context("Invalid model list")?.iter().filter_map(|m|m[key].as_str().map(str::to_owned)).collect())
 }
@@ -227,6 +284,25 @@ mod tests {
         let provider = Provider::Ollama { endpoint: format!("http://{}", listener.local_addr().unwrap()), model: "m".into() };
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         assert_eq!(invoke(&provider, "hello", Path::new("."), 30).await.unwrap(), "answer");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn an_api_says_why_it_refused_and_which_key_is_missing() {
+        use axum::{http::StatusCode, routing::post, Json, Router};
+        let app = Router::new().route("/chat/completions",
+            post(|| async { (StatusCode::UNAUTHORIZED, Json(json!({"error": {"message": "that key is not valid"}}))) }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let ask = |key: Option<&str>| {
+            let provider = Provider::OpenAiCompatible { endpoint: endpoint.clone(), model: "m".into(), api_key_env: key.map(str::to_owned) };
+            async move { invoke(&provider, "hello", Path::new("."), 30).await.unwrap_err().to_string() }
+        };
+        let refused = ask(None).await;
+        assert!(refused.contains("401") && refused.contains("that key is not valid"), "{refused}");
+        let missing = ask(Some("HIVE_TEST_KEY_THAT_IS_NOT_SET")).await;
+        assert!(missing.contains("HIVE_TEST_KEY_THAT_IS_NOT_SET") && missing.contains("not set"), "{missing}");
         server.abort();
     }
 

@@ -20,6 +20,8 @@ pub enum Connector {
     Codex,
     Claude,
     Grok,
+    /// Google's Antigravity CLI (`agy`), which replaced Gemini CLI for personal accounts.
+    Antigravity,
 }
 
 impl Connector {
@@ -31,6 +33,7 @@ impl Connector {
             "codex" => return Some(Self::Codex),
             "claude" => return Some(Self::Claude),
             "grok" | "grok-build" => return Some(Self::Grok),
+            "agy" => return Some(Self::Antigravity),
             _ => {}
         }
         // An override can point at a renamed wrapper; distinctive saved arguments still identify it.
@@ -45,20 +48,21 @@ impl Connector {
     }
 
     pub fn name(self) -> &'static str {
-        match self { Self::Codex => "Codex CLI", Self::Claude => "Claude Code", Self::Grok => "Grok Build" }
+        match self { Self::Codex => "Codex CLI", Self::Claude => "Claude Code", Self::Grok => "Grok Build", Self::Antigravity => "Antigravity CLI" }
     }
 
     fn command_name(self) -> &'static str {
-        match self { Self::Codex => "codex", Self::Claude => "claude", Self::Grok => "grok" }
+        match self { Self::Codex => "codex", Self::Claude => "claude", Self::Grok => "grok", Self::Antigravity => "agy" }
     }
 
-    /// The variable each tool reads to find its sign-in and settings.
-    fn home_variable(self) -> &'static str {
-        match self { Self::Codex => "CODEX_HOME", Self::Claude => "CLAUDE_CONFIG_DIR", Self::Grok => "GROK_HOME" }
+    /// The variable each tool reads to find its sign-in and settings, where a second account
+    /// can be given its own folder.
+    fn home_variable(self) -> Option<&'static str> {
+        match self { Self::Codex => Some("CODEX_HOME"), Self::Claude => Some("CLAUDE_CONFIG_DIR"), Self::Grok | Self::Antigravity => None }
     }
 
     fn login(self) -> &'static str {
-        match self { Self::Codex => "codex login", Self::Claude => "claude auth login", Self::Grok => "grok login" }
+        match self { Self::Codex => "codex login", Self::Claude => "claude auth login", Self::Grok => "grok login", Self::Antigravity => "agy" }
     }
 
     fn install(self) -> &'static str {
@@ -69,6 +73,8 @@ impl Connector {
             (Self::Claude, false) => "curl -fsSL https://claude.ai/install.sh | bash",
             (Self::Grok, true) => "irm https://x.ai/cli/unified/install.ps1 | iex   (in PowerShell)",
             (Self::Grok, false) => "curl -fsSL https://x.ai/cli/unified/install.sh | bash",
+            (Self::Antigravity, true) => "irm https://antigravity.google/cli/install.ps1 | iex   (in PowerShell)",
+            (Self::Antigravity, false) => "curl -fsSL https://antigravity.google/cli/install.sh | bash",
         }
     }
 }
@@ -121,18 +127,18 @@ impl Executable {
     /// Uses a named account. The tool signs in and stores credentials in that folder itself;
     /// Hive-Mind only creates it and never reads it.
     pub fn use_account(&mut self, connector: Option<Connector>, account: &str) -> anyhow::Result<()> {
-        let connector = connector.filter(|known| *known != Connector::Grok)
+        let (connector, variable) = connector.and_then(|known| Some((known, known.home_variable()?)))
             .ok_or_else(|| anyhow::anyhow!("Second accounts work only with Codex CLI and Claude Code"))?;
         let folder = account_folder(connector, account)?;
         std::fs::create_dir_all(&folder)?;
-        self.account = Some((connector.home_variable(), folder));
+        self.account = Some((variable, folder));
         Ok(())
     }
 }
 
 /// The tool's arguments with the chosen model, replacing any model already named in them.
 pub fn model_args(connector: Option<Connector>, args: &[String], model: &str) -> anyhow::Result<Vec<String>> {
-    let connector = connector.ok_or_else(|| anyhow::anyhow!("Choosing a model works only with Codex CLI, Claude Code and Grok Build"))?;
+    let connector = connector.ok_or_else(|| anyhow::anyhow!("Choosing a model works only with Codex CLI, Claude Code, Grok Build and Antigravity CLI"))?;
     let safe = !model.starts_with('-') && !model.is_empty() && model.len() <= 100
         && model.chars().all(|c| c.is_ascii_alphanumeric() || "-_.:/[]".contains(c));
     if !safe {
@@ -144,7 +150,7 @@ pub fn model_args(connector: Option<Connector>, args: &[String], model: &str) ->
         if arg == "-m" || arg == "--model" { rest.next(); }
         else if !arg.starts_with("--model=") { kept.push(arg.clone()); }
     }
-    let flag = if connector == Connector::Claude { "--model" } else { "-m" };
+    let flag = if matches!(connector, Connector::Claude | Connector::Antigravity) { "--model" } else { "-m" };
     // Codex takes the option after `exec`; its last argument says where the prompt comes from.
     let at = match connector {
         Connector::Codex => usize::from(kept.first().is_some_and(|first| first == "exec")),
@@ -220,8 +226,12 @@ pub fn access_args(connector: Connector, args: &[String], edits: bool) -> Vec<St
         Connector::Claude => without(args, &["--permission-mode", "--disallowedTools", "--disallowed-tools"],
             &["--dangerously-skip-permissions", "--allow-dangerously-skip-permissions"]),
         Connector::Grok => return args.to_vec(),
+        Connector::Antigravity => without(args, &["--mode"], &["--dangerously-skip-permissions"]),
     };
     let options: &[&str] = match (connector, edits) {
+        // Antigravity has no read-only mode, so without permission to edit it is not given the
+        // folder at all (see `sees_files`). This mode still refuses to run shell commands.
+        (Connector::Antigravity, _) => &["--mode", "accept-edits"],
         (Connector::Codex, true) => &["-s", "workspace-write", "-c", r#"commit_attribution="""#],
         (Connector::Codex, false) => &["-s", "read-only"],
         (_, true) => &["--permission-mode", "acceptEdits", "--settings",
@@ -231,6 +241,12 @@ pub fn access_args(connector: Connector, args: &[String], edits: bool) -> Vec<St
     };
     add_options(connector, &mut kept, options);
     kept
+}
+
+/// Whether a tool may be started in the user's folder. One that cannot be limited to reading
+/// is only let in when editing is allowed.
+pub fn sees_files(connector: Connector, edits: bool) -> bool {
+    edits || connector != Connector::Antigravity
 }
 
 /// A model's name as people write it. An alias such as `sonnet` follows the newest one,
@@ -487,6 +503,9 @@ impl Search {
             installs.extend(variable("ProgramFiles").map(|folder| folder.join("nodejs")));
             installs.extend(variable("ProgramFiles").map(|folder| folder.join("GitHub CLI")));
         }
+        if cfg!(windows) {
+            installs.extend(variable("LOCALAPPDATA").map(|local| local.join("agy").join("bin")));
+        }
         installs.extend(variable("GROK_HOME").or_else(|| home.as_ref().map(|home| home.join(".grok")))
             .map(|folder| folder.join("bin")));
         if let Some(home) = home {
@@ -682,7 +701,8 @@ pub async fn signed_out(connector: Connector, executable: &Executable, cwd: &Pat
     let status: &[&str] = match connector {
         Connector::Codex => &["login", "status"],
         Connector::Claude => &["auth", "status"],
-        // Grok has no status command, so read the failed run's own message.
+        // Neither has a status command, so read the failed run's own message.
+        Connector::Antigravity => return failure.to_ascii_lowercase().contains("authentication required"),
         Connector::Grok => {
             let text = failure.to_ascii_lowercase();
             return ["not logged in", "not signed in", "not authenticated", "grok login", "401 unauthorized"]
@@ -762,6 +782,10 @@ mod tests {
             args(&["exec", "-s", "workspace-write", "-c", r#"commit_attribution="""#, "-c", "model_reasoning_effort=high", "-"]));
         assert!(effort_args(Some(Connector::Claude), &[], Some("ultra")).is_err());
         assert_eq!(access_args(Connector::Grok, &args(&["-p"]), true), args(&["-p"]));
+        let gemini = args(&["-p", "{prompt}", "--dangerously-skip-permissions", "--mode", "auto"]);
+        assert_eq!(access_args(Connector::Antigravity, &gemini, false), args(&["-p", "{prompt}", "--mode", "accept-edits"]));
+        assert!(!sees_files(Connector::Antigravity, false) && sees_files(Connector::Antigravity, true));
+        assert_eq!(Connector::identify("C:\\x\\agy.exe", &[]), Some(Connector::Antigravity));
     }
 
     #[test]
@@ -824,7 +848,7 @@ mod tests {
 
     #[test]
     fn missing_connector_error_is_actionable() {
-        for (program, name) in [("codex", "Codex CLI"), ("claude", "Claude Code"), ("grok", "Grok Build")] {
+        for (program, name) in [("codex", "Codex CLI"), ("claude", "Claude Code"), ("grok", "Grok Build"), ("agy", "Antigravity CLI")] {
             let search = Search { path: Vec::new(), installs: Vec::new() };
             let error = resolve_in(program, Connector::identify(program, &[]), Path::new("."), &search)
                 .unwrap_err();

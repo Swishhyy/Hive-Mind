@@ -222,9 +222,9 @@ pub fn briefing(request: &Request<'_>, agent: &str, job: Job, may_edit: bool) ->
     let guidance = library::guidance(request.root, &acting(config, agent, job), &profile.rule_files, config.context_chars / 3)?;
     let notes = memory::retrieve(&config.vault, request.message, config.context_chars / 2)?;
     let place = match request.folder {
-        Some((folder, edits)) if connector(&profile.provider).is_some() => format!(
+        Some((folder, edits)) if connector(&profile.provider).is_some_and(|tool| cli::sees_files(tool, edits && may_edit)) => format!(
             "You are working in the user's folder {}. {} Never commit, push or publish.\n", folder.display(),
-            if edits && may_edit && reach(config, agent) == 2 { "You may change files there when the task calls for it." }
+            if edits && may_edit && reach(config, agent, edits) == 2 { "You may change files there when the task calls for it." }
             else { "Do not change any file." }),
         Some(_) => "You cannot open the user's files. Work only from what you are sent, and say so if that is not enough.\n".into(),
         None => String::new(),
@@ -242,10 +242,12 @@ fn connector(provider: &Provider) -> Option<cli::Connector> {
     }
 }
 
-/// 0 cannot open files, 1 can read them, 2 can also change them.
-fn reach(config: &Config, agent: &str) -> u8 {
+/// 0 cannot open files, 1 can read them, 2 can also change them. `edits` says whether the
+/// user allows changes, which decides whether some tools get the folder at all.
+fn reach(config: &Config, agent: &str, edits: bool) -> u8 {
     match config.agents.get(agent).and_then(|profile| connector(&profile.provider)) {
         None => 0,
+        Some(tool) if !cli::sees_files(tool, edits) => 0,
         Some(cli::Connector::Grok) => 1,
         Some(_) => 2,
     }
@@ -253,7 +255,7 @@ fn reach(config: &Config, agent: &str) -> u8 {
 
 /// With a folder in use, a stand-in must be able to do with the files what the first could.
 fn stands_in(request: &Request<'_>, first: &str, other: &str) -> bool {
-    request.folder.is_none() || reach(request.config, other) >= reach(request.config, first)
+    request.folder.is_none_or(|(_, edits)| reach(request.config, other, edits) >= reach(request.config, first, edits))
 }
 
 /// One agent answering by itself, without a team. The user picked it, so nobody stands in.
@@ -331,7 +333,7 @@ fn roster(request: &Request<'_>, head: &str, members: &[&str]) -> String {
             mark.push_str(" (this is you)");
         }
         if let Some((_, edits)) = request.folder {
-            mark.push_str(match connector(&config.agents[*id].provider) {
+            mark.push_str(match connector(&config.agents[*id].provider).filter(|tool| cli::sees_files(*tool, edits)) {
                 None => " (cannot see the user's files)",
                 Some(cli::Connector::Grok) => " (can read the user's files)",
                 Some(_) if edits => " (can read and change the user's files)",
@@ -358,7 +360,7 @@ fn lead_prompt(request: &Request<'_>, head: &str, members: &[&str], advisor: Opt
              specialists so they do not overlap.\nSpecialists:\n{}", roster(request, head, members)));
     }
     if let Some((folder, edits)) = request.folder.filter(|_| !members.is_empty()) {
-        let handed = members.iter().any(|id| reach(request.config, id) == 2);
+        let handed = members.iter().any(|id| reach(request.config, id, edits) == 2);
         rules.push_str(&format!("The user's files are in {}. Give file work only to specialists that can see them.{}\n",
             folder.display(), match (edits, handed) {
                 (false, _) => "",
@@ -381,7 +383,8 @@ pub async fn plan(request: &Request<'_>, report: Report<'_>) -> Result<(Plan, Pr
     let mut progress = Progress::doing(format!("{head} is thinking"));
     report(&progress);
     // With nobody to hand changes to, the orchestrator makes them itself.
-    let alone = !members.iter().any(|id| reach(config, id) == 2);
+    let allowed = request.folder.is_some_and(|(_, edits)| edits);
+    let alone = !members.iter().any(|id| reach(config, id, allowed) == 2);
     let first = ask_any(request, head, Job::Lead, &mut progress, report, alone, |id| {
         Ok(format!("{}{}", briefing(request, id, Job::Lead, alone)?, lead_prompt(request, head, &members, advisor, true)))
     }).await?;

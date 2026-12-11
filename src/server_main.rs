@@ -448,7 +448,10 @@ async fn detect(State(a):State<App>,h:HeaderMap,Path(id):Path<String>)->Reply{
     // Listing models runs the tool, which like testing it is the server operator's call.
     let listed=if user.admin{cli::codex_models(&project.root).await}else{Vec::new()};
     let codex:Vec<Value>=listed.into_iter().map(|(id,name)|json!({"id":id,"name":name})).collect();
-    Ok(Json(json!({"tools":tools,"ollama_models":models,"codex_models":codex})))
+    // Only whether each is set, never its value.
+    let keys:Vec<&str>=if user.admin{provider::SERVICES.iter().flat_map(|service|[service.key,service.vendor_key])
+        .filter(|name|std::env::var_os(name).is_some_and(|value|!value.is_empty())).collect()}else{Vec::new()};
+    Ok(Json(json!({"tools":tools,"ollama_models":models,"codex_models":codex,"keys":keys})))
 }
 /// Usage of the accounts behind the AIs. Codex is asked now; Claude Code reports its own with
 /// each reply, so the latest is shown. Grok does not report it.

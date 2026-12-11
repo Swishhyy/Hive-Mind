@@ -65,7 +65,7 @@ fn co_authors(config: &Config, workers: &[String]) -> Vec<&'static str> {
         Provider::Command { program, args, .. } => match cli::Connector::identify(program, args)? {
             cli::Connector::Claude => Some("Co-Authored-By: Claude <noreply@anthropic.com>"),
             cli::Connector::Codex => Some("Co-authored-by: Codex <noreply@openai.com>"),
-            cli::Connector::Grok => None,
+            cli::Connector::Grok | cli::Connector::Antigravity => None,
         },
         _ => None,
     }).collect();

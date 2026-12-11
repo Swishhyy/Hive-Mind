@@ -3,7 +3,7 @@
 use super::theme::*;
 use super::{App, Page};
 use eframe::egui::{self, Stroke};
-use hive_mind::{cli::Connector, library::{ADVISOR, ORCHESTRATOR}};
+use hive_mind::{cli::Connector, library::{ADVISOR, ORCHESTRATOR}, provider::{Service, SERVICES}};
 use reqwest::Method;
 use serde_json::{json, Value};
 
@@ -12,13 +12,14 @@ pub(super) enum Kind {
     Codex,
     Claude,
     Grok,
+    Gemini,
     Ollama,
     Api,
     /// An adapter set up by hand. The form leaves how it runs untouched.
     Custom,
 }
 
-const KINDS: [Kind; 5] = [Kind::Codex, Kind::Claude, Kind::Grok, Kind::Ollama, Kind::Api];
+const KINDS: [Kind; 6] = [Kind::Codex, Kind::Claude, Kind::Gemini, Kind::Grok, Kind::Ollama, Kind::Api];
 
 impl Kind {
     fn title(self) -> &'static str {
@@ -26,14 +27,15 @@ impl Kind {
             Kind::Codex => "ChatGPT (Codex CLI)",
             Kind::Claude => "Claude (Claude Code)",
             Kind::Grok => "Grok (Grok Build)",
+            Kind::Gemini => "Gemini (Antigravity CLI)",
             Kind::Ollama => "Local model (Ollama)",
-            Kind::Api => "API key (OpenAI-compatible)",
+            Kind::Api => "API key (OpenAI, Claude, Grok, Gemini…)",
             Kind::Custom => "Custom adapter",
         }
     }
 
     fn default_name(self) -> &'static str {
-        match self { Kind::Codex => "codex", Kind::Claude => "claude", Kind::Grok => "grok", Kind::Ollama => "local", Kind::Api => "api", Kind::Custom => "custom" }
+        match self { Kind::Codex => "codex", Kind::Claude => "claude", Kind::Grok => "grok", Kind::Gemini => "gemini", Kind::Ollama => "local", Kind::Api => "api", Kind::Custom => "custom" }
     }
 
     /// The program and arguments for the tools that sign in with an account.
@@ -42,6 +44,7 @@ impl Kind {
             Kind::Codex => Some(("codex", &["exec", "--skip-git-repo-check", "-"])),
             Kind::Claude => Some(("claude", &["-p"])),
             Kind::Grok => Some(("grok", &["-p", "{prompt}", "--tools", "read_file,grep,list_dir,web_search,web_fetch"])),
+            Kind::Gemini => Some(("agy", &["-p", "{prompt}"])),
             Kind::Ollama | Kind::Api | Kind::Custom => None,
         }
     }
@@ -56,6 +59,7 @@ impl Kind {
                     Some(Connector::Codex) => Kind::Codex,
                     Some(Connector::Claude) => Kind::Claude,
                     Some(Connector::Grok) => Kind::Grok,
+                    Some(Connector::Antigravity) => Kind::Gemini,
                     None => Kind::Custom,
                 }
             }
@@ -70,6 +74,7 @@ impl Kind {
             Kind::Codex => has("codex"),
             Kind::Claude => has("claude"),
             Kind::Grok => has("grok") || has("grok-build"),
+            Kind::Gemini => has("agy"),
             Kind::Ollama => detected["ollama_models"].as_array().is_some_and(|models| !models.is_empty()),
             Kind::Api | Kind::Custom => false,
         }
@@ -85,7 +90,7 @@ pub(super) fn offers(detected: &Value) -> Vec<(Kind, &'static str, String)> {
             (kind, _) if detected["tools"].is_null() && kind != Kind::Api => "Checking this computer…".into(),
             (Kind::Ollama, true) => format!("{} models installed", detected["ollama_models"].as_array().map_or(0, Vec::len)),
             (Kind::Ollama, false) => "Ollama is not running here".into(),
-            (Kind::Api | Kind::Custom, _) => "Gemini, OpenAI or any compatible service".into(),
+            (Kind::Api | Kind::Custom, _) => "Pay per use with a key from the company".into(),
             (_, true) => "Found on this computer. Uses your own sign-in.".into(),
             (_, false) => "Not found on this computer yet".into(),
         };
@@ -143,7 +148,7 @@ fn provider_of(form: &Form) -> Value {
                 fields.remove("model");
             }
             // Medium is what is used when nothing is stored.
-            if form.kind != Kind::Grok && form.effort != "medium" {
+            if matches!(form.kind, Kind::Codex | Kind::Claude | Kind::Custom) && form.effort != "medium" {
                 provider["effort"] = json!(form.effort);
             } else if let Some(fields) = provider.as_object_mut() {
                 fields.remove("effort");
@@ -239,11 +244,92 @@ impl Form {
             .filter_map(|m| m.as_str().map(str::to_owned)).collect();
     }
 
-    pub(super) fn use_gemini(&mut self) {
-        self.name = "gemini".into();
-        self.endpoint = "https://generativelanguage.googleapis.com/v1beta/openai".into();
-        self.key_env = "GEMINI_API_KEY".into();
+    fn use_service(&mut self, service: &Service) {
+        self.endpoint = service.endpoint.into();
+        self.key_env = service.key.into();
+        self.model.clear();
+        self.listed.clear();
     }
+}
+
+/// Which company a saved address belongs to.
+fn service_of(endpoint: &str) -> Option<&'static Service> {
+    let address = endpoint.trim().trim_end_matches('/');
+    SERVICES.iter().find(|service| service.endpoint == address)
+}
+
+/// The company, and where its key lives. The key itself is never typed into Hive-Mind.
+fn service_picker(ui: &mut egui::Ui, form: &mut Form, detected: &Value) {
+    field(ui, "Service");
+    let current = service_of(&form.endpoint);
+    let mut picked = None;
+    egui::ComboBox::from_id_salt("service").width(300.0)
+        .selected_text(current.map_or("Another service", |service| service.name))
+        .show_ui(ui, |ui| {
+            for service in &SERVICES {
+                let on = current.is_some_and(|current| current.name == service.name);
+                if ui.selectable_label(on, service.name).clicked() { picked = Some(Some(service)); }
+            }
+            if ui.selectable_label(current.is_none(), "Another service").clicked() { picked = Some(None); }
+        });
+    match picked {
+        Some(Some(service)) => form.use_service(service),
+        Some(None) => {
+            form.endpoint.clear();
+            form.key_env.clear();
+        }
+        None => {}
+    }
+    let Some(service) = service_of(&form.endpoint) else {
+        field(ui, "Address");
+        ui.add(egui::TextEdit::singleline(&mut form.endpoint).desired_width(420.0).hint_text("https://…/v1"));
+        field(ui, "Environment variable holding the key (blank if it needs none)");
+        ui.add(egui::TextEdit::singleline(&mut form.key_env).desired_width(300.0));
+        return;
+    };
+    let name = form.key_env.trim().to_owned();
+    let set = |name: &str| detected["keys"].as_array().is_some_and(|keys| keys.iter().any(|key| key == name));
+    card(ui, |ui| {
+        if set(&name) {
+            ui.label(egui::RichText::new(format!("Key found in {name}.")).color(GOOD));
+            return;
+        }
+        ui.strong("Give Hive Mind the key, once");
+        ui.horizontal_wrapped(|ui| {
+            ui.label("1.");
+            ui.hyperlink_to("Get a key from the company", service.keys_page);
+        });
+        if cfg!(windows) {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("2.");
+                if ui.button("Open Windows variables").clicked() {
+                    // The system's own dialog, so the key is not left in a command history.
+                    let _ = std::process::Command::new("rundll32").args(["sysdm.cpl,EditEnvironmentVariables"]).spawn();
+                }
+                ui.label("press New, then paste this name and your key:");
+            });
+            ui.horizontal(|ui| {
+                ui.monospace(&name);
+                if ui.button("Copy name").clicked() { ui.ctx().copy_text(name.clone()); }
+            });
+        } else {
+            ui.label("2. Add this line to your shell profile, with your key:");
+            ui.horizontal(|ui| {
+                let line = format!("export {name}=your-key");
+                ui.monospace(&line);
+                if ui.button("Copy").clicked() { ui.ctx().copy_text(line.clone()); }
+            });
+        }
+        ui.label("3. Quit Hive Mind completely and open it again.");
+        if name != service.vendor_key && set(service.vendor_key)
+            && ui.button(format!("Or use {}, which is already set", service.vendor_key)).clicked()
+        {
+            form.key_env = service.vendor_key.into();
+        }
+    });
+    egui::CollapsingHeader::new("Use a different variable name").id_salt("key_name").show(ui, |ui| {
+        ui.add(egui::TextEdit::singleline(&mut form.key_env).desired_width(300.0));
+    });
 }
 
 pub(super) enum Test {
@@ -378,7 +464,7 @@ fn needs_orchestrator(config: &Value, head: &str) -> bool {
 /// what the button that grants it says.
 fn blocked(config: &Value, kind: Kind) -> Option<(&'static str, &'static str, &'static str)> {
     let (setting, why, allow) = match kind {
-        Kind::Codex | Kind::Claude | Kind::Grok => ("allow_command_agents",
+        Kind::Codex | Kind::Claude | Kind::Grok | Kind::Gemini => ("allow_command_agents",
             "Command-line AIs are switched off, so this one cannot run. Allowing them lets them run commands on the Hive-Mind computer.",
             "Allow command-line AIs"),
         Kind::Api => ("allow_external_api",
@@ -389,7 +475,7 @@ fn blocked(config: &Value, kind: Kind) -> Option<(&'static str, &'static str, &'
 }
 
 fn default_endpoint(kind: Kind) -> &'static str {
-    match kind { Kind::Ollama => "http://127.0.0.1:11434", Kind::Api => "https://api.openai.com/v1", _ => "" }
+    match kind { Kind::Ollama => "http://127.0.0.1:11434", Kind::Api => SERVICES[0].endpoint, _ => "" }
 }
 
 /// "5-hour 12% used, resets in 1h 20m". A window that has reset since it was reported says so.
@@ -429,7 +515,7 @@ impl App {
             // The first AI is the one you talk to, and the form says so.
             roles: vec![if self.agents().is_empty() { ORCHESTRATOR.into() } else { "general".into() }],
             model: String::new(), endpoint: default_endpoint(kind).into(),
-            key_env: if kind == Kind::Api { "OPENAI_API_KEY".into() } else { String::new() },
+            key_env: if kind == Kind::Api { SERVICES[0].key.into() } else { String::new() },
             executable: String::new(), separate_account: false, account: String::new(), slots: 1,
             effort: "medium".into(), typing: false, listed: Vec::new(), allow: false, confirm_remove: false,
             original: Value::Null,
@@ -686,6 +772,8 @@ impl App {
                 }
             }
             Kind::Api => {
+                service_picker(ui, &mut form, &self.detected);
+                ui.label(egui::RichText::new("An API AI answers from what it is sent. It cannot open your files.").color(MUTED).small());
                 field(ui, "Model");
                 ui.add(egui::TextEdit::singleline(&mut form.model).desired_width(300.0));
                 if !form.listed.is_empty() {
@@ -699,18 +787,17 @@ impl App {
                         self.start(ctx, "api_models", Method::POST, path, Some(json!({"agent": form.name})));
                     }
                 } else {
-                    ui.label(egui::RichText::new("Once added, Edit can list the service's models.").color(MUTED).small());
+                    ui.label(egui::RichText::new("Type the model's exact name. Once added, Edit can list them.").color(MUTED).small());
                 }
-                field(ui, "Address");
-                ui.add(egui::TextEdit::singleline(&mut form.endpoint).desired_width(420.0));
-                field(ui, "Name of the environment variable holding the key");
-                ui.add(egui::TextEdit::singleline(&mut form.key_env).desired_width(300.0));
-                ui.label(egui::RichText::new("Set it on the Hive-Mind computer and restart. The key itself is never typed here.").color(MUTED).small());
             }
             Kind::Custom => {
                 ui.label("How this adapter runs is set in Advanced. Its roles and rules can be changed here.");
             }
             Kind::Grok => {}
+            Kind::Gemini => {
+                ui.label(egui::RichText::new("It can open your folder only when AIs may edit it, because it has no read-only mode.").color(MUTED).small());
+                ui.label(egui::RichText::new("Sign in first: run agy once in a terminal and choose your Google account.").color(MUTED).small());
+            }
             Kind::Codex | Kind::Claude => {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
@@ -1049,6 +1136,27 @@ mod tests {
         assert_eq!(blocked(&off, Kind::Api).unwrap().0, "allow_external_api");
         assert!(blocked(&off, Kind::Ollama).is_none());
         assert!(blocked(&json!({"autonomy": {"allow_command_agents": true}}), Kind::Codex).is_none());
+    }
+
+    #[test]
+    fn each_service_survives_saving_and_reopening() {
+        let app = App::new(true);
+        for service in &SERVICES {
+            let mut form = app.new_form(Kind::Api);
+            form.use_service(service);
+            form.model = "m".into();
+            let provider = provider_of(&form);
+            assert_eq!(provider["endpoint"], service.endpoint);
+            assert_eq!(provider["api_key_env"], service.key);
+            // Never the name the company's own tools read, which would change how they bill.
+            assert_ne!(service.key, service.vendor_key);
+            let again = app.edit_form("a", &json!({"role": "general", "provider": provider}));
+            assert_eq!(again.kind, Kind::Api);
+            assert_eq!(service_of(&again.endpoint).map(|found| found.name), Some(service.name));
+        }
+        let gemini = app.new_form(Kind::Gemini);
+        assert_eq!(provider_of(&gemini), json!({"kind": "command", "program": "agy", "args": ["-p", "{prompt}"]}));
+        assert_eq!(Kind::of(&provider_of(&gemini)), Kind::Gemini);
     }
 
     #[test]

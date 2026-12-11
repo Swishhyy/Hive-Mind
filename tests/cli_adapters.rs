@@ -216,3 +216,27 @@ async fn tools_run_in_the_users_folder_only_with_the_permission_given() {
     let reply = provider::invoke(&provider, "hi", &workspace.0, 60).await.unwrap();
     assert!(!reply.contains("acceptEdits") && reply.starts_with(&workspace.0.display().to_string()), "{reply}");
 }
+
+/// Antigravity cannot be limited to reading, so it only enters the folder when it may edit.
+#[tokio::test]
+async fn gemini_never_runs_where_it_may_not_write() {
+    let workspace = Folder::new();
+    let game = Folder::new();
+    // The prompt is the last argument here, so the batch file can print everything it was given.
+    let program = workspace.write("agy.cmd", &["@echo off", "cd", "echo %*"]);
+    let provider = Provider::Command {
+        program, args: vec!["-p".into(), "{prompt}".into()], account: None, model: Some("gemini-test".into()), effort: None,
+    };
+    let empty = workspace.0.join(".hive").join("no-files").display().to_string();
+    for (folder, expected) in [(None, &empty), (Some(false), &empty), (Some(true), &game.0.display().to_string())] {
+        let folder = folder.map(|edits| (game.0.as_path(), edits));
+        let reply = provider::invoke_in(&provider, "hi", &workspace.0, 60, folder).await.unwrap().replace('"', "");
+        let mut lines = reply.lines();
+        assert_eq!(lines.next().unwrap(), expected.as_str(), "{reply}");
+        assert_eq!(lines.next().unwrap().trim(), "-p hi --model gemini-test --mode accept-edits", "{reply}");
+    }
+    let program = workspace.write("agy.cmd", &["@echo off", "echo authentication required 1>&2", "exit /b 1"]);
+    let error = workspace.invoke(program, &["-p", "{prompt}"], "hi").await.unwrap_err();
+    assert!(matches!(error.downcast_ref::<CliError>(), Some(CliError::SignedOut(_))), "{error:#}");
+    assert!(error.to_string().contains("agy"));
+}
