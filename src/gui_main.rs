@@ -147,6 +147,9 @@ struct App {
     startup_update: bool,
     #[cfg(windows)]
     startup_finish: Option<std::time::Instant>,
+    /// A downloaded installer waiting for this window's own server to close.
+    #[cfg(windows)]
+    install_when_idle: Option<PathBuf>,
 }
 
 impl App {
@@ -577,7 +580,47 @@ impl App {
     }
 
     #[cfg(windows)]
+    fn run_installer(&mut self, path: PathBuf) {
+        let mut installer = std::process::Command::new(path);
+        installer.arg(format!("/HIVEWAITPID={}", std::process::id())).arg("/LOG").args(installer_flags(self.startup_update));
+        match installer.spawn() {
+            Ok(_) => std::process::exit(0),
+            Err(error) => {
+                self.update_status = format!("Could not open installer: {error}");
+                self.finish_startup();
+            }
+        }
+    }
+
+    /// The server this window started keeps the workspace busy for as long as the window is
+    /// open, so installing means closing it first. It finishes active work before it goes.
+    #[cfg(windows)]
+    fn install(&mut self, path: PathBuf) {
+        if self.local_server_is_idle() {
+            self.run_installer(path);
+        } else if !self.startup_update && self.local_server_lifetime.is_some() {
+            self.local_server_lifetime = None;
+            self.client = None;
+            self.queue.clear();
+            self.pending = None;
+            self.update_status = "Closing the local server, then installing…".into();
+            self.install_when_idle = Some(path);
+        } else {
+            self.update_status = "Not installed: another Hive Mind window or a hosted server is using this workspace. Close it, then try again.".into();
+            self.finish_startup();
+        }
+    }
+
+    #[cfg(windows)]
     fn poll_update(&mut self, context: &egui::Context) {
+        if self.install_when_idle.is_some() {
+            context.request_repaint_after(std::time::Duration::from_millis(200));
+            if self.local_server_is_idle() {
+                if let Some(path) = self.install_when_idle.take() {
+                    self.run_installer(path);
+                }
+            }
+        }
         match self.update_pending.as_ref().map(|receiver| receiver.try_recv()) {
             Some(Ok(result)) => {
                 self.update_pending = None;
@@ -595,25 +638,7 @@ impl App {
                             self.finish_startup();
                         }
                     }
-                    Ok(UpdateEvent::Downloaded(path)) => {
-                        if !self.local_server_is_idle() {
-                            self.update_status = "Update deferred while the local server is running.".into();
-                            self.finish_startup();
-                            return;
-                        }
-                        let mut installer = std::process::Command::new(path);
-                        installer.arg(format!("/HIVEWAITPID={}", std::process::id())).arg("/LOG");
-                        if self.startup_update {
-                            installer.args(["/VERYSILENT", "/NORESTART", "/HIVEAUTO"]);
-                        }
-                        match installer.spawn() {
-                            Ok(_) => std::process::exit(0),
-                            Err(error) => {
-                                self.update_status = format!("Could not open installer: {error}");
-                                self.finish_startup();
-                            }
-                        }
-                    }
+                    Ok(UpdateEvent::Downloaded(path)) => self.install(path),
                     Err(error) => {
                         self.update_status = format!("{error:#}");
                         self.finish_startup();
@@ -781,6 +806,13 @@ fn workspace(installed: bool, current: &std::path::Path, variable: impl Fn(&str)
     data_folder(variable)
 }
 
+/// No wizard either way, and the app is reopened afterwards. An update the user asked for
+/// shows a progress bar so it does not look like the app just vanished.
+#[cfg(windows)]
+fn installer_flags(at_startup: bool) -> [&'static str; 3] {
+    [if at_startup { "/VERYSILENT" } else { "/SILENT" }, "/NORESTART", "/HIVEAUTO"]
+}
+
 fn startup_update_enabled() -> bool {
     cfg!(windows)
         && option_env!("HIVE_BUILD_NUMBER").is_some()
@@ -809,6 +841,46 @@ fn honeycomb_icon() -> egui::IconData {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn every_update_reopens_the_app() {
+        assert_eq!(installer_flags(false), ["/SILENT", "/NORESTART", "/HIVEAUTO"]);
+        assert_eq!(installer_flags(true)[0], "/VERYSILENT");
+        // The installer only reopens the app for this flag.
+        assert!(include_str!("../packaging/windows.iss").contains("CompareText(ParamStr(Index), '/HIVEAUTO')"));
+    }
+
+    /// Stands in for the server this window started: it holds the workspace lock.
+    #[cfg(windows)]
+    #[test]
+    fn updating_closes_our_own_server_but_not_someone_elses() {
+        let root = std::env::temp_dir().join(format!("hive-update-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join(".hive")).unwrap();
+        let lock = std::fs::OpenOptions::new().create(true).write(true).read(true).open(root.join(".hive/server.lock")).unwrap();
+        fs2::FileExt::try_lock_exclusive(&lock).unwrap();
+        let mut app = App::new(false);
+        app.root = root.clone();
+        app.startup_update = false;
+
+        // Someone else's server: nothing is closed.
+        app.install(root.join("setup.exe"));
+        assert!(app.install_when_idle.is_none() && app.update_status.contains("Close it"), "{}", app.update_status);
+
+        let mut child = std::process::Command::new("cmd").args(["/c", "more"])
+            .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).spawn().unwrap();
+        app.local_server_lifetime = child.stdin.take();
+        app.install(root.join("setup.exe"));
+        assert!(app.local_server_lifetime.is_none(), "closing the pipe is what stops our server");
+        assert!(app.install_when_idle.is_some() && app.update_status.contains("installing"));
+        child.wait().unwrap();
+
+        // Once the workspace is free the installer is started; a missing one is reported.
+        drop(lock);
+        app.poll_update(&egui::Context::default());
+        assert!(app.install_when_idle.is_none() && app.update_status.contains("Could not open installer"), "{}", app.update_status);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn the_desktop_keeps_its_data_in_the_users_own_folder() {

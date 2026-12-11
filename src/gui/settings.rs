@@ -233,7 +233,7 @@ impl App {
                     self.transfer_update(ctx, None);
                 }
                 if self.available_update.is_some()
-                    && ui.add_enabled(self.pending.is_none() && self.turn.is_none(), egui::Button::new("Download and open installer")).clicked()
+                    && ui.add_enabled(self.pending.is_none() && self.turn.is_none(), egui::Button::new("Update and restart")).clicked()
                 {
                     let update = self.available_update.take();
                     self.transfer_update(ctx, update);
