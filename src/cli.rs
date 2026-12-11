@@ -679,13 +679,13 @@ fn not_found(connector: Option<Connector>, program: &str) -> CliError {
     let lookup = if cfg!(windows) { "where.exe" } else { "command -v" };
     CliError::Unavailable(match connector {
         Some(known) => format!(
-            "{name} was not found on the Hive-Mind server.\n\n\
-             Install it on the computer that runs the Hive-Mind server, as the same OS user:\n  {}\n\
-             Then run `{}` there and restart Hive-Mind so the server sees the new PATH.\n\n\
+            "{name} was not found on the Hive Mind server.\n\n\
+             Install it on the computer that runs the Hive Mind server, as the same OS user:\n  {}\n\
+             Then run `{}` there and restart Hive Mind so the server sees the new PATH.\n\n\
              Already installed? Run `{lookup} {}` on that computer, put the full path in {OVERRIDE_FIELD}, \
              then Save and test.{}",
             known.install(), known.login(), known.command_name(), requirement(known)),
-        None => format!("{name} was not found on the Hive-Mind server. Install it there or configure its full path."),
+        None => format!("{name} was not found on the Hive Mind server. Install it there or configure its full path."),
     })
 }
 
@@ -694,7 +694,7 @@ fn bad_override(connector: Option<Connector>, program: &str, path: &Path) -> Cli
     let install = connector.map(|known| format!("\n\nIf {} is not installed on the server yet:\n  {}", known.name(), known.install()))
         .unwrap_or_default();
     CliError::Unavailable(format!(
-        "{}: the configured executable path is not a program the Hive-Mind server can run:\n  {}\n\n\
+        "{}: the configured executable path is not a program the Hive Mind server can run:\n  {}\n\n\
          Check that the file exists on the server.{hint} Fix or clear {OVERRIDE_FIELD}, \
          then Save and test.{install}",
         label(connector, program), path.display()))
@@ -731,7 +731,7 @@ fn unwrap_shim(found: PathBuf, connector: Option<Connector>, program: &str, sear
     let target = folder.join(relative);
     if !target.is_file() {
         return Err(CliError::Unavailable(format!(
-            "{} is only partly installed: {} points to a missing file. Reinstall it on the Hive-Mind server.",
+            "{} is only partly installed: {} points to a missing file. Reinstall it on the Hive Mind server.",
             label(connector, program), found.display())));
     }
     if !needs_node {
@@ -740,8 +740,8 @@ fn unwrap_shim(found: PathBuf, connector: Option<Connector>, program: &str, sear
     let beside = folder.join("node.exe");
     let node = if is_runnable(&beside) { Some(beside) } else { search.find("node").filter(|path| !is_batch(path)) };
     let node = node.ok_or_else(|| CliError::Unavailable(format!(
-        "{} was found ({}) but needs Node.js, which the Hive-Mind server cannot find. \
-         Install Node.js on the server, then restart Hive-Mind.",
+        "{} was found ({}) but needs Node.js, which the Hive Mind server cannot find. \
+         Install Node.js on the server, then restart Hive Mind.",
         label(connector, program), found.display())))?;
     Ok(Executable { found, program: node, leading: vec![target.into_os_string()], account: None })
 }
@@ -799,9 +799,9 @@ pub fn signed_out_error(connector: Connector, executable: &Executable) -> CliErr
         None => connector.login().to_owned(),
     };
     CliError::SignedOut(format!(
-        "{} is installed on the Hive-Mind server ({}) but is not signed in.\n\n\
+        "{} is installed on the Hive Mind server ({}) but is not signed in.\n\n\
          On that computer, as the OS user running the server, run:\n  {}\nThen test again. \
-         Sign-in stays with the official CLI; Hive-Mind does not ask for or store your credentials.{}",
+         Sign-in stays with the official CLI; Hive Mind does not ask for or store your credentials.{}",
         connector.name(), executable.found.display(), login, requirement(connector)))
 }
 
@@ -923,7 +923,7 @@ mod tests {
                 .unwrap_err();
             let message = error.to_string();
             assert!(matches!(error, CliError::Unavailable(_)));
-            assert!(message.starts_with(&format!("{name} was not found on the Hive-Mind server")));
+            assert!(message.starts_with(&format!("{name} was not found on the Hive Mind server")));
             assert!(message.contains("https://"), "{message}");
             assert!(message.contains(OVERRIDE_FIELD));
         }

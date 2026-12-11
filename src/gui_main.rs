@@ -389,7 +389,7 @@ impl App {
                             }
                             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
                         }
-                        bail!("The local server did not start. If you just closed Hive-Mind, it may still be finishing a task, so wait a moment and try again. Details are in .hive/server.log.")
+                        bail!("The local server did not start. If you just closed Hive Mind, it may still be finishing a task, so wait a moment and try again. Details are in .hive/server.log.")
                     })
                 })();
                 let _ = tx.send(result);
@@ -779,7 +779,7 @@ impl App {
                     egui::CentralPanel::default().show(ctx, |ui| {
                         ui.vertical_centered(|ui| {
                             ui.add_space(35.0);
-                            ui.heading(egui::RichText::new("Hive-Mind").size(30.0).color(HONEY));
+                            ui.heading(egui::RichText::new("Hive Mind").size(30.0).color(HONEY));
                             ui.add_space(16.0);
                             let status = if self.startup_finish.is_some() { "Starting workspace…" } else { &self.update_status };
                             ui.label(status);
@@ -838,7 +838,7 @@ impl App {
             });
         self.folder_windows(ctx);
         if let Some(error) = self.error.clone() {
-            egui::Window::new("Hive-Mind error").collapsible(false).resizable(false)
+            egui::Window::new("Hive Mind error").collapsible(false).resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO).show(ctx, |ui| {
                     ui.set_width(520.0);
                     egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
@@ -930,7 +930,10 @@ fn honeycomb_icon() -> egui::IconData {
                 let inside = |r: f32| dx <= r * 0.866 && dy <= r && dy + dx * 0.577 <= r;
                 inside(13.0) && !inside(8.5)
             });
-            let pixel = if honey { [248, 185, 64, 255] } else { [24, 22, 20, 255] };
+            // Corners rounded like the installed app's icon.
+            let edge = |at: u32| (12.0 - at.min(SIZE - 1 - at) as f32 - 0.5).max(0.0);
+            let corner = edge(x).hypot(edge(y)) > 12.0;
+            let pixel = if honey { [248, 185, 64, 255] } else if corner { [0, 0, 0, 0] } else { [24, 22, 20, 255] };
             rgba.extend_from_slice(&pixel);
         }
     }
@@ -1025,7 +1028,7 @@ fn main() {
     let variable = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty()).map(PathBuf::from);
     if let Some(data) = workspace(installed, &current, variable) {
         if let Err(error) = std::fs::create_dir_all(&data).and_then(|_| std::env::set_current_dir(&data)) {
-            errors::popup(&format!("Cannot open Hive-Mind workspace: {error}"));
+            errors::popup(&format!("Cannot open the Hive Mind workspace: {error}"));
             std::process::exit(1);
         }
     }

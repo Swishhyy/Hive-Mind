@@ -12,7 +12,7 @@ const SKIPPED: [&str; 4] = [".git", "node_modules", "target", ".hive"];
 pub fn check(path: &str, edits: bool) -> Result<PathBuf> {
     let folder = PathBuf::from(path);
     if !folder.is_absolute() || !folder.is_dir() {
-        bail!("The folder {path} is not there on the Hive-Mind computer. Choose it again, or stop using it.");
+        bail!("The folder {path} is not there on the Hive Mind computer. Choose it again, or stop using it.");
     }
     if edits {
         let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);

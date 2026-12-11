@@ -30,6 +30,6 @@ pub fn log(root: &Path, report: String) -> String {
 }
 #[cfg(feature = "desktop")]
 pub fn popup(report: &str) {
-    let _ = rfd::MessageDialog::new().set_title("Hive-Mind error")
+    let _ = rfd::MessageDialog::new().set_title("Hive Mind error")
         .set_level(rfd::MessageLevel::Error).set_description(report).show();
 }

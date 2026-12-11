@@ -37,6 +37,50 @@ function WaitForSingleObject(Handle: LongWord; Milliseconds: LongWord): LongWord
 function CloseHandle(Handle: LongWord): Boolean;
   external 'CloseHandle@kernel32.dll stdcall';
 
+var
+  OllamaPage: TInputOptionWizardPage;
+
+function OllamaInstalled: Boolean;
+begin
+  Result := FileExists(ExpandConstant('{localappdata}\Programs\Ollama\ollama.exe'))
+    or (FileSearch('ollama.exe', GetEnv('PATH')) <> '');
+end;
+
+procedure InitializeWizard;
+begin
+  OllamaPage := CreateInputOptionPage(wpSelectDir, 'Local models',
+    'Do you want to install Ollama too?',
+    'Ollama runs AI models on your own computer, free and private. It is recommended but not required. '
+    + 'Saying yes downloads it from ollama.com with Windows Package Manager and accepts its licence.',
+    True, False);
+  OllamaPage.Add('Yes, install Ollama (recommended)');
+  OllamaPage.Add('No, not now');
+  OllamaPage.SelectedValueIndex := 1;
+end;
+
+{ Updates run silently and must never install anything else. }
+function ShouldSkipPage(PageID: Integer): Boolean;
+begin
+  Result := (PageID = OllamaPage.ID) and (WizardSilent or OllamaInstalled);
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  Code: Integer;
+  Installed: Boolean;
+begin
+  if (CurStep <> ssPostInstall) or WizardSilent or OllamaInstalled or (OllamaPage.SelectedValueIndex <> 0) then
+    Exit;
+  WizardForm.StatusLabel.Caption := 'Installing Ollama. This can take several minutes...';
+  Installed := Exec(ExpandConstant('{localappdata}\Microsoft\WindowsApps\winget.exe'),
+    'install --id Ollama.Ollama --exact --source winget --accept-package-agreements --accept-source-agreements',
+    '', SW_SHOWNORMAL, ewWaitUntilTerminated, Code) and (Code = 0);
+  if not Installed then
+    if MsgBox('Ollama could not be installed automatically. Hive Mind is installed and works without it.'
+      + #13#10#13#10 + 'Open the Ollama download page?', mbConfirmation, MB_YESNO) = IDYES then
+      ShellExec('open', 'https://ollama.com/download/windows', '', '', SW_SHOWNORMAL, ewNoWait, Code);
+end;
+
 function InitializeSetup: Boolean;
 var
   ProcessId: Integer;

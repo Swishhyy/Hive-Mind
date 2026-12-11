@@ -299,7 +299,7 @@ impl App {
                     ui.set_width(width - 26.0);
                     let editor = egui::ScrollArea::vertical().id_salt("composer-draft").max_height(180.0)
                         .show(ui, |ui| ui.add(egui::TextEdit::multiline(&mut self.input).id(editor_id)
-                            .hint_text("Message Hive-Mind, or type / for a skill").desired_width(f32::INFINITY)
+                            .hint_text("Message Hive Mind, or type / for a skill").desired_width(f32::INFINITY)
                             .desired_rows(2).lock_focus(true).frame(false))).inner;
                     if std::mem::take(&mut self.focus_composer) { editor.request_focus(); }
                     if let Some(id) = &complete {

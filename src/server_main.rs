@@ -550,7 +550,7 @@ async fn provider_test(State(a):State<App>,h:HeaderMap,Path(id):Path<String>,Jso
                 let ready=account.as_deref().is_none_or(|account|executable.use_account(Some(cli::Connector::Claude),account).is_ok());
                 if ready&&cli::claude_plan(&executable,&p.root).await.as_deref()==Some("free"){
                     return Err(err(StatusCode::BAD_GATEWAY,Code::ProviderSignIn,format!(
-                        "This Claude account is on the free plan, so it will not work in Hive-Mind.\n\n{} \
+                        "This Claude account is on the free plan, so it will not work in Hive Mind.\n\n{} \
                          You can also remove it and use a local model instead.",cli::CLAUDE_NEEDS_PAID)));
                 }
             }
@@ -648,7 +648,7 @@ pub async fn main()->Result<()>{
     let root=std::env::current_dir()?;
     fs::create_dir_all(root.join(".hive"))?;
     let lock=fs::OpenOptions::new().create(true).read(true).write(true).open(root.join(".hive/server.lock"))?;
-    fs2::FileExt::try_lock_exclusive(&lock).context("Another Hive-Mind server owns this workspace")?;
+    fs2::FileExt::try_lock_exclusive(&lock).context("Another Hive Mind server owns this workspace")?;
     let token=std::env::var("HIVE_API_TOKEN").context("Set HIVE_API_TOKEN")?;
     if token.len()<24{bail!("HIVE_API_TOKEN must be at least 24 characters");}
     let sc:ServerConfig=if root.join("server.json").exists(){serde_json::from_slice(&fs::read(root.join("server.json"))?)?}else{ServerConfig{users:BTreeMap::new(),projects:default_projects(),max_active_projects:default_capacity()}};

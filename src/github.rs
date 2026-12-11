@@ -22,7 +22,7 @@ fn missing() -> CliError {
         else if cfg!(target_os = "macos") { "brew install gh" }
         else { "see https://github.com/cli/cli/blob/trunk/docs/install_linux.md" };
     CliError::Unavailable(format!("GitHub CLI was not found on the Hive-Mind computer. Install it there \
-        ({how}), run `gh auth login`, then restart Hive-Mind."))
+        ({how}), run `gh auth login`, then restart Hive Mind."))
 }
 
 /// Runs `program` (normally `gh`) with no prompts, ending everything it started if abandoned.
@@ -46,7 +46,7 @@ async fn run(program: &str, args: &[&str], cwd: &Path, seconds: u64) -> Result<S
     if !status?.success() {
         let text = String::from_utf8_lossy(&err);
         if text.contains("gh auth login") || text.contains("not logged") {
-            return Err(CliError::SignedOut("GitHub CLI is not signed in. On the Hive-Mind computer run `gh auth login`, then try again.".into()).into());
+            return Err(CliError::SignedOut("GitHub CLI is not signed in. On the Hive Mind computer run `gh auth login`, then try again.".into()).into());
         }
         let tail: String = text.trim().chars().rev().take(600).collect::<Vec<_>>().into_iter().rev().collect();
         bail!("GitHub CLI failed: {tail}");
@@ -73,7 +73,7 @@ pub async fn clone(program: &str, repo: &str, parent: &str, cwd: &Path) -> Resul
     let name = repository_name(repo).context("Write the repository as owner/name")?;
     let parent = PathBuf::from(parent);
     if !parent.is_absolute() || !parent.is_dir() {
-        bail!("Choose a folder on the Hive-Mind computer to put it in");
+        bail!("Choose a folder on the Hive Mind computer to put it in");
     }
     let target = parent.join(name);
     if target.exists() {

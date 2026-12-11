@@ -465,7 +465,7 @@ fn needs_orchestrator(config: &Value, head: &str) -> bool {
 fn blocked(config: &Value, kind: Kind) -> Option<(&'static str, &'static str, &'static str)> {
     let (setting, why, allow) = match kind {
         Kind::Codex | Kind::Claude | Kind::Grok | Kind::Gemini => ("allow_command_agents",
-            "Command-line AIs are switched off, so this one cannot run. Allowing them lets them run commands on the Hive-Mind computer.",
+            "Command-line AIs are switched off, so this one cannot run. Allowing them lets them run commands on the Hive Mind computer.",
             "Allow command-line AIs"),
         Kind::Api => ("allow_external_api",
             "API providers are switched off, so this one cannot run. Using one can cost money.", "Allow API providers"),
@@ -892,7 +892,7 @@ impl App {
             Kind::Ollama | Kind::Custom => None,
             Kind::Api => (autonomy["allow_external_api"] != true).then_some("Allow requests to this API (it may cost money)"),
             _ => (autonomy["allow_command_agents"] != true)
-                .then_some("Let command-line AIs run commands on the Hive-Mind computer"),
+                .then_some("Let command-line AIs run commands on the Hive Mind computer"),
         };
         if let Some(text) = consent {
             ui.add_space(6.0);

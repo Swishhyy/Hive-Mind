@@ -24,7 +24,7 @@ impl Client {
     pub async fn request(&self,method:reqwest::Method,path:&str,body:Option<Value>)->Result<Value>{
         let mut request=self.http.request(method,format!("{}{}",self.endpoint,path)).bearer_auth(&self.token);
         if let Some(body)=body{request=request.json(&body);}
-        let response=request.send().await.context("Cannot connect to Hive-Mind API")?;
+        let response=request.send().await.context("Cannot connect to Hive Mind API")?;
         let status=response.status();
         let value:Value=response.json().await.context("Invalid server response")?;
         if !status.is_success(){

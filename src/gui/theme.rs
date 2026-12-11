@@ -195,14 +195,19 @@ pub fn field(ui: &mut egui::Ui, label: &str) {
     ui.label(egui::RichText::new(label).strong());
 }
 
-/// The built-in fonts have no hexagon, so the mark is painted.
+/// The app icon's honeycomb, painted so it stays sharp at any size. The shape matches
+/// `honeycomb_icon`, which draws the window and tray icon.
 pub fn logo(ui: &mut egui::Ui, size: f32) {
     let (rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
-    let points = (0..6).map(|corner| {
-        let angle = (60.0 * corner as f32 - 90.0).to_radians();
-        rect.center() + vec2(angle.cos(), angle.sin()) * size * 0.45
-    }).collect();
-    ui.painter().add(egui::Shape::closed_line(points, Stroke::new((size / 11.0).max(1.8_f32), HONEY)));
+    let unit = size / 64.0;
+    ui.painter().rect_filled(rect, CornerRadius::same((12.0 * unit).round() as u8), Color32::from_rgb(24, 22, 20));
+    for (x, y) in [(32.0, 18.0), (19.0, 41.0), (45.0, 41.0)] {
+        let points = (0..6).map(|corner| {
+            let angle = (60.0 * corner as f32 - 90.0).to_radians();
+            rect.left_top() + vec2(x, y) * unit + vec2(angle.cos(), angle.sin()) * 10.75 * unit
+        }).collect();
+        ui.painter().add(egui::Shape::closed_line(points, Stroke::new((3.9 * unit).max(1.6_f32), HONEY)));
+    }
 }
 
 /// A round send button with a painted arrow, for the same reason as the logo.

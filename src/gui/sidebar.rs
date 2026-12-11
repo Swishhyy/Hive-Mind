@@ -79,8 +79,8 @@ impl App {
                 ui.spacing_mut().item_spacing.y = 3.0;
                 ui.horizontal(|ui| {
                     ui.add_space(6.0);
-                    logo(ui, 22.0);
-                    ui.label(egui::RichText::new("Hive-Mind").strong().size(17.0));
+                    logo(ui, 28.0);
+                    ui.label(egui::RichText::new("Hive Mind").strong().size(17.0));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let working = self.turn.as_ref().is_some_and(|turn| turn.view["state"] == "working");
                         if self.pending.is_some() || working { ui.spinner(); }

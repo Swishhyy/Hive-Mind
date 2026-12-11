@@ -11,8 +11,8 @@ use serde_json::{json, Value};
 impl App {
     pub(super) fn connectors_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.heading("AI Connectors");
-        ui.label("Install and sign in as the OS user running Hive-Mind's server. For a remote workspace, do this on the server.");
-        ui.label("The official tools manage their own sign-in. Hive-Mind runs them to send prompts and read replies.");
+        ui.label("Install and sign in as the OS user running Hive Mind's server. For a remote workspace, do this on the server.");
+        ui.label("The official tools manage their own sign-in. Hive Mind runs them to send prompts and read replies.");
 
         let connectors = [
             ("Claude Code", Some(Kind::Claude), "claude auth login", "claude auth status",
@@ -46,7 +46,7 @@ impl App {
                         }
                     });
                 }
-                if ui.button("Set up in Hive-Mind").clicked() {
+                if ui.button("Set up in Hive Mind").clicked() {
                     set_up = Some(kind);
                 }
             });

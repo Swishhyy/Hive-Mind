@@ -169,7 +169,7 @@ impl App {
         let (mut open, mut use_it) = (true, false);
         egui::Window::new("Folder on the server").open(&mut open).collapsible(false).resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO).show(ctx, |ui| {
-                ui.label("Type the full path as it is on the Hive-Mind computer.");
+                ui.label("Type the full path as it is on the Hive Mind computer.");
                 ui.add(egui::TextEdit::singleline(&mut path).desired_width(440.0));
                 use_it = ui.add_enabled(!path.trim().is_empty(), primary("Use this folder")).clicked();
             });
