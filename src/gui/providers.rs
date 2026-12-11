@@ -481,10 +481,13 @@ fn default_endpoint(kind: Kind) -> &'static str {
 /// "5-hour 12% used, resets in 1h 20m". A window that has reset since it was reported says so.
 fn window_text(window: &Value, now: u64) -> (String, f64) {
     let used = window["used_percent"].as_f64().unwrap_or(0.0);
-    let label = match window["window_minutes"].as_u64().unwrap_or(0) {
-        10080 => "Weekly".to_owned(),
-        minutes if minutes % 1440 == 0 => format!("{}-day", minutes / 1440),
-        minutes => format!("{}-hour", minutes / 60),
+    let label = match (window["label"].as_str(), window["window_minutes"].as_u64().unwrap_or(0)) {
+        (Some(label), _) => label.to_owned(),
+        (None, 0) => "Limit".to_owned(),
+        (None, 10080) => "Weekly".to_owned(),
+        (None, 1440) => "Daily".to_owned(),
+        (None, minutes) if minutes % 1440 == 0 => format!("{}-day", minutes / 1440),
+        (None, minutes) => format!("{}-hour", minutes / 60),
     };
     let resets = window["resets_at"].as_u64().unwrap_or(0);
     if resets != 0 && resets <= now {
@@ -571,9 +574,9 @@ impl App {
         self.roles.iter().find(|r| r["id"] == id).and_then(|r| r["title"].as_str()).unwrap_or(id)
     }
 
-    /// The usage line of a card. Codex is asked for it; Claude Code sends it with each reply.
+    /// The usage line of a card. The tools are asked for it; Claude Code sends it with each reply.
     fn usage_line(&self, ui: &mut egui::Ui, name: &str, kind: Kind) {
-        if !matches!(kind, Kind::Codex | Kind::Claude) { return; }
+        if !matches!(kind, Kind::Codex | Kind::Claude | Kind::Grok | Kind::Gemini) { return; }
         let reported = self.usage.get(name);
         let windows = reported.and_then(|value| value.as_array().or_else(|| value["windows"].as_array()));
         let Some(windows) = windows else {
@@ -1182,6 +1185,8 @@ mod tests {
             "Weekly 96% used, resets in 1d 1h");
         assert_eq!(window_text(&json!({"used_percent": 2.0, "window_minutes": 300, "resets_at": 4600}), 1000).0,
             "5-hour 2% used, resets in 1h 0m");
+        assert_eq!(window_text(&json!({"used_percent": 0.0, "window_minutes": 0, "resets_at": 4600,
+            "label": "Free plan limit"}), 1000).0, "Free plan limit 0% used, resets in 1h 0m");
     }
 }
 

@@ -351,6 +351,9 @@ pub struct Window {
     pub window_minutes: u64,
     /// Seconds since 1970.
     pub resets_at: u64,
+    /// What to call it, for a tool that does not say how long the window is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
 }
 
 fn windows(reply: &serde_json::Value) -> Vec<Window> {
@@ -360,6 +363,7 @@ fn windows(reply: &serde_json::Value) -> Vec<Window> {
             used_percent: window["usedPercent"].as_f64()?,
             window_minutes: window["windowDurationMins"].as_u64()?,
             resets_at: window["resetsAt"].as_u64().unwrap_or(0),
+            label: None,
         })
     }).collect()
 }
@@ -388,6 +392,7 @@ pub fn read_claude_stream(output: &str, asked: &str) -> Option<ClaudeReply> {
                         used_percent: window["utilization"].as_f64()? * 100.0,
                         window_minutes: *minutes,
                         resets_at: window["resetsAt"].as_u64().unwrap_or(0),
+                        label: None,
                     })
                 }).collect();
             }
@@ -471,6 +476,140 @@ pub async fn codex_usage(executable: &Executable, cwd: &Path) -> Option<Vec<Wind
         tree.finished();
     }
     found.filter(|windows| !windows.is_empty())
+}
+
+/// Runs a tool's own read-only command and returns what it printed. None if it fails or is
+/// too slow, and then everything it started is ended.
+async fn printed(executable: &Executable, cwd: &Path, args: &[&str]) -> Option<String> {
+    let mut command = executable.command();
+    command.args(args).current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null())
+        .kill_on_drop(true);
+    let child = command.spawn().ok()?;
+    let tree = Tree::watch(&child);
+    let output = tokio::time::timeout(Duration::from_secs(20), child.wait_with_output()).await.ok()?.ok()?;
+    tree.finished();
+    output.status.success().then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Seconds since 1970 for a time such as "2026-12-17T04:07:00Z" or one with "+01:00".
+fn unix_time(text: &str) -> Option<u64> {
+    let number = |from: usize, to: usize| text.get(from..to)?.parse::<i64>().ok();
+    let (year, month, day) = (number(0, 4)?, number(5, 7)?, number(8, 10)?);
+    let (hour, minute, second) = (number(11, 13)?, number(14, 16)?, number(17, 19)?);
+    if !(1..=12).contains(&month) { return None; }
+    // Days since 1970, counting years from March so that leap days come last.
+    let year = if month <= 2 { year - 1 } else { year };
+    let in_era = year.rem_euclid(400);
+    let in_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let days = year.div_euclid(400) * 146_097 + in_era * 365 + in_era / 4 - in_era / 100 + in_year - 719_468;
+    let rest = text.get(19..)?.trim_start_matches(|c: char| c == '.' || c.is_ascii_digit());
+    let offset = match rest.chars().next() {
+        Some('Z') => 0,
+        Some(sign @ ('+' | '-')) => {
+            let part = |from: usize, to: usize| rest.get(from..to)?.parse::<i64>().ok();
+            let seconds = part(1, 3)? * 3600 + part(4, 6)? * 60;
+            if sign == '+' { seconds } else { -seconds }
+        }
+        _ => return None,
+    };
+    u64::try_from(days * 86_400 + hour * 3600 + minute * 60 + second - offset).ok()
+}
+
+/// A time given as text or as seconds since 1970. 0 if it is neither.
+fn time_in(value: &serde_json::Value) -> u64 {
+    value.as_u64().or_else(|| value.as_str().and_then(unix_time)).unwrap_or(0)
+}
+
+/// What `grok usage --json` says about the plan. It names no window for the free plan, so that
+/// one is called the plan limit instead of guessing.
+fn grok_windows(output: &str) -> Option<Vec<Window>> {
+    let reply: serde_json::Value = serde_json::from_str(output.trim()).ok()?;
+    let period = reply["period"].as_str().or_else(|| reply["period"]["type"].as_str()).unwrap_or_default()
+        .to_ascii_lowercase();
+    let window_minutes = if period.contains("week") { 10080 }
+        else if period.contains("dai") || period.contains("day") { 1440 }
+        else { 0 };
+    let label = (window_minutes == 0).then(|| match reply["plan"].as_str() {
+        Some(plan) if !plan.is_empty() && plan.len() <= 30 => format!("{plan} plan limit"),
+        _ => "Plan limit".to_owned(),
+    });
+    Some(vec![Window {
+        used_percent: reply["usedPercent"].as_f64()?,
+        window_minutes,
+        resets_at: time_in(&reply["resetsAt"]),
+        label,
+    }])
+}
+
+/// Asks Grok Build for the plan's usage. Nothing is sent to a model.
+pub async fn grok_usage(executable: &Executable, cwd: &Path) -> Option<Vec<Window>> {
+    grok_windows(&printed(executable, cwd, &["usage", "--json"]).await?)
+}
+
+/// Every limit in Antigravity's answer, with the name of the group it sits in. Only a field
+/// that says it is what remains, or what is used, is read as such.
+fn limits(value: &serde_json::Value, group: &str, found: &mut Vec<(String, Window)>) {
+    match value {
+        serde_json::Value::Array(items) => for item in items { limits(item, group, found) },
+        serde_json::Value::Object(map) => {
+            let text = |keys: &[&str]| keys.iter().find_map(|key| map.get(*key)?.as_str());
+            let number = |keys: &[&str]| keys.iter().find_map(|key| map.get(*key)?.as_f64());
+            let used = number(&["remaining_fraction", "remainingFraction"]).map(|left| (1.0 - left) * 100.0)
+                .or_else(|| number(&["used_fraction", "usedFraction"]).map(|used| used * 100.0));
+            let name = text(&["display_name", "displayName", "label", "name"]);
+            if let Some(used) = used {
+                let said = ["window", "kind", "label", "display_name", "displayName", "name", "id"].iter()
+                    .filter_map(|key| map.get(*key)?.as_str()).collect::<Vec<_>>().join(" ").to_ascii_lowercase();
+                let window_minutes = if said.contains("week") { 10080 }
+                    else if ["5-hour", "5 hour", "five hour", "five-hour", "five_hour", "5h"].iter().any(|word| said.contains(word)) { 300 }
+                    else if said.contains("daily") { 1440 }
+                    else { 0 };
+                let reset = ["reset_time", "resetTime", "resets_at", "resetsAt", "resetAt"].iter()
+                    .find_map(|key| map.get(*key)).map_or(0, time_in);
+                found.push((group.to_owned(), Window {
+                    used_percent: used.clamp(0.0, 100.0),
+                    window_minutes,
+                    resets_at: reset,
+                    label: (window_minutes == 0).then(|| name.unwrap_or("Limit").chars().take(40).collect()),
+                }));
+                return;
+            }
+            let group = name.unwrap_or(group);
+            for inner in map.values() { limits(inner, group, found) }
+        }
+        _ => {}
+    }
+}
+
+/// The limits that apply to the model an AI uses. Antigravity keeps one set for Gemini models
+/// and another for the Claude and GPT models it also offers.
+fn antigravity_windows(output: &str, model: &str) -> Option<Vec<Window>> {
+    let reply: serde_json::Value = serde_json::from_str(output.trim()).ok()?;
+    let mut found = Vec::new();
+    limits(&reply, "", &mut found);
+    let model = model.to_ascii_lowercase();
+    let wanted = if model.contains("claude") || model.contains("gpt") { "claude" } else { "gemini" };
+    if found.iter().any(|(group, _)| group.to_ascii_lowercase().contains(wanted)) {
+        found.retain(|(group, _)| group.to_ascii_lowercase().contains(wanted));
+    }
+    let mut windows: Vec<Window> = found.into_iter().map(|(_, window)| window).collect();
+    windows.sort_by_key(|window| window.window_minutes);
+    (!windows.is_empty()).then_some(windows)
+}
+
+/// Whether `agy --version` names a release that has the `usage` command. An older one may read
+/// the word as a prompt and spend the plan answering it.
+fn has_usage_command(version: &str) -> bool {
+    let Some(found) = version.split_whitespace().find(|word| word.split('.').count() >= 3) else { return false };
+    let parts: Vec<u32> = found.trim_start_matches('v').split('.').take(3)
+        .filter_map(|part| part.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()).collect();
+    parts.len() == 3 && parts >= vec![1, 5, 22]
+}
+
+/// Asks Antigravity for the Google plan's usage. Nothing is sent to a model.
+pub async fn antigravity_usage(executable: &Executable, cwd: &Path, model: &str) -> Option<Vec<Window>> {
+    if !has_usage_command(&printed(executable, cwd, &["--version"]).await?) { return None; }
+    antigravity_windows(&printed(executable, cwd, &["usage", "--json"]).await?, model)
 }
 
 /// The models Codex offers this sign-in, as (name to pass, name to show), from its own
@@ -873,8 +1012,8 @@ mod tests {
             r#"{"type":"result","is_error":false,"result":"OK","modelUsage":{"claude-haiku-5-5":{"outputTokens":99},"claude-sonnet-5-5":{"outputTokens":1}}}"#);
         let reply = read_claude_stream(stream, "sonnet").unwrap();
         assert_eq!((reply.text.as_str(), reply.failed, reply.model.as_deref()), ("OK", false, Some("claude-sonnet-5-5")));
-        assert_eq!(reply.windows, vec![Window { used_percent: 20.0, window_minutes: 300, resets_at: 10 },
-            Window { used_percent: 73.0, window_minutes: 10080, resets_at: 20 }]);
+        assert_eq!(reply.windows, vec![Window { used_percent: 20.0, window_minutes: 300, resets_at: 10, label: None },
+            Window { used_percent: 73.0, window_minutes: 10080, resets_at: 20, label: None }]);
         assert_eq!(read_claude_stream("just text\n{\"tasks\":[]}", ""), None);
     }
 
@@ -894,7 +1033,40 @@ mod tests {
         let reply = serde_json::json!({"id": 2, "result": {"accountId": "x", "rateLimits": {"planType": "p",
             "primary": {"usedPercent": 2, "windowDurationMins": 300, "resetsAt": 10},
             "secondary": null}}});
-        assert_eq!(windows(&reply), vec![Window { used_percent: 2.0, window_minutes: 300, resets_at: 10 }]);
+        assert_eq!(windows(&reply), vec![Window { used_percent: 2.0, window_minutes: 300, resets_at: 10, label: None }]);
+    }
+
+    #[test]
+    fn grok_reports_its_plan_limit_without_a_guessed_window() {
+        let free = r#"{"status":"ok","plan":"Free","period":null,"usedPercent":0.0,"resetsAt":"2026-12-17T04:07:00Z"}"#;
+        assert_eq!(grok_windows(free), Some(vec![Window { used_percent: 0.0, window_minutes: 0,
+            resets_at: 1_797_480_420, label: Some("Free plan limit".into()) }]));
+        let weekly = r#"{"plan":"SuperGrok","period":"WEEKLY","usedPercent":40,"resetsAt":"2026-12-17T05:07:00+01:00"}"#;
+        assert_eq!(grok_windows(weekly), Some(vec![Window { used_percent: 40.0, window_minutes: 10080,
+            resets_at: 1_797_480_420, label: None }]));
+        assert_eq!(grok_windows(r#"{"status":"error"}"#), None);
+        assert_eq!(grok_windows("Plan usage cannot be shown here yet."), None);
+        assert_eq!(unix_time("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(unix_time("2024-02-29T12:00:00.250Z"), Some(1_709_208_000));
+    }
+
+    #[test]
+    fn antigravity_limits_follow_the_model_and_unknown_answers_show_nothing() {
+        // A guess at the shape: no sample of the real answer is published.
+        let reply = r#"{"command":{"data":{"groups":[
+            {"name":"Gemini models","buckets":[
+                {"label":"Weekly limit","remaining_fraction":0.75,"reset_time":"2026-12-17T04:07:00Z"},
+                {"label":"Five hour limit","remaining_fraction":1.0}]},
+            {"name":"Claude and GPT models","buckets":[{"label":"Weekly limit","remaining_fraction":0.5}]}]}}}"#;
+        let gemini = antigravity_windows(reply, "").unwrap();
+        assert_eq!(gemini.iter().map(|w| (w.window_minutes, w.used_percent)).collect::<Vec<_>>(),
+            vec![(300, 0.0), (10080, 25.0)]);
+        assert_eq!(antigravity_windows(reply, "claude-sonnet").unwrap().len(), 1);
+        assert_eq!(antigravity_windows(r#"{"quota":12}"#, ""), None);
+        assert!(has_usage_command("1.5.28\n"));
+        assert!(has_usage_command("agy version 1.6.0 (abc)"));
+        assert!(!has_usage_command("1.5.21"));
+        assert!(!has_usage_command("unknown"));
     }
 
     #[test]

@@ -457,30 +457,39 @@ async fn detect(State(a):State<App>,h:HeaderMap,Path(id):Path<String>)->Reply{
         .filter(|name|std::env::var_os(name).is_some_and(|value|!value.is_empty())).collect()}else{Vec::new()};
     Ok(Json(json!({"tools":tools,"ollama_models":models,"codex_models":codex,"keys":keys})))
 }
-/// Usage of the accounts behind the AIs. Codex is asked now; Claude Code reports its own with
-/// each reply, so the latest is shown. Grok does not report it.
+/// Usage of the accounts behind the AIs. Codex, Grok and Antigravity are asked now; Claude Code
+/// reports its own with each reply, so the latest is shown.
 async fn usage(State(a):State<App>,h:HeaderMap,Path(id):Path<String>)->Reply{
     let p=operator(&a,&h,&id).await?;
     let c=config(&p).map_err(task_error)?;
-    let mut accounts:BTreeMap<Option<String>,Value>=BTreeMap::new();
+    let mut asked:BTreeMap<(String,Option<String>,String),Value>=BTreeMap::new();
     let mut used=serde_json::Map::new();
     let claude=cli::claude_usage(&p.root);
     for (name,agent) in &c.agents{
-        let Provider::Command{program,args,account,..}=&agent.provider else{continue;};
-        if cli::Connector::identify(program,args)==Some(cli::Connector::Claude){
+        let Provider::Command{program,args,account,model,..}=&agent.provider else{continue;};
+        let Some(connector)=cli::Connector::identify(program,args) else{continue;};
+        if connector==cli::Connector::Claude{
             if let Some(seen)=claude.get(account.as_deref().unwrap_or_default()){used.insert(name.clone(),seen.clone());}
             continue;
         }
-        if cli::Connector::identify(program,args)!=Some(cli::Connector::Codex)||c.autonomy.provider(&agent.provider).is_err(){continue;}
-        if !accounts.contains_key(account){
+        if c.autonomy.provider(&agent.provider).is_err(){continue;}
+        // Antigravity's limits depend on which family of model is used.
+        let model=if connector==cli::Connector::Antigravity{model.clone().unwrap_or_default()}else{String::new()};
+        let key=(connector.name().to_owned(),account.clone(),model.clone());
+        if !asked.contains_key(&key){
             let mut windows=None;
             if let Ok(mut executable)=cli::resolve(program,args,&p.root){
-                let ready=account.as_deref().is_none_or(|account|executable.use_account(Some(cli::Connector::Codex),account).is_ok());
-                if ready{windows=cli::codex_usage(&executable,&p.root).await;}
+                let ready=account.as_deref().is_none_or(|account|executable.use_account(Some(connector),account).is_ok());
+                if ready{windows=match connector{
+                    cli::Connector::Codex=>cli::codex_usage(&executable,&p.root).await,
+                    cli::Connector::Grok=>cli::grok_usage(&executable,&p.root).await,
+                    cli::Connector::Antigravity=>cli::antigravity_usage(&executable,&p.root,&model).await,
+                    cli::Connector::Claude=>None,
+                };}
             }
-            accounts.insert(account.clone(),json!(windows));
+            asked.insert(key.clone(),json!(windows));
         }
-        used.insert(name.clone(),accounts[account].clone());
+        used.insert(name.clone(),asked[&key].clone());
     }
     Ok(Json(json!({"usage":used})))
 }
