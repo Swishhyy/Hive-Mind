@@ -335,7 +335,10 @@ async fn command(program: &str, args: &[String], account: Option<&str>, prompt: 
         }
         bail!("{name} exited with {}: {}", output.status, last_chars(detail.trim(), 2000));
     }
-    written?;
+    // A tool may answer and exit without reading all it was sent, which on Linux breaks the pipe.
+    if let Err(error) = written {
+        if error.kind() != std::io::ErrorKind::BrokenPipe || output.stdout.is_empty() { return Err(error.into()); }
+    }
     Ok(String::from_utf8(output.stdout)?)
 }
 
@@ -368,6 +371,16 @@ pub async fn models(provider:&Provider)->Result<Vec<String>>{
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn an_answer_is_kept_when_the_tool_never_reads_the_whole_prompt() {
+        let (program, args): (&str, &[&str]) = if cfg!(windows) { ("cmd", &["/c", "echo answer"]) } else { ("sh", &["-c", "echo answer"]) };
+        let provider = Provider::Command { program: program.into(), args: args.iter().map(|arg| arg.to_string()).collect(),
+            account: None, model: None, effort: None };
+        // Far more than a pipe holds, so the write is still going when the tool is gone.
+        let answer = invoke(&provider, &"x".repeat(1 << 20), &std::env::temp_dir(), 60).await.unwrap();
+        assert_eq!(answer.trim(), "answer");
+    }
 
     #[tokio::test]
     async fn an_answer_is_kept_when_something_else_holds_the_output_open() {
