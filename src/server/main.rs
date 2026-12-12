@@ -906,6 +906,20 @@ mod tests {
         fs::remove_dir_all(root).ok();
     }
     #[test]
+    fn only_the_operators_runs_open_the_chosen_folder(){
+        let root=std::env::temp_dir().join(format!("hive-runs-{}",uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let mut raw:Value=serde_json::from_str(include_str!("../../examples/hive.json")).unwrap();
+        raw["work_folder"]=json!({"path":"C:/mine","edits":true});
+        fs::write(root.join("hive.json"),raw.to_string()).unwrap();
+        let project=Project{root:root.clone(),gate:Arc::new(Mutex::new(()))};
+        let mut user=app().users[0].clone();
+        assert!(run_config(&user,&project).unwrap().work_folder.is_none());
+        user.admin=true;
+        assert!(run_config(&user,&project).unwrap().work_folder.is_some());
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
     fn viewer_is_project_scoped(){
         let a=app();let mut h=HeaderMap::new();h.insert("authorization","Bearer test-token".parse().unwrap());
         assert!(access(&a,&h,"alpha",false,false).is_ok());

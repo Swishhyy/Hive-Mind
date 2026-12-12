@@ -343,10 +343,14 @@ impl App {
         // shortcut: one queued message per window, words only; a list would be the upgrade.
         if here && enter && !self.input.trim().is_empty() {
             let chat = self.current();
-            let text = std::mem::take(&mut self.input);
-            match self.queued.as_mut().filter(|(at, _)| *at == chat) {
-                Some((_, queued)) => { queued.push('\n'); queued.push_str(&text); }
-                None => self.queued = Some((chat, text)),
+            match &mut self.queued {
+                Some((at, queued)) if *at == chat => {
+                    queued.push('\n');
+                    queued.push_str(&std::mem::take(&mut self.input));
+                }
+                // Another chat's words are waiting, so these stay in the box.
+                Some(_) => {}
+                None => self.queued = Some((chat, std::mem::take(&mut self.input))),
             }
         }
         let elsewhere = self.turn.is_some() && !here;
@@ -424,7 +428,13 @@ impl App {
 
     fn queued_line(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let chat = self.current();
-        let Some((_, text)) = self.queued.clone().filter(|(at, _)| *at == chat) else { return };
+        let Some((at, text)) = self.queued.clone() else { return };
+        if at != chat {
+            if self.turn.as_ref().is_some_and(|turn| turn.chat == chat) {
+                ui.label(egui::RichText::new("A follow-up is already waiting in another chat, so none can be queued here yet.").small().color(MUTED));
+            }
+            return;
+        }
         let (mut edit, mut send) = (false, false);
         ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new(format!("Queued: {}", hive_mind::memory::truncate(&text, 120))).small().color(MUTED));
@@ -1245,6 +1255,15 @@ mod tests {
         screen.key(egui::Key::Enter, egui::Modifiers::NONE);
         assert_eq!(screen.app.queued.as_ref().map(|(_, text)| text.as_str()), Some("then the tests"));
         assert_eq!((screen.app.input.as_str(), screen.app.history.len()), ("", 1));
+        // A message queued for one chat is not replaced from another.
+        let here = screen.app.queued.clone();
+        screen.app.queued = Some((("claude".into(), None), "for the other chat".into()));
+        screen.typed("mine");
+        screen.key(egui::Key::Enter, egui::Modifiers::NONE);
+        assert_eq!(screen.app.input, "mine");
+        assert_eq!(screen.app.queued.as_ref().map(|(_, text)| text.as_str()), Some("for the other chat"));
+        screen.app.queued = here;
+        screen.app.input.clear();
         for _ in 0..200 {
             std::thread::sleep(Duration::from_millis(100));
             screen.app.poll(&screen.ctx);
