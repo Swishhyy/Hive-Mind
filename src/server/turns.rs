@@ -190,9 +190,19 @@ async fn commit(path: &FsPath, mine: &std::collections::BTreeSet<String>, files:
         if !lines.is_empty() { text = format!("{text}\n\n{}", lines.join("\n")); }
     }
     match hive_mind::git::commit(path, &ours, &text).await {
-        Ok(hash) => format!("Committed {hash} ({} file{}). Not pushed.{note}", ours.len(), if ours.len() == 1 { "" } else { "s" }),
+        // Named, so anything you edited while the AI was working is easy to spot.
+        // shortcut: an edit of yours made during the reply is committed too; per-file
+        // tracking of the AI's writes would tell them apart.
+        Ok(hash) => format!("Committed {hash}: {}. Not pushed.{note}", named(&ours)),
         Err(error) => format!("Not committed: {error:#}"),
     }
+}
+
+fn named(files: &[String]) -> String {
+    const SHOWN: usize = 12;
+    let mut text = files.iter().take(SHOWN).cloned().collect::<Vec<_>>().join(", ");
+    if files.len() > SHOWN { text.push_str(&format!(" and {} more", files.len() - SHOWN)); }
+    text
 }
 
 fn change(turns: &Turns, id: &str, update: impl FnOnce(&mut Turn)) {
@@ -656,6 +666,13 @@ mod tests {
         assert_eq!(view.snapshot().elapsed, vec![9]);
         assert_eq!(view.routes.len(), 4);
         assert_eq!(view.routes.last().unwrap(), "B → Lead · done");
+    }
+
+    #[test]
+    fn a_commit_names_its_files() {
+        let files: Vec<String> = (1..=14).map(|n| format!("f{n}")).collect();
+        assert_eq!(named(&files[..2]), "f1, f2");
+        assert!(named(&files).ends_with("f12 and 2 more"));
     }
 
     #[test]

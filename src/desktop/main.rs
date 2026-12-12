@@ -792,7 +792,7 @@ impl App {
         }
     }
 
-    #[cfg(windows)]
+    /// Whether no server holds this folder.
     fn local_server_is_idle(&self) -> bool {
         let path = self.root.join(".hive/server.lock");
         match std::fs::OpenOptions::new().read(true).write(true).open(path) {
@@ -879,6 +879,10 @@ impl App {
     fn host(&self, bind: &str) -> Result<()> {
         if self.token.len() < 24 { bail!("Use a token with at least 24 characters"); }
         let bind: std::net::SocketAddr = bind.trim().parse().context("Enter an IP address and port")?;
+        if !self.local_server_is_idle() {
+            bail!("A Hive Mind server already runs for this folder, usually the one this window started, \
+                so a second one cannot. Close Hive Mind, then run hive-mind-gui --server from a terminal.");
+        }
         std::fs::create_dir_all(self.root.join(".hive"))?;
         let log = std::fs::OpenOptions::new().create(true).append(true).open(self.root.join(".hive/server.log"))?;
         std::process::Command::new(std::env::current_exe()?)

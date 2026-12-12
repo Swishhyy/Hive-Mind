@@ -198,12 +198,16 @@ impl App {
             field(ui, "Name used after the /");
             ui.add(egui::TextEdit::singleline(&mut form.id).desired_width(360.0));
         }
+        let replaces = form.new && replaces_own(&self.skills, form.id.trim());
+        if replaces {
+            ui.colored_label(HONEY, format!("You already have a skill called /{}. Saving replaces it.", form.id.trim()));
+        }
         field(ui, "SKILL.md");
         ui.add(egui::TextEdit::multiline(&mut form.body).code_editor().desired_width(f32::INFINITY).desired_rows(16));
         let (mut save, mut cancel) = (false, false);
         ui.horizontal(|ui| {
             let ready = hive_mind::library::valid_id(form.id.trim()) && !form.body.trim().is_empty();
-            save = ui.add_enabled(ready, primary("Save to project")).clicked();
+            save = ui.add_enabled(ready, primary(if replaces { "Replace it" } else { "Save to project" })).clicked();
             cancel = ui.button("Back").clicked();
         });
         if save {
@@ -216,9 +220,21 @@ impl App {
     }
 }
 
+/// Starters may be overridden on purpose; your own skill should not be lost by accident.
+fn replaces_own(skills: &[Value], name: &str) -> bool {
+    skills.iter().any(|item| item["built_in"].as_bool() != Some(true)
+        && item["id"].as_str().is_some_and(|id| id.eq_ignore_ascii_case(name)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saving_over_your_own_skill_is_noticed() {
+        let skills = [json!({"id": "review", "built_in": true}), json!({"id": "deploy"})];
+        assert!(replaces_own(&skills, "Deploy") && !replaces_own(&skills, "review") && !replaces_own(&skills, "new"));
+    }
 
     #[test]
     fn titles_become_safe_file_names() {
