@@ -20,6 +20,8 @@ pub(super) struct Import {
     items: Vec<String>,
     notes: Vec<String>,
     notice: String,
+    /// Where the previewed entries came from: source, revision and license.
+    from: [String; 3],
 }
 
 /// What a source offered, and what was left out of it and why.
@@ -27,6 +29,20 @@ pub(super) struct Import {
 struct Found {
     items: Vec<Value>,
     notes: Vec<String>,
+    source: String,
+    revision: String,
+    license: String,
+}
+
+fn is_license(path: &Path) -> bool {
+    path.file_stem().and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("license") || name.eq_ignore_ascii_case("copying"))
+}
+
+/// A license file's heading says which license it is.
+fn first_line(text: &str) -> String {
+    text.lines().map(|line| line.trim_matches(['#', ' ', '\t'])).find(|line| !line.is_empty())
+        .unwrap_or_default().chars().take(80).collect()
 }
 
 const FILE_MAX: u64 = 1_000_000;
@@ -179,10 +195,18 @@ fn folder(path: &Path, found: &mut Found) -> Result<()> {
 }
 
 fn scan(path: &Path) -> Result<Found> {
-    if path.is_file() && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip")) { return archive::local(path); }
-    let mut found = Found::default();
+    // Only the name is kept: the rest of the path belongs to this computer.
+    let source = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+    if path.is_file() && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip")) {
+        return archive::local(path).map(|found| Found { source, ..found });
+    }
+    let mut found = Found { source, ..Default::default() };
     if path.is_file() { parse(path, &read(path, FILE_MAX)?, &mut found)?; }
-    else { folder(path, &mut found)?; }
+    else {
+        folder(path, &mut found)?;
+        found.license = ["LICENSE", "LICENSE.md", "LICENSE.txt", "COPYING"].iter()
+            .find_map(|name| read(&path.join(name), FILE_MAX).ok()).map(|text| first_line(&text)).unwrap_or_default();
+    }
     Ok(found)
 }
 
@@ -236,6 +260,45 @@ fn key(item: &Value) -> String {
     }
 }
 
+/// The text the server would keep for this entry, to compare with what is installed.
+fn installable(item: &Value) -> String {
+    if item["kind"] == "skill" { return item["body"].as_str().unwrap_or_default().to_owned(); }
+    let url = item["url"].as_str();
+    serde_json::to_string_pretty(&json!({"program": item["command"].as_str().unwrap_or_default(),
+        "args": item.get("args").cloned().unwrap_or_else(|| json!([])), "url": url,
+        "sse": item["sse"] == true && url.is_some()})).unwrap_or_default()
+}
+
+/// What an update would change: '-' goes, '+' arrives and ' ' stays.
+fn diff<'a>(old: &'a str, new: &'a str) -> Vec<(char, &'a str)> {
+    let (old, new): (Vec<&str>, Vec<&str>) = (old.lines().collect(), new.lines().collect());
+    let same_start = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
+    let same_end = old[same_start..].iter().rev().zip(new[same_start..].iter().rev()).take_while(|(a, b)| a == b).count();
+    let (a, b) = (&old[same_start..old.len() - same_end], &new[same_start..new.len() - same_end]);
+    let mut lines: Vec<(char, &str)> = old[..same_start].iter().rev().take(2).rev().map(|line| (' ', *line)).collect();
+    if a.len().saturating_mul(b.len()) > 4_000_000 {
+        lines.extend(a.iter().map(|line| ('-', *line)).chain(b.iter().map(|line| ('+', *line))));
+    } else {
+        // Longest common run of lines, filled from the end so it can be walked from the start.
+        let mut kept = vec![0u32; (a.len() + 1) * (b.len() + 1)];
+        let at = |i: usize, j: usize| i * (b.len() + 1) + j;
+        for i in (0..a.len()).rev() {
+            for j in (0..b.len()).rev() {
+                kept[at(i, j)] = if a[i] == b[j] { kept[at(i + 1, j + 1)] + 1 }
+                    else { kept[at(i + 1, j)].max(kept[at(i, j + 1)]) };
+            }
+        }
+        let (mut i, mut j) = (0, 0);
+        while i < a.len() || j < b.len() {
+            if i < a.len() && j < b.len() && a[i] == b[j] { lines.push((' ', a[i])); i += 1; j += 1; }
+            else if i < a.len() && (j == b.len() || kept[at(i + 1, j)] >= kept[at(i, j + 1)]) { lines.push(('-', a[i])); i += 1; }
+            else { lines.push(('+', b[j])); j += 1; }
+        }
+    }
+    lines.extend(old[old.len() - same_end..].iter().take(2).map(|line| (' ', *line)));
+    lines
+}
+
 /// Why the server would refuse this entry, checked against the text as edited.
 fn problem(item: &Value, taken: &HashSet<String>) -> Option<&'static str> {
     if !hive_mind::team::library::valid_id(item["name"].as_str().unwrap_or("")) {
@@ -251,6 +314,7 @@ impl Import {
         self.notice = match result {
             Ok(found) => {
                 let total = found.items.len();
+                self.from = [found.source, found.revision, found.license];
                 self.items = found.items.iter().take(SHOWN).map(|item| serde_json::to_string_pretty(item).unwrap()).collect();
                 self.notes = found.notes;
                 match total {
@@ -271,7 +335,11 @@ impl Import {
         let json = &text[text.find('{').unwrap_or(0)..];
         let result = serde_json::Deserializer::from_str(json).into_iter::<Value>().next()
             .and_then(Result::ok).context("Paste the JSON handoff from your AI")
-            .map(|value| { let mut found = Found::default(); portable(&value, false, &mut found); found });
+            .map(|value| {
+                let mut found = Found { source: "pasted handoff".into(), ..Default::default() };
+                portable(&value, false, &mut found);
+                found
+            });
         if result.as_ref().is_ok_and(|found| !found.items.is_empty()) { self.draft.clear(); }
         self.preview(result);
     }
@@ -297,12 +365,68 @@ impl App {
             let skills: Vec<_> = self.skills.iter().filter(|s| s["built_in"] != true)
                 .filter_map(|s| s["id"].as_str()).collect();
             ui.label(if skills.is_empty() { "No custom skills yet".into() } else { skills.join(" · ") });
+            self.imported(ui, ctx);
             if ui.button("Manage skills").clicked() { self.open_page(ctx, Page::Skills); }
             if let Some(servers) = self.config.as_ref().and_then(|v| v["mcp_servers"].as_object()) {
                 for name in servers.keys() { ui.label(format!("MCP · {name}")); }
             }
             if ui.button("Manage MCP connections").clicked() { self.open_page(ctx, Page::Tools); }
         });
+    }
+
+    /// What was imported, where from, and what can be done with it.
+    fn imported(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        if self.plugins.is_empty() { return; }
+        let agents: Vec<String> = self.agents().into_iter().map(|(id, _)| id).collect();
+        let ready = !self.replying();
+        let mut wanted = None;
+        for plugin in &self.plugins {
+            let key = plugin["key"].as_str().unwrap_or_default();
+            let Some((kind, name)) = key.split_once('/') else { continue };
+            let off = plugin["off"] == true;
+            let off_for: Vec<&str> = plugin["off_for"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+            let switch = |off: bool, off_for: &[&str]| json!({"action":"switch","key":key,"off":off,"off_for":off_for});
+            ui.separator();
+            ui.strong(format!("{} · {name}", if kind == "mcp" { "MCP" } else { "Skill" }));
+            let text = |field: &str, none: &'static str| plugin[field].as_str().filter(|v| !v.is_empty()).unwrap_or(none);
+            ui.label(egui::RichText::new(format!("From {} · {} · {}", text("source", "an unnamed source"),
+                text("revision", "?").chars().take(12).collect::<String>(), text("license", "license not stated")))
+                .color(MUTED).small());
+            match plugin["status"].as_str() {
+                Some("edited") => { ui.colored_label(HONEY, "Changed since it was installed"); }
+                Some("missing") => { ui.colored_label(HONEY, "No longer there"); }
+                _ => {}
+            }
+            ui.add_enabled_ui(ready, |ui| ui.horizontal_wrapped(|ui| {
+                if kind == "skill" {
+                    let mut on = !off;
+                    if ui.checkbox(&mut on, "On").changed() { wanted = Some(switch(!on, &off_for)); }
+                    ui.menu_button("AIs that may use it", |ui| {
+                        for agent in &agents {
+                            let mut may = !off_for.contains(&agent.as_str());
+                            if ui.checkbox(&mut may, agent).changed() {
+                                let mut list: Vec<&str> = off_for.iter().copied().filter(|other| other != agent).collect();
+                                if !may { list.push(agent); }
+                                wanted = Some(switch(off, &list));
+                            }
+                        }
+                    });
+                }
+                if plugin["previous"] == true && plugin["status"] == "ok" && ui.button("Roll back").clicked() {
+                    wanted = Some(json!({"action":"rollback","key":key}));
+                }
+                ui.menu_button("Remove", |ui| {
+                    if ui.button(format!("Remove {name}")).on_hover_text("A copy you changed is kept").clicked() {
+                        wanted = Some(json!({"action":"remove","key":key}));
+                        ui.close_menu();
+                    }
+                });
+            }));
+        }
+        if !self.notice.is_empty() { ui.label(egui::RichText::new(&self.notice).color(GOOD)); }
+        if let Some(change) = wanted {
+            self.start(ctx, "plugin_changed", Method::POST, self.path("plugins"), Some(change));
+        }
     }
 
     pub(super) fn import_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -312,6 +436,7 @@ impl App {
             .chain(self.config.iter().filter_map(|c| c["mcp_servers"].as_object()).flat_map(|servers| servers.keys())
                 .map(|name| key(&json!({"kind":"mcp","name":name}))))
             .collect();
+        let plugins = &self.plugins;
         let form = &mut self.importer;
         let mut selected = None;
         if let Some(rx) = &form.pending {
@@ -338,7 +463,8 @@ impl App {
                         let hover = paths.iter().map(|path| path.display().to_string()).collect::<Vec<_>>().join("\n");
                         if ui.small_button(format!("Scan {name}")).on_hover_text(hover).clicked() {
                             form.pending = None;
-                            form.preview(profile(home, places));
+                            let source = format!("{name} settings");
+                            form.preview(profile(home, places).map(|found| Found { source, ..found }));
                         }
                     }
                 });
@@ -352,9 +478,10 @@ impl App {
                     form.items.clear();
                     form.notes.clear();
                     form.notice = "Reading public repository…".into();
-                    let url = form.repo.clone();
+                    let url = form.repo.trim().trim_end_matches('/').trim_end_matches(".git").to_owned();
                     Self::runtime().spawn(async move {
-                        let result = archive::download(url).await.and_then(archive::unpack);
+                        let result = archive::download(url.clone()).await.and_then(archive::unpack)
+                            .map(|found| Found { source: url, ..found });
                         let _ = tx.send(result);
                     });
                 }
@@ -394,7 +521,19 @@ impl App {
                 let item = serde_json::from_str::<Value>(raw).unwrap_or_default();
                 let mut label = format!("{} · {}", item["kind"].as_str().unwrap_or("Edit"), item["name"].as_str().unwrap_or("Invalid JSON"));
                 if item["sse"] == true { label.push_str(" · SSE"); }
-                let problem = item.is_object().then(|| problem(&item, &taken)).flatten();
+                let mut problem = item.is_object().then(|| problem(&item, &taken)).flatten();
+                // The same source offering something it installed before is an update.
+                let installed = plugins.iter().find(|plugin| plugin["source"] == form.from[0].as_str()
+                    && plugin["key"].as_str().is_some_and(|other| other.eq_ignore_ascii_case(&key(&item))));
+                let mut update = None;
+                if let Some(plugin) = installed {
+                    let old = plugin["current"].as_str().unwrap_or_default();
+                    problem = match plugin["status"].as_str() {
+                        Some("ok") if old == installable(&item) => Some("up to date"),
+                        Some("ok") => { update = Some(old.to_owned()); Some("update available") }
+                        _ => Some("you changed it, so it is not updated"),
+                    };
+                }
                 match problem {
                     Some(problem) => label = format!("{label} — {problem}"),
                     None if item.is_object() => { taken.insert(key(&item)); }
@@ -402,8 +541,25 @@ impl App {
                 }
                 egui::CollapsingHeader::new(label).id_salt(("import", index)).show(ui, |ui| {
                     ui.add(egui::TextEdit::multiline(raw).code_editor().desired_width(f32::INFINITY));
-                    let allowed = ready && item.is_object() && problem.is_none();
-                    if ui.add_enabled(allowed, egui::Button::new("Install in Hive-Mind")).clicked() { selected = Some(item); }
+                    if let Some(old) = &update {
+                        ui.strong("What the update changes");
+                        egui::ScrollArea::vertical().id_salt(("diff", index)).max_height(220.0).show(ui, |ui| {
+                            let new = installable(&item);
+                            for (mark, line) in diff(old, &new) {
+                                let color = match mark { '-' => DANGER, '+' => GOOD, _ => MUTED };
+                                ui.label(egui::RichText::new(format!("{mark} {line}")).color(color).monospace().small());
+                            }
+                        });
+                    }
+                    let allowed = ready && item.is_object() && (problem.is_none() || update.is_some());
+                    let action = if update.is_some() { "Update" } else { "Install in Hive-Mind" };
+                    if ui.add_enabled(allowed, egui::Button::new(action)).clicked() {
+                        let [source, revision, license] = form.from.clone();
+                        let mut chosen = item.clone();
+                        (chosen["source"], chosen["revision"], chosen["license"]) = (json!(source), json!(revision), json!(license));
+                        if update.is_some() { chosen["update"] = json!(true); }
+                        selected = Some(chosen);
+                    }
                 });
             }
         });
@@ -421,6 +577,15 @@ mod tests {
         let mut found = Found::default();
         portable(&value, false, &mut found);
         found
+    }
+
+    #[test]
+    fn an_update_shows_what_changes() {
+        assert_eq!(diff("a\nb\nc\nd", "a\nb\nC\nd\ne"),
+            [(' ', "a"), (' ', "b"), ('-', "c"), ('+', "C"), (' ', "d"), ('+', "e")]);
+        assert!(diff("same", "same").iter().all(|(mark, _)| *mark == ' '));
+        let item = json!({"kind":"mcp","name":"docs","command":"docs"});
+        assert!(installable(&item).contains("\"args\": []") && installable(&item).contains("\"url\": null"));
     }
 
     #[test]

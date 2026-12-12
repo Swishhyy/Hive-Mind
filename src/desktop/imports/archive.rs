@@ -50,6 +50,10 @@ pub(super) fn unpack(data: Vec<u8>) -> Result<Found> {
     let mut zip = zip::ZipArchive::new(Cursor::new(data))?;
     if zip.len() > 4096 { bail!("Too many files. Choose a smaller plugin folder."); }
     let mut found = Found::default();
+    // GitHub writes the commit it packed into the archive.
+    if zip.comment().len() == 40 && zip.comment().iter().all(u8::is_ascii_hexdigit) {
+        found.revision = String::from_utf8_lossy(zip.comment()).into_owned();
+    }
     let mut budget = 4_000_000;
     let mut others = Vec::new();
     let mut skills = Vec::new();
@@ -63,6 +67,12 @@ pub(super) fn unpack(data: Vec<u8>) -> Result<Found> {
             continue;
         };
         if !file.is_file() { continue; }
+        // The plugin's own license, at the top or in the repository's folder.
+        if found.license.is_empty() && path.components().count() <= 2 && is_license(&path) {
+            let mut text = String::new();
+            if file.take(4096).read_to_string(&mut text).is_ok() { found.license = first_line(&text); }
+            continue;
+        }
         if !portable_file(&path) { others.push(path); continue; }
         let shown = path.display().to_string();
         if file.size() > 256_000 || path.components().count() > 6 {
@@ -113,11 +123,14 @@ mod tests {
         let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
         for (file, text) in [("repo/skills/hello/SKILL.md", &b"Example"[..]), ("repo/skills/hello/ref.md", b"More"),
             ("repo/skills/binary/SKILL.md", b"\xff\xfe"), ("repo/hooks/start.sh", b"echo"), ("../outside/SKILL.md", b"Example"),
-            ("repo/.codex/config.toml", b"[mcp_servers.build]\ncommand='build'"), ("repo/.cargo/config.toml", b"[build]")] {
+            ("repo/.codex/config.toml", b"[mcp_servers.build]\ncommand='build'"), ("repo/.cargo/config.toml", b"[build]"),
+            ("repo/LICENSE", b"\n  MIT License\n\nCopyright")] {
             writer.start_file(file, zip::write::SimpleFileOptions::default()).unwrap();
             writer.write_all(text).unwrap();
         }
+        writer.set_comment("0123456789012345678901234567890123456789");
         let found = unpack(writer.finish().unwrap().into_inner()).unwrap();
+        assert_eq!((found.license.as_str(), found.revision.len()), ("MIT License", 40));
         let names: Vec<_> = found.items.iter().map(|item| item["name"].as_str().unwrap()).collect();
         assert_eq!(names, ["hello", "build"]);
         let notes = found.notes.join("|");

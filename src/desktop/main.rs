@@ -139,6 +139,8 @@ struct App {
     /// Until the saved folders arrive, saving would replace them with an empty list.
     sections_loaded: bool,
     skills: Vec<Value>,
+    /// Imported skills and MCP servers, as the server recorded them.
+    plugins: Vec<Value>,
     roles: Vec<Value>,
     rules: Vec<Value>,
     detected: Value,
@@ -463,6 +465,7 @@ impl App {
         self.sections_loaded = false;
         self.failed.clear();
         self.skills.clear();
+        self.plugins.clear();
         self.roles.clear();
         self.rules.clear();
         self.detected = Value::Null;
@@ -563,6 +566,7 @@ impl App {
                 self.get(ctx, "rules", "library/rules");
             }
             Page::Plugins => {
+                self.get(ctx, "plugins", "plugins");
                 self.importer.open = true;
                 self.get(ctx, "config", "config");
                 self.get(ctx, "skills", "skills");
@@ -616,7 +620,7 @@ impl App {
                     github.status = report;
                     github.working = false;
                     self.advance(ctx);
-                } else if matches!(self.pending_tag.as_str(), "config" | "detect" | "accounts") {
+                } else if matches!(self.pending_tag.as_str(), "config" | "detect" | "accounts" | "plugins") {
                     if self.pending_tag == "config" { self.notice = report; }
                     if self.pending_tag == "accounts" { self.accounts = serde_json::json!({}); }
                     self.advance(ctx);
@@ -690,6 +694,14 @@ impl App {
             "platform_import" => {
                 self.notice = format!("Installed {} in Hive-Mind.", value["saved"].as_str().unwrap_or("item"));
                 self.mcp_status = Value::Null;
+                self.get(ctx, "skills", "skills");
+                self.get(ctx, "config", "config");
+                self.get(ctx, "plugins", "plugins");
+            }
+            "plugins" => self.plugins = list(&value, "plugins"),
+            "plugin_changed" => {
+                self.notice = value["said"].as_str().unwrap_or_default().to_owned();
+                self.get(ctx, "plugins", "plugins");
                 self.get(ctx, "skills", "skills");
                 self.get(ctx, "config", "config");
             }

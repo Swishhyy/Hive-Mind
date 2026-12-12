@@ -17,7 +17,7 @@ Claude servers added for a single project, skills installed by Claude or Grok pl
 
 1. Click **Copy handoff prompt** and paste it into the earlier conversation on the other platform.
 2. Read the resulting summary and remove sensitive details. Paste the response containing `/hive-import` into Hive-Mind chat and press Send. The desktop opens a preview without asking a model, even if the reply has an introduction or a code fence around it. For plain JSON use the Advanced import box.
-3. Review each item, edit its name or content if needed and choose **Install in Hive-Mind**. Existing skills and servers are protected against replacement.
+3. Review each item, edit its name or content if needed and choose **Install in Hive-Mind**. Existing skills and servers are never replaced by installing.
 4. Use `/project-context` followed by your next request to load the imported summary. This brings over selected context, not the original chat history.
 
 Example handoff
@@ -34,4 +34,15 @@ Example handoff
 
 The preview lists what was left out and why: disabled servers, addresses that may carry credentials, hooks, commands, agents, a skill's supporting files and files that could not be read. Entries whose name is invalid or already in use must be renamed before they can be installed.
 
-Only an administrator can install. The selected item goes to the connected workspace, which may be on a remote server. MCP definitions start unassigned with no tool grants. Connecting a command-based server can run software on the host. Inspect the source and install any required runtime separately. Hive-Mind never modifies a provider installation and does not sync future upstream changes.
+## Manage what you imported
+
+The server records each import in `.hive/plugins.json`: the source (repository address, folder or file name, tool or pasted handoff), the revision (the Git commit for GitHub, otherwise a hash of the content), the first line of the plugin's license file and a hash of what was installed. The **Plugins** page lists them.
+
+- **Update**: preview the same source again. A changed entry shows the lines that differ and an **Update** button. Nothing updates by itself.
+- **Your edits win**: if you changed an imported skill or server, it is not updated or rolled back, and **Remove** only stops tracking it. A server with environment or header values you added is also kept, and is never pointed at a new program or address while it holds them.
+- **Roll back** returns to the version before the last update.
+- **Switch off** a skill for the project or for particular AIs. A team reply reaches every member, so a skill switched off for any of them is refused for that team chat. MCP servers are switched per AI under **Tools & MCP**.
+
+Skills installed before this record existed, or written by hand, are not listed. Supporting reference files and assets are still not imported.
+
+Only an administrator can install or manage. The selected item goes to the connected workspace, which may be on a remote server. MCP definitions start unassigned with no tool grants. Connecting a command-based server can run software on the host. Inspect the source and install any required runtime separately. Hive-Mind never modifies a provider installation and does not check sources for updates on its own.

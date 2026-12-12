@@ -244,6 +244,15 @@ fn launch(app: &App, user: &Identity, project: &Project, id: String, mut request
     let uploads = std::mem::take(&mut request.files);
     let checked = attachments::check(&uploads).map_err(task_error)?;
     let history_path = history_path(&project.root, &user.name, &request.with, request.thread);
+    if let Some(name) = &request.skill {
+        // A team reply's background reaches every member, so any one of them counts.
+        let readers: Vec<&str> = match &lead {
+            Lead::Direct(agent) => vec![agent],
+            Lead::Team { head, members } if members.is_empty() => config.agents.keys().chain([head]).map(String::as_str).collect(),
+            Lead::Team { head, members } => members.iter().chain([head]).map(String::as_str).collect(),
+        };
+        imports::allowed(&project.root, name, readers).map_err(task_error)?;
+    }
     // History names what was attached; the files themselves are not kept.
     if request.said.is_empty() {
         request.said = if uploads.is_empty() { request.message.clone() } else {
