@@ -112,7 +112,7 @@ impl App {
                 .color(MUTED).small());
             ui.add_enabled_ui(!busy, |ui| {
                 for (index, check) in checks.iter_mut().enumerate() {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(command_line(check));
                         let mut required = !check["optional"].as_bool().unwrap_or(false);
                         if ui.checkbox(&mut required, "Required").changed() {
@@ -122,8 +122,9 @@ impl App {
                         if ui.button("Remove").clicked() { removed = Some(index); }
                     });
                 }
-                ui.horizontal(|ui| {
-                    let field = ui.add(egui::TextEdit::singleline(&mut self.check_draft).hint_text("cargo test").desired_width(320.0));
+                ui.horizontal_wrapped(|ui| {
+                    let width = 320.0_f32.min(ui.available_width() - 100.0);
+                    let field = ui.add(egui::TextEdit::singleline(&mut self.check_draft).hint_text("cargo test").desired_width(width));
                     let entered = field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
                     if ui.button("Add check").clicked() || entered {
                         if let Some(check) = typed_check(&self.check_draft) {

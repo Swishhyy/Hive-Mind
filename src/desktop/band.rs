@@ -34,8 +34,10 @@ impl Band {
     }
 
     fn summary(&self) -> String {
-        let cost = if self.prices == 0 { "—".into() } else { format!("$ {:.2}", self.dollars) };
-        let tokens = if self.reports == 0 { "—".into() } else { self.tokens.to_string() };
+        // A sum that leaves calls out says so.
+        let part = |reported: u64| if reported < self.calls { format!(" ({reported} of {} calls)", self.calls) } else { String::new() };
+        let cost = if self.prices == 0 { "—".into() } else { format!("$ {:.2}{}", self.dollars, part(self.prices)) };
+        let tokens = if self.reports == 0 { "—".into() } else { format!("{}{}", self.tokens, part(self.reports)) };
         format!("Cost {cost}    ·    Tokens {tokens}    ·    Agent time {:.1}s    ·    {} calls",
             self.millis as f64 / 1000.0, self.calls)
     }
@@ -88,4 +90,5 @@ fn missing_price_is_not_free() {
     assert!(band.summary().contains("Cost —"));
     band.record(&serde_json::json!({"calls":2,"prices":1,"cost_usd":0.2,"tokens":42,"reports":1}));
     assert_eq!((band.calls,band.reports,band.tokens), (3,1,42));
+    assert!(band.summary().contains("Tokens 42 (1 of 3 calls)") && band.summary().contains("$ 0.20 (1 of 3 calls)"), "{}", band.summary());
 }

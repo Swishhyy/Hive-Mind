@@ -308,6 +308,16 @@ fn problem(item: &Value, taken: &HashSet<String>) -> Option<&'static str> {
 }
 
 impl Import {
+    /// Reads away from the window, so a large or slow folder does not freeze it.
+    fn load(&mut self, read: impl FnOnce() -> Result<Found> + Send + 'static) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.pending = Some(rx);
+        self.items.clear();
+        self.notes.clear();
+        self.notice = "Reading…".into();
+        std::thread::spawn(move || { let _ = tx.send(read()); });
+    }
+
     fn preview(&mut self, result: Result<Found>) {
         self.items.clear();
         self.notes.clear();
@@ -444,7 +454,7 @@ impl App {
                 Ok(result) => { form.pending = None; form.preview(result); }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     form.pending = None;
-                    form.notice = "Download stopped".into();
+                    form.notice = "Reading stopped".into();
                 }
                 Err(_) => ctx.request_repaint_after(std::time::Duration::from_millis(250)),
             }
@@ -462,9 +472,8 @@ impl App {
                         if !places.iter().any(|place| *place != ".agents" && home.join(place).exists()) { continue; }
                         let hover = paths.iter().map(|path| path.display().to_string()).collect::<Vec<_>>().join("\n");
                         if ui.small_button(format!("Scan {name}")).on_hover_text(hover).clicked() {
-                            form.pending = None;
-                            let source = format!("{name} settings");
-                            form.preview(profile(home, places).map(|found| Found { source, ..found }));
+                            let (home, source) = (home.to_owned(), format!("{name} settings"));
+                            form.load(move || profile(&home, places).map(|found| Found { source, ..found }));
                         }
                     }
                 });
@@ -488,12 +497,10 @@ impl App {
             });
             ui.horizontal_wrapped(|ui| {
                 if ui.button("Choose folder").clicked() {
-                    form.pending = None;
-                    if let Some(path) = rfd::FileDialog::new().pick_folder() { form.preview(scan(&path)); }
+                    if let Some(path) = rfd::FileDialog::new().pick_folder() { form.load(move || scan(&path)); }
                 }
                 if ui.button("Choose file or ZIP").clicked() {
-                    form.pending = None;
-                    if let Some(path) = rfd::FileDialog::new().add_filter("Skills and MCP", &["md","json","toml","zip"]).pick_file() { form.preview(scan(&path)); }
+                    if let Some(path) = rfd::FileDialog::new().add_filter("Skills and MCP", &["md","json","toml","zip"]).pick_file() { form.load(move || scan(&path)); }
                 }
                 if ui.button("Copy handoff prompt").clicked() {
                     ctx.copy_text(PROMPT.to_owned());

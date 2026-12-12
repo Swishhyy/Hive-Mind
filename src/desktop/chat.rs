@@ -1222,6 +1222,24 @@ mod tests {
     }
 
     #[test]
+    fn a_ponytail_level_stays_in_its_chat_and_writing_brings_an_archived_one_back() {
+        let mut screen = Screen::new();
+        screen.app.new_thread();
+        let first = chat_key(&screen.app.current());
+        screen.app.bands.entry(first.clone()).or_default().level = Some("ultra");
+        screen.app.new_thread();
+        screen.frame(Vec::new(), egui::Modifiers::NONE);
+        assert_eq!(screen.app.bands.get(&chat_key(&screen.app.current())).and_then(|band| band.level), None);
+        assert_eq!(screen.app.bands[&first].level, Some("ultra"));
+
+        let key = chat_key(&screen.app.current());
+        screen.app.sections.archived = vec![key, first.clone()];
+        screen.typed("hello");
+        screen.key(egui::Key::Enter, egui::Modifiers::NONE);
+        assert_eq!(screen.app.sections.archived, vec![first]);
+    }
+
+    #[test]
     fn a_follow_up_typed_during_a_reply_waits_when_that_reply_fails() {
         let mut screen = Screen::new();
         screen.typed("first");

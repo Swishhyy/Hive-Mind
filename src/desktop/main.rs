@@ -1276,3 +1276,40 @@ fn main() {
         std::process::exit(1);
     }
 }
+
+#[cfg(test)]
+#[test]
+fn pages_fit_a_narrow_window() {
+    let mut app = App::new(true);
+    app.project = "default".into();
+    let long = "Senior-Backend-Specialist-With-A-Long-Name";
+    app.workspace = serde_json::json!({"head": long, "agents": [{"id": long, "via": "Codex CLI"}, {"id": "claude", "via": "Claude Code"}]});
+    app.with = "team".into();
+    app.config = Some(serde_json::json!({"checks":[{"program":"cargo","args":["test","--all-targets","--features","a-very-long-feature-name-indeed"]}], "agents": {}, "assistants": [], "team": {}}));
+    app.worktrees = vec![serde_json::json!({"run": "0123456789abcdef", "task": long, "path": "C:/x/".repeat(40), "files": vec!["a/very/long/path/to/some/file/that/does/not/end.rs"; 4], "commits": 3})];
+    app.plugins = vec![serde_json::json!({"key": format!("skill/{long}"), "source": "https://github.com/some-owner/a-rather-long-repository-name", "revision": "0123456789abcdef", "license": "Apache License Version 2.0, January 2004", "status": "edited", "previous": true})];
+    app.retry = Some((("team".into(), None), vec![(long.into(), "do it".into()), ("claude".into(), "check it".into())]));
+    app.queued = Some((("team".into(), None), "a queued follow-up ".repeat(20)));
+    app.history = vec![("You".into(), "x".repeat(400)), ("Hive".into(), "a normal reply with words ".repeat(20))];
+    let ctx = egui::Context::default();
+    theme::apply(&ctx);
+    for size in [[640.0, 480.0], [800.0, 600.0]] {
+        for page in [Page::Chat, Page::Providers, Page::Team, Page::Roles, Page::Skills, Page::Plugins, Page::Connectors, Page::Git, Page::Tools, Page::Instructions, Page::Memory, Page::Connection, Page::Accessibility, Page::Advanced, Page::Support] {
+            app.page = page;
+            let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(size[0], size[1]));
+            let mut out = None;
+            for _ in 0..3 {
+                let input = egui::RawInput { screen_rect: Some(rect), ..Default::default() };
+                out = Some(ctx.run(input, |ctx| app.screen(ctx)));
+            }
+            for shape in out.unwrap().shapes {
+                if let egui::Shape::Text(text) = &shape.shape {
+                    if text.galley.text().trim().is_empty() { continue; }
+                    let bounds = shape.shape.visual_bounding_rect();
+                    assert!(bounds.right() <= size[0] + 1.0, "{} cuts off text at {}px: {}",
+                        page.title(), size[0], text.galley.text());
+                }
+            }
+        }
+    }
+}
