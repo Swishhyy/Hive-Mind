@@ -73,3 +73,9 @@ A check is a command that must pass after the AIs change files, such as `cargo t
 - When a required check fails or is missing, the AI that did the work gets one retry with the end of the output. If it still fails, the reply is marked incomplete and nothing is committed.
 - The reply records each command, its exit status, how long it took and the commit it ran against.
 - The `hive run` command and the runs API run them once at the end and report a failure, with no retry.
+
+## Usage and handoffs
+
+Usage figures are only the ones a tool reports, each shown with its age; where a tool reports none, none is shown or guessed. AIs signed in to the same tool and account are marked as sharing an allowance. Your limits under **Advanced** pause an AI and pass its work to the next one.
+
+When a reported window has 6% or less left, the chat shows a warning with **Export handoff…**. The same action is in every chat's right-click menu and works whatever the usage figures say: it asks no AI. It saves a Markdown file with the recent conversation, any unfinished reply's reports and, for the server operator, the folder, branch, uncommitted files, worker checkouts, checks and usage. It can hold anything typed into that chat, so read it before sharing it.

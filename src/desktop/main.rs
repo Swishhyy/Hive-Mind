@@ -519,6 +519,11 @@ impl App {
         self.usage_pending = Some(Self::send(client, ctx, call));
     }
 
+    fn export_handoff(&mut self, ctx: &egui::Context, chat: &chat::Chat) {
+        let path = self.path(&format!("chats/{}/handoff", chat::chat_key(chat)));
+        self.start(ctx, "handoff", Method::GET, path, None);
+    }
+
     fn refresh_workspace(&mut self, ctx: &egui::Context) {
         self.get(ctx, "assistants", "assistants");
     }
@@ -707,6 +712,13 @@ impl App {
             }
             "plugins" => self.plugins = list(&value, "plugins"),
             "worktrees" => self.worktrees = list(&value, "worktrees"),
+            "handoff" => {
+                let Some(path) = rfd::FileDialog::new().set_file_name("handoff.md").save_file() else { return };
+                match std::fs::write(&path, value["text"].as_str().unwrap_or_default()) {
+                    Ok(()) => self.notice = format!("Saved {}", path.display()),
+                    Err(error) => self.notice = format!("Could not save the handoff: {error}"),
+                }
+            }
             "worktree_removed" => {
                 self.notice = value["said"].as_str().unwrap_or_default().to_owned();
                 self.get(ctx, "worktrees", "worktrees");
@@ -960,7 +972,11 @@ impl App {
 
     /// Across the top of every page while not one AI can be used.
     fn banner(&mut self, ctx: &egui::Context) {
-        let Some((text, limited)) = providers::none_available(&self.agents(), &self.usage, hive_mind::usage::now()) else { return };
+        let now = hive_mind::usage::now();
+        let Some((text, limited)) = providers::none_available(&self.agents(), &self.usage, now) else {
+            self.low_banner(ctx, now);
+            return;
+        };
         let mut change = false;
         egui::TopBottomPanel::top("no_ai")
             .frame(egui::Frame::new().fill(ALARM).inner_margin(egui::Margin::symmetric(16, 8)))
@@ -971,6 +987,22 @@ impl App {
                 });
             });
         if change { self.open_page(ctx, Page::Advanced); }
+    }
+
+    /// Above the chat when an account is nearly used up, while a handoff is still worth writing.
+    fn low_banner(&mut self, ctx: &egui::Context, now: u64) {
+        if self.page != Page::Chat || self.history.is_empty() { return; }
+        let Some(text) = providers::running_low(&self.agents(), &self.usage, now) else { return };
+        let mut export = false;
+        egui::TopBottomPanel::top("low_ai")
+            .frame(egui::Frame::new().fill(CANVAS).inner_margin(egui::Margin::symmetric(16, 6)))
+            .show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new(text).color(HONEY));
+                    export = ui.button("Export handoff…").clicked();
+                });
+            });
+        if export { self.export_handoff(ctx, &(self.with.clone(), self.thread)); }
     }
 
     fn screen(&mut self, ctx: &egui::Context) {

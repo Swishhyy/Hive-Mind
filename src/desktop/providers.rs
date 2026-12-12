@@ -497,17 +497,44 @@ fn default_endpoint(kind: Kind) -> &'static str {
     match kind { Kind::Ollama => "http://127.0.0.1:11434", Kind::Api => SERVICES[0].endpoint, _ => "" }
 }
 
-/// "5-hour 12% used, resets in 1h 20m". A window that has reset since it was reported says so.
-fn window_text(window: &Value, now: u64) -> (String, f64) {
-    let used = window["used_percent"].as_f64().unwrap_or(0.0);
-    let label = match (window["label"].as_str(), window["window_minutes"].as_u64().unwrap_or(0)) {
+/// The other AIs signed in to the same tool under the same account.
+fn sharing(config: &Value, name: &str) -> Vec<String> {
+    let Some(agents) = config["agents"].as_object() else { return Vec::new() };
+    let Some(mine) = agents.get(name).map(|agent| &agent["provider"]) else { return Vec::new() };
+    agents.iter().filter(|(other, agent)| *other != name && Kind::of(&agent["provider"]) == Kind::of(mine)
+        && agent["provider"]["account"] == mine["account"])
+        .map(|(other, _)| other.clone()).collect()
+}
+
+/// How little of a window is left before a handoff is suggested, in percent.
+const LOW_LEFT: f64 = 6.0;
+
+fn window_label(window: &Value) -> String {
+    match (window["label"].as_str(), window["window_minutes"].as_u64().unwrap_or(0)) {
         (Some(label), _) => label.to_owned(),
         (None, 0) => "Limit".to_owned(),
         (None, 10080) => "Weekly".to_owned(),
         (None, 1440) => "Daily".to_owned(),
         (None, minutes) if minutes % 1440 == 0 => format!("{}-day", minutes / 1440),
         (None, minutes) => format!("{}-hour", minutes / 60),
-    };
+    }
+}
+
+/// An AI a tool reports as nearly out of one of its windows, in words. Nothing is guessed:
+/// no figure, no warning.
+pub(super) fn running_low(agents: &[(String, String)], usage: &Value, now: u64) -> Option<String> {
+    agents.iter().find_map(|(id, _)| usage[id]["windows"].as_array()?.iter().find_map(|window| {
+        let left = 100.0 - window["used_percent"].as_f64()?;
+        let resets = window["resets_at"].as_u64().unwrap_or(0);
+        (left > 0.0 && left <= LOW_LEFT && (resets == 0 || resets > now))
+            .then(|| format!("{id} has {left:.0}% left of its {} allowance.", window_label(window).to_lowercase()))
+    }))
+}
+
+/// "5-hour 12% used, resets in 1h 20m". A window that has reset since it was reported says so.
+fn window_text(window: &Value, now: u64) -> (String, f64) {
+    let used = window["used_percent"].as_f64().unwrap_or(0.0);
+    let label = window_label(window);
     let resets = window["resets_at"].as_u64().unwrap_or(0);
     if resets != 0 && resets <= now {
         return (format!("{label} has reset since last checked"), 0.0);
@@ -677,6 +704,10 @@ impl App {
         if !matches!(kind, Kind::Codex | Kind::Claude | Kind::Grok | Kind::Gemini) { return; }
         let reported = self.usage.get(name);
         let windows = reported.and_then(|value| value.as_array().or_else(|| value["windows"].as_array()));
+        let shared = self.config.as_ref().map(|config| sharing(config, name)).unwrap_or_default();
+        if !shared.is_empty() {
+            ui.label(egui::RichText::new(format!("Shares its allowance with {}", shared.join(", "))).color(MUTED).small());
+        }
         let Some(windows) = windows else {
             let text = if self.usage.is_null() { "Usage: checking…" } else { "Usage: not available right now" };
             ui.label(egui::RichText::new(text).color(MUTED).small());
@@ -1238,6 +1269,9 @@ mod tests {
     fn the_banner_shows_only_when_not_one_ai_can_be_used() {
         let agents = vec![("claude".to_owned(), String::new()), ("codex".to_owned(), String::new())];
         let usage = json!({"claude": {"state": "out", "until": 8200}, "codex": {"state": "limit", "until": 9000}});
+        let near = json!({"claude": {"windows": [{"used_percent": 94.0, "window_minutes": 300, "resets_at": 2000}]}});
+        assert_eq!(running_low(&agents, &near, 1000).unwrap(), "claude has 6% left of its 5-hour allowance.");
+        assert!(running_low(&agents, &near, 2000).is_none() && running_low(&agents, &usage, 1000).is_none());
         let (text, limited) = none_available(&agents, &usage, 1000).unwrap();
         assert_eq!(text, "No AI is available: every one is used up or past your usage limit. The first is back in 2h 0m.");
         assert!(limited);

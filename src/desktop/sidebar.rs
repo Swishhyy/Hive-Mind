@@ -68,6 +68,7 @@ enum Do {
     SectionVaults(String, Vec<String>),
     Archive(String, bool),
     AskDelete(Chat, String),
+    Export(Chat),
 }
 
 impl App {
@@ -320,6 +321,7 @@ impl App {
             let archived = self.sections.archived.contains(&key);
             let (icon, label) = if archived { (icons::TRAY_ARROW_UP, "Unarchive") } else { (icons::ARCHIVE, "Archive") };
             if menu_item(ui, icon, label, TEXT) { *action = Some(Do::Archive(key.clone(), !archived)); }
+            if menu_item(ui, icons::FILE_TEXT, "Export handoff…", TEXT) { *action = Some(Do::Export(row.chat.clone())); }
             // A reply still being written would only save the chat again.
             if !working && menu_item(ui, icons::TRASH, "Delete chat", DANGER) {
                 *action = Some(Do::AskDelete(row.chat.clone(), row.title.clone()));
@@ -441,6 +443,7 @@ impl App {
                 self.save_sections(ctx);
             }
             Do::AskDelete(chat, title) => self.deleting = Some((chat, title)),
+            Do::Export(chat) => self.export_handoff(ctx, &chat),
             Do::ChatVaults(key, vaults) => self.set_chat_vaults(ctx, key, vaults),
             Do::SectionVaults(id, vaults) => {
                 if let Some(section) = self.sections.sections.iter_mut().find(|s| s.id == id) {

@@ -495,6 +495,7 @@ fn finish_history(path:&FsPath,message:&str,answer:&str)->Result<()>{
 
 mod turns;
 mod imports;
+mod handoff;
 
 async fn plan(State(a):State<App>,h:HeaderMap,Path(id):Path<String>,Json(req):Json<Objective>)->Reply{
     let(u,p)=access(&a,&h,&id,true,false)?;
@@ -850,6 +851,7 @@ pub async fn main()->Result<()>{
         .route("/v1/projects/{id}/skills",get(list_skills))
         .route("/v1/projects/{id}/skills/{name}",get(get_skill).put(put_skill))
         .route("/v1/projects/{id}/chats/{key}",get(chat_history).delete(delete_chat))
+        .route("/v1/projects/{id}/chats/{key}/handoff",get(handoff::export))
         .route("/v1/projects/{id}/providers/test",post(provider_test))
         .route("/v1/projects/{id}/providers/models",post(provider_models))
         .route("/v1/projects/{id}/runs",get(runs).post(plan))
