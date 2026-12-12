@@ -92,12 +92,16 @@ fn holds_keys(server: &mcp::Server) -> bool {
 
 fn write(root: &FsPath, kind: &str, name: &str, content: &str) -> Result<()> {
     if kind != "mcp" { return write_skill(root, name, content); }
-    let fresh: mcp::Server = serde_json::from_str(content)?;
+    let mut fresh: mcp::Server = serde_json::from_str(content)?;
     fresh.check()?;
     let mut raw = settings(root)?;
     // Keys entered for one program or address must not be handed to another.
-    if server(&raw, name)?.as_ref().is_some_and(holds_keys) {
-        bail!("{name} has environment or header settings you added. Remove them under Tools & MCP first.");
+    if let Some(old) = server(&raw, name)? {
+        if holds_keys(&old) {
+            bail!("{name} has environment or header settings you added. Remove them under Tools & MCP first.");
+        }
+        // The tools you allowed stay allowed, unless it is now a different program or address.
+        if old.program == fresh.program && old.url == fresh.url { fresh.allowed_tools = old.allowed_tools; }
     }
     raw["mcp_servers"][name] = serde_json::to_value(fresh)?;
     replace(&root.join("hive.json"), &raw)
@@ -342,6 +346,13 @@ mod tests {
 
         let docs = |command: &str, update: bool| json!({"kind":"mcp","name":"docs","command":command,"update":update});
         install(&root, docs("first", false)).unwrap();
+        let mut raw = settings(&root).unwrap();
+        raw["mcp_servers"]["docs"]["allowed_tools"] = json!(["search"]);
+        fs::write(root.join("hive.json"), raw.to_string()).unwrap();
+        let mut newer = docs("first", true);
+        newer["args"] = json!(["--v2"]);
+        install(&root, newer).unwrap();
+        assert_eq!(settings(&root).unwrap()["mcp_servers"]["docs"]["allowed_tools"], json!(["search"]));
         let mut raw = settings(&root).unwrap();
         raw["mcp_servers"]["docs"]["env"] = json!({"KEY": "yours"});
         fs::write(root.join("hive.json"), raw.to_string()).unwrap();

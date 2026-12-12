@@ -567,7 +567,12 @@ impl App {
                 self.get(ctx, "detect", "detect");
                 self.check_usage(ctx);
             }
-            Page::Team | Page::Advanced | Page::Tools | Page::Memory => self.get(ctx, "config", "config"),
+            Page::Team | Page::Tools | Page::Memory => self.get(ctx, "config", "config"),
+            // The import panel lives here and needs to know what is already installed.
+            Page::Advanced => {
+                self.get(ctx, "config", "config");
+                self.get(ctx, "plugins", "plugins");
+            }
             Page::Connectors => {
                 self.get(ctx, "detect", "detect");
                 self.accounts = Value::Null;

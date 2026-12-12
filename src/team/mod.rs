@@ -841,6 +841,9 @@ pub async fn run(request: &Request<'_>, tasks: &[Assignment], mut progress: Prog
         // A fixed number of corrections, so two models cannot argue forever.
         let mut remaining = config.team.follow_ups.min(5);
         loop {
+            if pause_asked() {
+                return Err(stages::incomplete(&progress, "Paused, as you asked, before the work was reviewed. Send \"continue\" to have it reviewed."));
+            }
             progress.phase = format!("{} is reviewing the work", lead_now(request, head, &progress.down));
             report(&progress);
             let verdict = if remaining > 0 && remaining_tasks > 0 {

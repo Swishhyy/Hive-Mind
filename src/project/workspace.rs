@@ -46,8 +46,9 @@ fn inspect(root:&Path,run:&str,task:&str)->Result<Checkout>{
     if !directory.join(".git").is_file()||git(&directory,&["branch","--show-current"])?!=branch{
         bail!("That is not one of Hive Mind's checkouts");
     }
-    let files=git(&directory,&["status","--porcelain","--untracked-files=all"])?.lines()
-        .filter_map(|line|line.split_once(' ').map(|(_,name)|name.trim().to_owned())).collect();
+    // Ignored files count: removing a checkout deletes them too.
+    let files=git(&directory,&["status","--porcelain","--untracked-files=all","--ignored"])?.lines()
+        .filter_map(|line|line.trim_start().split_once(' ').map(|(_,name)|name.trim().to_owned())).collect();
     let commits=git(root,&["rev-list","--count",&format!("HEAD..{branch}")])?.parse()?;
     Ok(Checkout{run:run.into(),task:task.into(),path:plain(directory).display().to_string(),files,commits})
 }
@@ -111,6 +112,9 @@ mod tests{
         assert_eq!(kept.iter().map(|c|(c.task.as_str(),c.files.len())).collect::<Vec<_>>(),[("worker-a",1),("worker-b",0)]);
         assert!(remove(&root,&run,"worker-a",false).is_err()&&a.join("one.txt").exists(),"unsaved work stays");
         assert!(remove(&root,&run,"..",true).is_err()&&remove(&root,"../x","worker-a",true).is_err());
+        fs::write(b.join(".gitignore"),"*.env").unwrap();fs::write(b.join("keys.env"),"k").unwrap();
+        assert!(list(&root).unwrap()[1].files.contains(&"keys.env".to_owned()));
+        fs::remove_file(b.join(".gitignore")).unwrap();fs::remove_file(b.join("keys.env")).unwrap();
         remove(&root,&run,"worker-b",false).unwrap();
         remove(&root,&run,"worker-a",true).unwrap();
         assert!(!a.exists()&&!b.exists()&&list(&root).unwrap().is_empty());

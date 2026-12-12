@@ -437,6 +437,18 @@ pub struct Window {
     pub model: Option<String>,
 }
 
+/// What to call a usage window: the tool's own name for it, or its length.
+pub fn window_label(label: Option<&str>, minutes: u64) -> String {
+    match (label, minutes) {
+        (Some(label), _) => label.to_owned(),
+        (None, 0) => "Limit".to_owned(),
+        (None, 10080) => "Weekly".to_owned(),
+        (None, 1440) => "Daily".to_owned(),
+        (None, minutes) if minutes % 1440 == 0 => format!("{}-day", minutes / 1440),
+        (None, minutes) => format!("{}-hour", minutes / 60),
+    }
+}
+
 fn windows(reply: &serde_json::Value) -> Vec<Window> {
     ["primary", "secondary"].iter().filter_map(|name| {
         let window = &reply["result"]["rateLimits"][*name];

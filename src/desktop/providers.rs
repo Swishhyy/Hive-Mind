@@ -510,14 +510,7 @@ fn sharing(config: &Value, name: &str) -> Vec<String> {
 const LOW_LEFT: f64 = 6.0;
 
 fn window_label(window: &Value) -> String {
-    match (window["label"].as_str(), window["window_minutes"].as_u64().unwrap_or(0)) {
-        (Some(label), _) => label.to_owned(),
-        (None, 0) => "Limit".to_owned(),
-        (None, 10080) => "Weekly".to_owned(),
-        (None, 1440) => "Daily".to_owned(),
-        (None, minutes) if minutes % 1440 == 0 => format!("{}-day", minutes / 1440),
-        (None, minutes) => format!("{}-hour", minutes / 60),
-    }
+    hive_mind::cli::window_label(window["label"].as_str(), window["window_minutes"].as_u64().unwrap_or(0))
 }
 
 /// An AI a tool reports as nearly out of one of its windows, in words. Nothing is guessed:

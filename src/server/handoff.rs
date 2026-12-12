@@ -109,9 +109,7 @@ async fn state(text: &mut String, root: &FsPath, config: &Config) {
     for (name, reading) in readings {
         let Some(reading) = reading else { text.push_str(&format!("- {name}: not reported\n")); continue };
         let windows: Vec<String> = reading.windows.iter().map(|window| {
-            let label = window.label.clone().unwrap_or_else(|| match window.window_minutes {
-                0 => "limit".into(), 10080 => "weekly".into(), m => format!("{}-hour", m / 60),
-            });
+            let label = hive_mind::cli::window_label(window.label.as_deref(), window.window_minutes);
             let resets = match window.resets_at.saturating_sub(now) / 60 {
                 0 => String::new(), m => format!(", resets in {}h {}m", m / 60, m % 60),
             };

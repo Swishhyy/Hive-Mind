@@ -361,7 +361,7 @@ fn launch(app: &App, user: &Identity, project: &Project, id: String, mut request
         let gate = hive_mind::checks::Gate::open(&config, work.folder).await;
         // Ok(None) means the plan is waiting for the user.
         let meter = activity::Meter::default();
-        let outcome: Result<Option<String>> = activity::measured(Some(meter.clone()), activity::watched(Some(sink.clone()), "", team::pausable(pause, async {
+        let outcome: Result<Option<String>> = activity::measured(Some(meter.clone()), activity::watched(Some(sink.clone()), "", team::pausable(pause.clone(), async {
             match (&lead, approved) {
                 (Lead::Direct(agent), _) => {
                     report(&Progress::doing(format!("{agent} is writing")));
@@ -386,6 +386,12 @@ fn launch(app: &App, user: &Identity, project: &Project, id: String, mut request
                 },
             }
         }))).await;
+        // Pressed during the last part: nothing more starts, and nothing is committed.
+        let outcome = match outcome {
+            Ok(Some(answer)) if pause.load(std::sync::atomic::Ordering::Relaxed) => Err(team::Incomplete(format!(
+                "**Work incomplete**\n\nPaused, as you asked, once the part in progress finished. No check or commit was run.\n\n{answer}")).into()),
+            other => other,
+        };
         let outcome = match (&gate, outcome) {
             (Some(gate), Ok(Some(answer))) => {
                 // Whoever last finished a part fixes a failure; for a reply by one AI, that AI.

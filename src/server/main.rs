@@ -497,11 +497,18 @@ mod turns;
 mod imports;
 mod handoff;
 
+/// As in chat, only the server operator's runs may open the chosen folder.
+fn run_config(user:&Identity,project:&Project)->Result<Config,ApiError>{
+    let mut c=config(project).map_err(task_error)?;
+    restrict(user,&c)?;
+    if !user.admin{c.work_folder=None;}
+    Ok(c)
+}
 async fn plan(State(a):State<App>,h:HeaderMap,Path(id):Path<String>,Json(req):Json<Objective>)->Reply{
     let(u,p)=access(&a,&h,&id,true,false)?;
     let guard=p.gate.clone().try_lock_owned().map_err(|_|err(StatusCode::CONFLICT,Code::Task,"Project busy"))?;
     let slot=a.slots.clone().try_acquire_owned().map_err(|_|err(StatusCode::CONFLICT,Code::Task,"Server capacity reached"))?;
-    let c=config(&p).map_err(task_error)?;restrict(&u,&c)?;
+    let c=run_config(&u,&p)?;
     if req.execute{c.autonomy.run(false).map_err(task_error)?;}
     let mut r=scheduler::plan(&c,&req.assistant,req.objective,&p.root).await.map_err(task_error)?;
     scheduler::save(&checkpoint(&p.root,&r.id).map_err(task_error)?,&r).map_err(task_error)?;
@@ -537,7 +544,7 @@ async fn execute(State(a):State<App>,h:HeaderMap,Path((id,run)):Path<(String,Str
     let(u,p)=access(&a,&h,&id,true,false)?;
     let guard=p.gate.clone().try_lock_owned().map_err(|_|err(StatusCode::CONFLICT,Code::Task,"Project busy"))?;
     let slot=a.slots.clone().try_acquire_owned().map_err(|_|err(StatusCode::CONFLICT,Code::Task,"Server capacity reached"))?;
-    let c=config(&p).map_err(task_error)?;restrict(&u,&c)?;
+    let c=run_config(&u,&p)?;
     let path=checkpoint(&p.root,&run).map_err(task_error)?;
     let mut r:Run=serde_json::from_slice(&fs::read(&path).map_err(|e|err(StatusCode::NOT_FOUND,Code::Storage,e))?).map_err(|e|err(StatusCode::INTERNAL_SERVER_ERROR,Code::Storage,e))?;
     if options.retry_failed{scheduler::retry_failed(&mut r);scheduler::save(&path,&r).map_err(task_error)?;}

@@ -104,6 +104,8 @@ pub(super) async fn execute(request: &Request<'_>, tasks: &[Assignment],
         if super::pause_asked() {
             return Err(incomplete(progress, &format!("Paused, as you asked: {finished} of {} assignments were run and nothing more was started. Send \"continue\" to carry on.", tasks.len())));
         }
+        // A diff from an earlier round would describe changes that have since moved on.
+        if phase == Phase::Build { progress.combined.clear(); }
         let isolated = if phase == Phase::Build { isolate(request, &batch).await? } else { None };
         let dirs = isolated.as_ref().map(|(_, dirs)| dirs.as_slice());
         let count = work(request, &batch, progress, report, phase, dirs).await?;

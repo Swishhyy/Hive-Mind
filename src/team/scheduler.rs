@@ -108,6 +108,8 @@ pub async fn execute(config:&Config,run:&mut Run,path:&Path,cwd:&Path)->Result<(
     for t in &mut run.tasks { if t.status==Status::Running { t.status=Status::Pending; } }
     save(path,run)?;
     let work = work_folder(config)?;
+    // Taken now, so the checks only run on the folder if the run changes it.
+    let gate = crate::checks::Gate::open(config, work.as_ref().map(|(path, edits)| (path.as_path(), *edits))).await;
     let over = crate::usage::past_limits(config, cwd).await;
     let mut jobs=JoinSet::new();
     let mut active:HashMap<String,usize>=HashMap::new();
@@ -158,11 +160,6 @@ pub async fn execute(config:&Config,run:&mut Run,path:&Path,cwd:&Path)->Result<(
                         Ok(w)=>w,
                         Err(e)=>{setup_failed=true;run.tasks[i].status=Status::Failed;run.tasks[i].output=Some(format!("Workspace setup failed: {e}"));save(path,run)?;continue;}
                     };
-                    for dep in &spec.depends_on{
-                        if let Some(prior)=run.tasks.iter().find(|t|&t.spec.id==dep).and_then(|t|t.workspace.as_deref()){
-                            prompt.push_str(&format!("\nDependency worktree (read-only reference): {prior}. Its changes are not automatically merged. Inspect its artifacts if needed; do not modify it."));
-                        }
-                    }
                     run.tasks[i].workspace=Some(w.display().to_string());
                     prompt.push_str("\nYou are working in an isolated Git worktree. Do not merge, push, or modify other worktrees. Leave changes uncommitted and report them.");
                     Some(w)
@@ -170,6 +167,13 @@ pub async fn execute(config:&Config,run:&mut Run,path:&Path,cwd:&Path)->Result<(
                 Some((root, _)) => Some(root.clone()),
                 None => None,
             };
+            if is_command {
+                for dep in &spec.depends_on {
+                    if let Some(prior) = run.tasks.iter().find(|t| &t.spec.id == dep).and_then(|t| t.workspace.as_deref()) {
+                        prompt.push_str(&format!("\nDependency worktree (read-only reference): {prior}. Its changes are not automatically merged. Inspect its artifacts if needed; do not modify it."));
+                    }
+                }
+            }
             match &dir {
                 Some(dir) if super::reach(config, &spec.agent, edits) > 0 => prompt.push_str(&format!("\nYou are working in the folder {}. {} Never commit, push or publish.",
                     dir.display(), if edits { "You may change files there." } else { "Do not change any file." })),
@@ -219,9 +223,19 @@ pub async fn execute(config:&Config,run:&mut Run,path:&Path,cwd:&Path)->Result<(
     if run.tasks.iter().any(|t|t.status!=Status::Complete) {bail!("Run incomplete; inspect the checkpoint");}
     // No retry here: a run has no one assigned to fix a failure. Chat replies get one.
     if let Some(work)=config.work_folder.as_ref().filter(|work|work.edits&&!config.checks.is_empty()){
-        match crate::checks::run(Path::new(&work.path),&config.checks,config.timeout_secs).await{
-            Ok(report)=>eprintln!("{report}"),
-            Err(report)=>bail!("A required check failed.\n{report}"),
+        // Workers' changes stay in their own checkouts, so those are checked as well as the folder.
+        let mut outcomes = Vec::new();
+        for checkout in crate::workspace::list(Path::new(&work.path))? {
+            if checkout.run == run.id && (!checkout.files.is_empty() || checkout.commits > 0) {
+                outcomes.push(crate::checks::run(Path::new(&checkout.path), &config.checks, config.timeout_secs).await);
+            }
+        }
+        if let Some(gate) = gate { outcomes.extend(gate.run().await); }
+        for outcome in outcomes {
+            match outcome {
+                Ok(report)=>eprintln!("{report}"),
+                Err(report)=>bail!("A required check failed.\n{report}"),
+            }
         }
     }
     Ok(())
