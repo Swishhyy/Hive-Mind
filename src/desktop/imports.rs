@@ -33,6 +33,7 @@ fn from_toml(raw: &str) -> Result<Value> {
     let mut result = json!({"mcpServers":{}});
     for (name, item) in servers.iter() {
         let Some(table) = item.as_table_like() else { continue };
+        if table.get("enabled").and_then(|v| v.as_bool()) == Some(false) { continue; }
         let mut entry = json!({});
         for key in ["command", "url"] {
             if let Some(value) = table.get(key).and_then(|v| v.as_str()) { entry[key] = json!(value); }
@@ -52,9 +53,12 @@ fn portable(value: &Value) -> Result<Vec<Value>> {
             items.push(json!({"kind":"skill","name":name,"body":body}));
         }
     }
-    let servers = ["mcpServers","mcp_servers","servers"].iter().find_map(|k| value[*k].as_object());
+    let servers = ["mcpServers","mcp_servers","servers"].iter().find_map(|k| value[*k].as_object())
+        .or_else(|| value.as_object().filter(|map| !map.is_empty() && map.values().all(|item|
+            item["command"].is_string() || item["url"].is_string() || item["httpUrl"].is_string())));
     if let Some(servers) = servers {
         for (name, server) in servers {
+            if server["disabled"] == true || server["enabled"] == false { continue; }
             if let Some(url) = server["url"].as_str().or(server["httpUrl"].as_str()) {
                 let Ok(address) = reqwest::Url::parse(url) else { continue };
                 if address.query().is_some() || address.fragment().is_some() || !address.username().is_empty()
@@ -243,6 +247,17 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn flat_mcp_files_and_pasted_context_are_portable() {
+        let items = portable(&json!({"docs":{"command":"docs"},"old":{"command":"old","disabled":true}})).unwrap();
+        assert_eq!(items.len(), 1);
+        let mut form = Import::default();
+        form.draft = r#"/hive-import {"skills":[{"name":"project-context","body":"Run tests"}]}"#.into();
+        form.paste();
+        assert_eq!(form.items.len(), 1);
+        assert!(form.draft.is_empty());
+    }
+
     #[test]
     fn import_only_picks_portable_configuration() {
         let v = from_toml("[mcp_servers.docs]\ncommand='docs'\nargs=['read']\nenv={TOKEN='private'}").unwrap();
