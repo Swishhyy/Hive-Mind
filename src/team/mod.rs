@@ -13,7 +13,7 @@ pub mod template;
 mod stages;
 pub use stages::Incomplete;
 
-use crate::{activity, cli, instructions, memory, model::{Config, Provider, Run, Status, Task, TaskSpec}, provider};
+use crate::{activity, cli, instructions, memory, model::{Agent, Config, Provider, Run, Status, Task, TaskSpec}, provider};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -338,6 +338,12 @@ fn connector(provider: &Provider) -> Option<cli::Connector> {
     }
 }
 
+/// Whether an AI can be given its own checkout: a command-line AI that changes files where
+/// it is run. Editor tools and MCP servers may ignore the folder, so those take turns.
+fn isolatable(config: &Config, agent: &str) -> bool {
+    reach(config, agent, true) == 2 && config.tools_for(agent).is_empty()
+}
+
 /// 0 cannot open files, 1 can read them, 2 can also change them. `edits` says whether the
 /// user allows changes, which decides whether some tools get the folder at all.
 fn reach(config: &Config, agent: &str, edits: bool) -> u8 {
@@ -355,12 +361,38 @@ fn stands_in(request: &Request<'_>, first: &str, other: &str) -> bool {
 }
 
 /// One agent answering by itself, without a team. The user picked it, so nobody stands in.
+/// Whether an AI's roles have it change things, rather than plan or review.
+pub fn builds(agent: &Agent) -> bool {
+    stages::classify(agent.roles()) == stages::Phase::Build
+}
+
 pub async fn direct(request: &Request<'_>, agent: &str) -> Result<String> {
     if request.config.over.contains_key(agent) && !request.config.any_ai {
         return Err(over_limit(request, agent, Job::Direct));
     }
     let prompt = format!("{}User:\n{}", briefing(request, agent, Job::Direct, true)?, request.message);
     ask(request, agent, prompt, true, true).await
+}
+
+/// Holds a finished reply to the workspace's checks, giving `fixer` one try at a failure.
+pub async fn verify(request: &Request<'_>, gate: &crate::checks::Gate, fixer: &str, answer: String,
+    report: Report<'_>) -> Result<String> {
+    let errors = match gate.run().await {
+        None => return Ok(answer),
+        Some(Ok(passed)) => return Ok(format!("{answer}\n\n{passed}")),
+        Some(Err(errors)) => errors,
+    };
+    report(&Progress::doing(format!("{fixer} is fixing a failed check")));
+    let message = format!("{}\n\nFiles were changed for this, but a required check fails. Fix the cause; do not edit or skip the check.\n{errors}\nThe reply given so far:\n{}",
+        request.message, memory::truncate(&answer, request.config.context_chars / 3));
+    let fixed = direct(&Request { message: &message, ..*request }, fixer).await;
+    let (errors, said) = match (fixed, gate.run().await) {
+        (Ok(fix), Some(Ok(passed))) => return Ok(format!("{answer}\n\nA check failed at first. {fixer} fixed it:\n{fix}\n\n{passed}")),
+        (Ok(fix), Some(Err(errors))) => (errors, fix),
+        (Ok(fix), None) => (errors, fix),
+        (Err(error), after) => (after.and_then(Result::err).unwrap_or(errors), format!("The retry failed: {error:#}")),
+    };
+    Err(Incomplete(format!("**Work incomplete**\n\nA required check fails after one retry. Automatic commit skipped. Inspect any local changes before retrying.\n\n{errors}\n\n{fixer}: {said}\n\nBefore the retry:\n{answer}")).into())
 }
 
 /// `may_edit` is false for planning, advice and review, which only need to read. `tools` says
@@ -633,7 +665,7 @@ async fn work(request: &Request<'_>, tasks: &[Assignment], progress: &mut Progre
                 if turn == 0 { return Err(error); }
                 continue;
             }
-            if dirs.is_some() && (reach(config, id, true) != 2 || !config.tools_for(id).is_empty()) {
+            if dirs.is_some() && !isolatable(config, id) {
                 continue;
             }
             let mut brief = briefing(request, id, Job::Work, may_edit)?;

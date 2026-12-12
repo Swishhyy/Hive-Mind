@@ -56,6 +56,13 @@ pub async fn detect(folder: &Path) -> Option<Repository> {
     Some(Repository { github, branch })
 }
 
+/// The commit checked out, saying so when files differ from it.
+pub async fn revision(folder: &Path) -> Option<String> {
+    let head = run(folder, &["rev-parse", "--short", "HEAD"], None).await.ok()?.trim().to_owned();
+    let clean = run(folder, &["status", "--porcelain"], None).await.ok()?.trim().is_empty();
+    Some(if clean { head } else { format!("{head} plus uncommitted changes") })
+}
+
 /// The commits that read like fixes, newest first, or nothing if the folder has no history.
 pub async fn fixes(folder: &Path, limit: usize) -> String {
     let found = run(folder, &["log", "--no-merges", "-i", "-E", "--grep=fix|bug|revert|crash|leak|broke|regression",

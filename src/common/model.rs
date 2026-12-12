@@ -83,6 +83,9 @@ pub struct Config {
     pub work_folder: Option<WorkFolder>,
     #[serde(default)]
     pub git: GitSettings,
+    /// Commands that must pass after the AIs change files. Only the server operator sets them.
+    #[serde(default)]
+    pub checks: Vec<Check>,
     #[serde(default)]
     pub limits: Limits,
     /// The AIs past those limits for this reply, with why. Set for each reply.
@@ -91,6 +94,17 @@ pub struct Config {
     /// The user let this one reply go to another AI, or past a limit if there is no other.
     #[serde(skip)]
     pub any_ai: bool,
+}
+
+/// One validation command, run in the folder without a shell.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Check {
+    pub program: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// Reported when it fails, without blocking the reply.
+    #[serde(default)]
+    pub optional: bool,
 }
 
 /// The user's own ceiling on how much of an account is used, in percent. Off unless set.

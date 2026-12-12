@@ -24,6 +24,7 @@ pub fn check(path: &str, edits: bool) -> Result<PathBuf> {
     Ok(folder)
 }
 
+#[derive(Clone)]
 pub struct Snapshot {
     files: BTreeMap<PathBuf, (Option<SystemTime>, u64)>,
     /// False when the folder holds too many files to follow.

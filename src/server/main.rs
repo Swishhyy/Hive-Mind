@@ -184,6 +184,7 @@ async fn put_config(State(a):State<App>,h:HeaderMap,Path(id):Path<String>,Json(r
     let _guard=p.gate.try_lock().map_err(|_|err(StatusCode::CONFLICT,Code::Task,"Project busy"))?;
     let c:Config=serde_json::from_value(raw.clone()).map_err(|e|err(StatusCode::BAD_REQUEST,Code::Configuration,e))?;
     if c.max_parallel==0||c.max_tasks==0||c.timeout_secs==0||c.agents.values().any(|a|a.concurrency==0){return Err(err(StatusCode::BAD_REQUEST,Code::Configuration,"Limits must be positive"));}
+    if c.checks.iter().any(|check|check.program.trim().is_empty()){return Err(err(StatusCode::BAD_REQUEST,Code::Configuration,"A check needs a command"));}
     check_vault(&p.root,&c.vault).map_err(|e|err(StatusCode::BAD_REQUEST,Code::Configuration,e))?;
     for (name,server) in &c.mcp_servers{
         if !valid_id(name){return Err(err(StatusCode::BAD_REQUEST,Code::Configuration,"Server names use letters, digits, - and _"));}

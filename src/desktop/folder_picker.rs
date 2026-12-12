@@ -83,6 +83,7 @@ impl App {
         }
         self.worker_checkouts(ui, ctx);
         let Some(config) = self.config.clone() else { return };
+        self.checks_card(ui, ctx, &config);
         let mut auto = config["git"]["auto_commit"].as_bool().unwrap_or(false);
         let mut co_author = config["git"]["co_author"].as_bool().unwrap_or(false);
         ui.add_space(10.0);
@@ -98,6 +99,53 @@ impl App {
             self.start(ctx, "config_saved", Method::PUT, path, Some(config));
         }
         if !self.notice.is_empty() { ui.label(egui::RichText::new(&self.notice).color(GOOD)); }
+    }
+
+    fn checks_card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, config: &Value) {
+        let mut checks = config["checks"].as_array().cloned().unwrap_or_default();
+        let (mut changed, mut removed) = (false, None);
+        let busy = self.replying();
+        ui.add_space(10.0);
+        card(ui, |ui| {
+            ui.strong("Checks");
+            ui.label(egui::RichText::new("Commands that must pass when the AIs change files, such as cargo test. A failing one gets one retry, then stops the commit. They run on the Hive Mind computer and run your project's code, including what the AIs wrote.")
+                .color(MUTED).small());
+            ui.add_enabled_ui(!busy, |ui| {
+                for (index, check) in checks.iter_mut().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.label(command_line(check));
+                        let mut required = !check["optional"].as_bool().unwrap_or(false);
+                        if ui.checkbox(&mut required, "Required").changed() {
+                            check["optional"] = json!(!required);
+                            changed = true;
+                        }
+                        if ui.button("Remove").clicked() { removed = Some(index); }
+                    });
+                }
+                ui.horizontal(|ui| {
+                    let field = ui.add(egui::TextEdit::singleline(&mut self.check_draft).hint_text("cargo test").desired_width(320.0));
+                    let entered = field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                    if ui.button("Add check").clicked() || entered {
+                        if let Some(check) = typed_check(&self.check_draft) {
+                            checks.push(check);
+                            self.check_draft.clear();
+                            changed = true;
+                        }
+                    }
+                });
+            });
+        });
+        if let Some(index) = removed {
+            checks.remove(index);
+            changed = true;
+        }
+        if changed {
+            let mut config = config.clone();
+            config["checks"] = Value::Array(checks);
+            self.config = Some(config.clone());
+            let path = self.path("config");
+            self.start(ctx, "config_saved", Method::PUT, path, Some(config));
+        }
     }
 
     fn worker_checkouts(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -285,4 +333,17 @@ impl App {
             self.github = Some(github);
         }
     }
+}
+
+// shortcut: words are split at spaces; a check with a space inside an argument is written
+// into hive.json by hand.
+fn typed_check(line: &str) -> Option<Value> {
+    let mut words = line.split_whitespace();
+    let program = words.next()?;
+    Some(json!({"program": program, "args": words.collect::<Vec<_>>()}))
+}
+
+fn command_line(check: &Value) -> String {
+    std::iter::once(&check["program"]).chain(check["args"].as_array().into_iter().flatten())
+        .filter_map(Value::as_str).collect::<Vec<_>>().join(" ")
 }

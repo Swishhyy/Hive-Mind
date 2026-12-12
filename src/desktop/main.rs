@@ -190,6 +190,8 @@ struct App {
     renaming: Option<(String, String)>,
     // The folder the AIs work in
     folder_wanted: Option<Option<(String, bool)>>,
+    /// The check being typed on the Folder & Git page.
+    check_draft: String,
     typed_folder: Option<String>,
     github: Option<folder_picker::GitHub>,
     // Settings forms
@@ -488,6 +490,7 @@ impl App {
         self.new_thread();
         self.provider_form = None;
         self.folder_wanted = None;
+        self.check_draft.clear();
         self.typed_folder = None;
         self.github = None;
         self.tests.clear();

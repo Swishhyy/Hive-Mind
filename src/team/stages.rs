@@ -76,7 +76,7 @@ async fn isolate(request: &Request<'_>, batch: &[Assignment]) -> Result<Option<(
     let cfg = request.config;
     let Some((root, true)) = request.folder else { return Ok(None) };
     if !cfg.git_worktrees || cfg.max_parallel < 2 || batch.len() < 2 ||
-        !batch.iter().all(|task| super::reach(cfg, &task.to, true) == 2 && cfg.tools_for(&task.to).is_empty()) {
+        !batch.iter().all(|task| super::isolatable(cfg, &task.to)) {
         return Ok(None);
     }
     let Ok(base) = crate::git::clean_base(root).await else { return Ok(None) };

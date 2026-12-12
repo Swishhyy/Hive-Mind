@@ -343,9 +343,11 @@ fn launch(app: &App, user: &Identity, project: &Project, id: String, mut request
             let (turns, id) = (turns.clone(), turn_id.clone());
             Arc::new(move |who: &str, what: &str| change(&turns, &id, |turn| turn.view.noted(who, what)))
         };
+        // Taken before any AI runs, so checks run only for a reply that changed files.
+        let gate = hive_mind::checks::Gate::open(&config, work.folder).await;
         // Ok(None) means the plan is waiting for the user.
         let meter = activity::Meter::default();
-        let outcome: Result<Option<String>> = activity::measured(Some(meter.clone()), activity::watched(Some(sink), "", async {
+        let outcome: Result<Option<String>> = activity::measured(Some(meter.clone()), activity::watched(Some(sink.clone()), "", async {
             match (&lead, approved) {
                 (Lead::Direct(agent), _) => {
                     report(&Progress::doing(format!("{agent} is writing")));
@@ -370,6 +372,23 @@ fn launch(app: &App, user: &Identity, project: &Project, id: String, mut request
                 },
             }
         })).await;
+        let outcome = match (&gate, outcome) {
+            (Some(gate), Ok(Some(answer))) => {
+                // Whoever last finished a part fixes a failure; for a reply by one AI, that AI.
+                let fixer = match &lead {
+                    Lead::Direct(agent) => agent.clone(),
+                    Lead::Team { head, .. } => turns.lock().unwrap_or_else(|e| e.into_inner()).get(&turn_id)
+                        .and_then(|turn| turn.view.steps.iter().rev()
+                            .find(|step| step.status == "done" && config.agents.get(&step.who)
+                                .is_some_and(|agent| team::builds(agent)))
+                            .map(|step| step.who.clone()))
+                        .unwrap_or_else(|| head.clone()),
+                };
+                activity::measured(Some(meter.clone()), activity::watched(Some(sink.clone()), "",
+                    team::verify(&work, gate, &fixer, answer, &report))).await.map(Some)
+            }
+            (_, outcome) => outcome,
+        };
         change(&turns, &turn_id, |turn| turn.view.totals = meter.lock().unwrap_or_else(|e| e.into_inner()).clone());
         // A plan waiting for Go keeps its files.
         if matches!(outcome, Ok(None)) { copies.0 = None; }

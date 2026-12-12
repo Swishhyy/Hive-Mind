@@ -83,7 +83,7 @@ pub fn remove(root:&Path,run:&str,task:&str,discard:bool)->Result<()>{
 }
 
 /// Windows' `\\?\` form of a path, which `cmd.exe` cannot start in, written the ordinary way.
-fn plain(path:PathBuf)->PathBuf{
+pub(super) fn plain(path:PathBuf)->PathBuf{
     match path.to_str().and_then(|text|text.strip_prefix(r"\\?\")){
         Some(rest) if !rest.starts_with(r"UNC\")=>PathBuf::from(rest),
         _=>path,

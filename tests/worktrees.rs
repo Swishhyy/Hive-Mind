@@ -1,7 +1,7 @@
 //! Two command-line workers side by side: what reaches the project, and what never does.
 //! They are stand-in scripts, so no provider or subscription is used.
 
-use hive_mind::{model::{Config, Provider}, team::{self, Assignment, Progress}};
+use hive_mind::{checks::Gate, model::{Check, Config, Provider}, team::{self, Assignment, Progress}};
 use std::{fs, path::{Path, PathBuf}, process::Command};
 
 struct Project { root: PathBuf, config: Config }
@@ -110,4 +110,35 @@ async fn a_worker_that_times_out_or_is_stopped_leaves_the_project_alone() {
     project.config.timeout_secs = 60;
     assert!(tokio::time::timeout(std::time::Duration::from_secs(3), project.run()).await.is_err());
     assert!(project.files().is_empty());
+}
+
+fn check(windows: &str, unix: &str) -> Check {
+    let (program, flag, line) = if cfg!(windows) { ("cmd", "/c", windows) } else { ("sh", "-c", unix) };
+    Check { program: program.into(), args: vec![flag.into(), line.into()], optional: false }
+}
+
+#[tokio::test]
+async fn a_failing_check_gets_one_retry_and_then_blocks_the_reply() {
+    // The first call changes a file; the second, told about the failure, fixes it.
+    let line = if cfg!(windows) { "if exist a.txt (echo ok> fixed.txt) else (echo one> a.txt)" }
+        else { "if [ -f a.txt ]; then echo ok > fixed.txt; else echo one > a.txt; fi" };
+    let mut project = Project::new(line, "echo");
+    let request = |config| team::Request { config, root: &project.root, message: "Build it", background: "",
+        members: &[], folder: Some((project.root.as_path(), true)), attached: &[] };
+
+    project.config.checks = vec![check("if not exist fixed.txt exit 1", "test -f fixed.txt")];
+    let work = request(&project.config);
+    let gate = Gate::open(&project.config, work.folder).await.unwrap();
+    assert_eq!(team::verify(&work, &gate, "worker", "Nothing changed".into(), &|_| {}).await.unwrap(), "Nothing changed");
+    let answer = team::direct(&work, "worker").await.unwrap();
+    let checked = team::verify(&work, &gate, "worker", answer, &|_| {}).await.unwrap();
+    assert!(checked.contains("fixed it") && checked.contains("passed: exit 0"), "{checked}");
+
+    let mut config = project.config.clone();
+    config.checks = vec![check("exit 7", "exit 7")];
+    let work = request(&config);
+    let gate = Gate::open(&config, work.folder).await.unwrap();
+    std::fs::write(project.root.join("b.txt"), "changed").unwrap();
+    let error = team::verify(&work, &gate, "worker", "Done".into(), &|_| {}).await.unwrap_err();
+    assert!(error.is::<team::Incomplete>() && error.to_string().contains("FAILED: exit 7"), "{error}");
 }

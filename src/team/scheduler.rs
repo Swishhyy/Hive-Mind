@@ -139,7 +139,7 @@ pub async fn execute(config:&Config,run:&mut Run,path:&Path,cwd:&Path)->Result<(
             let tools = if review_only { Vec::new() } else { config.tools_for(&spec.agent) };
             let is_command=matches!(&agent.provider,Provider::Command{..}|Provider::McpTool{..});
             // Only a command-line AI that can change files, with no editor tools, gets its own checkout.
-            let isolate = config.git_worktrees && edits && tools.is_empty() && super::reach(config, &spec.agent, true) == 2;
+            let isolate = config.git_worktrees && edits && super::isolatable(config, &spec.agent);
             // Everything else that runs a command shares the folder, so it works alone.
             if !shared.is_empty() || (is_command && !isolate && !jobs.is_empty()) {continue;}
             let mut context = dependency_context(spec.depends_on.iter().filter_map(|id| {
@@ -217,6 +217,13 @@ pub async fn execute(config:&Config,run:&mut Run,path:&Path,cwd:&Path)->Result<(
     }
     memory::archive(&config.vault,run)?;
     if run.tasks.iter().any(|t|t.status!=Status::Complete) {bail!("Run incomplete; inspect the checkpoint");}
+    // No retry here: a run has no one assigned to fix a failure. Chat replies get one.
+    if let Some(work)=config.work_folder.as_ref().filter(|work|work.edits&&!config.checks.is_empty()){
+        match crate::checks::run(Path::new(&work.path),&config.checks,config.timeout_secs).await{
+            Ok(report)=>eprintln!("{report}"),
+            Err(report)=>bail!("A required check failed.\n{report}"),
+        }
+    }
     Ok(())
 }
 

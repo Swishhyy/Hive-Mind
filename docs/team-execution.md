@@ -58,3 +58,18 @@ The toolbar follows the workspace setting until you choose Off, Lite, Full or Ul
 Review and Audit insert editable requests into the composer. Neither sends the message automatically. Compact reduces the conversation history budget to one quarter of normal for subsequent turns, leaving saved history unchanged. Board shows the eight most recent measured replies. Copy puts the usage summary on the clipboard.
 
 The desktop tracks completed replies during the current session. Agent time adds up the time spent in model calls, including parallel calls. Hover over the figures for coverage. A dash means no figure was reported. Prices are provider-reported estimates where available, not subscription charges. Token totals can be partial and exclude separately reported cache counts.
+
+## Checks
+
+A check is a command that must pass after the AIs change files, such as `cargo test`. Add them on **Folder & Git → Checks**, or as `checks` in `hive.json`:
+
+```json
+"checks": [{"program": "cargo", "args": ["test"]}, {"program": "npm", "args": ["run", "lint"], "optional": true}]
+```
+
+- They come only from the saved settings. Nothing in the project folder, an import or a reply can add one.
+- They run in the chosen folder, without a shell, on the Hive Mind computer. A test command runs your project's code, including what the AIs just wrote, so add only ones you would run yourself.
+- They run only when a reply changed files. Each has the workspace's time limit.
+- When a required check fails or is missing, the AI that did the work gets one retry with the end of the output. If it still fails, the reply is marked incomplete and nothing is committed.
+- The reply records each command, its exit status, how long it took and the commit it ran against.
+- The `hive run` command and the runs API run them once at the end and report a failure, with no retry.
