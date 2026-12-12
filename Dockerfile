@@ -3,6 +3,7 @@ WORKDIR /src
 COPY Cargo.toml hive-mind.md ./
 COPY src ./src
 COPY templates ./templates
+COPY third-party ./third-party
 COPY examples ./examples
 RUN cargo build --release --no-default-features --bin hive-mind-server
 
