@@ -268,9 +268,9 @@ pub fn head_id(config: &Config) -> Result<&str> {
         .or_else(|| config.assistants.get("team").map(|team| team.coordinator.as_str()).filter(known))
         .or_else(only)
         .context(if config.agents.is_empty() {
-            "Add an AI in Settings > AI Providers first"
+            "Add an AI on the AIs page first"
         } else {
-            "No orchestrator is chosen. In Settings > AI Providers, choose the AI you want to talk to"
+            "No orchestrator is chosen. On the AIs page, choose the AI you want to talk to"
         })
 }
 

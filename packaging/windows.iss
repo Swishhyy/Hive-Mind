@@ -143,7 +143,7 @@ begin
     end;
   if Failed <> '' then
     MsgBox('These could not be installed:' + Failed + #13#10#13#10
-      + 'Hive Mind is installed. You can try again in Settings > AI Connectors.', mbInformation, MB_OK);
+      + 'Hive Mind is installed. You can try again on the AIs page.', mbInformation, MB_OK);
 end;
 
 procedure InstallOllama;

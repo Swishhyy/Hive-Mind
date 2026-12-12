@@ -92,7 +92,7 @@ impl App {
         });
     }
 
-    /// The tools that sign in with an account, for the AI Connectors page.
+    /// The tools that sign in with an account, for the sign-ins on the AIs page.
     pub(super) fn connector_buttons(&mut self, ui: &mut eframe::egui::Ui, kind: Kind) {
         if !self.can_open_terminal() || kind.connector().is_none() { return; }
         let installed = kind.installed(&self.detected);

@@ -19,8 +19,8 @@ impl Policy {
     pub fn provider(&self, provider: &Provider) -> Result<()> {
         match provider {
             Provider::McpTool { .. } if !(self.allow_command_agents && self.allow_mcp_servers && self.allow_mcp_calls) => bail!("MCP providers require command agents, MCP servers, and MCP calls to be enabled"),
-            Provider::Command { .. } if !self.allow_command_agents => bail!("Command-line AIs are switched off for this workspace. Allow them on the AI's card in Settings > AI Providers."),
-            Provider::OpenAiCompatible { .. } if !self.allow_external_api => bail!("API providers are switched off for this workspace. Allow them on the AI's card in Settings > AI Providers."),
+            Provider::Command { .. } if !self.allow_command_agents => bail!("Command-line AIs are switched off for this workspace. Allow them on the AI's card on the AIs page."),
+            Provider::OpenAiCompatible { .. } if !self.allow_external_api => bail!("API providers are switched off for this workspace. Allow them on the AI's card on the AIs page."),
             _ => Ok(())
         }
     }

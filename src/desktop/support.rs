@@ -11,8 +11,8 @@ const DISCORD: &str = "https://discord.gg/J7TyUuZkH9";
 /// Each question with its answer, one point to a line.
 const QUESTIONS: &[(&str, &[&str])] = &[
     ("Why can't I connect this AI?", &[
-        "Its official command-line tool has to be installed on this computer. Settings, AI Connectors shows what was found.",
-        "You have to be signed in to that tool. AI Connectors can start the sign-in.",
+        "Its official command-line tool has to be installed on this computer. Sign-ins on the AIs page shows what was found.",
+        "You have to be signed in to that tool. Sign-ins on the AIs page can start the sign-in.",
         "\"Allow command-line AIs\" has to be on in Settings, Advanced. For an API provider it is \"Allow API providers\".",
     ]),
     ("It says an AI is past my usage limit", &[

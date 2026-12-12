@@ -13,7 +13,7 @@ use std::{
 };
 use tokio::process::Command;
 
-const OVERRIDE_FIELD: &str = "Settings > AI Providers > Edit > More options > Optional executable path override";
+const OVERRIDE_FIELD: &str = "AIs > Edit > More options > Optional executable path override";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Connector {

@@ -181,7 +181,7 @@ pub fn render(template: &Template) -> Result<String> {
     template.hivemind_template = VERSION;
     let line = |text: &str| text.replace(['\r', '\n'], " ");
     let name = if template.name.trim().is_empty() { "My Hive Mind setup" } else { template.name.trim() };
-    let mut out = format!("# {}\n\nA Hive Mind setup. To use it: Settings > Advanced > Import a setup.\n\n\
+    let mut out = format!("# {}\n\nA Hive Mind setup. To use it: Team > Your setup > Import.\n\n\
         **Only use templates from people you trust.** Their instructions are given to your AIs.\n", line(name));
     if !template.ais.is_empty() {
         out.push_str("\n## AIs\n\n");

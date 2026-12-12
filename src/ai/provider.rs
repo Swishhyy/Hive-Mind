@@ -234,13 +234,13 @@ async fn ollama(endpoint: &str, model: &str, prompt: &str) -> Result<String> {
         let reply = reqwest::Client::new()
             .post(format!("{}/api/chat", endpoint.trim_end_matches('/')))
             .json(&body)
-            .send().await.with_context(|| format!("Cannot reach Ollama at {endpoint}. Start Ollama on the Hive Mind server, or change the endpoint in AI Providers"))?;
+            .send().await.with_context(|| format!("Cannot reach Ollama at {endpoint}. Start Ollama on the Hive Mind server, or change the endpoint on the AIs page"))?;
         if reply.status() == reqwest::StatusCode::NOT_FOUND {
             let detail = reply.json::<Value>().await.ok()
                 .and_then(|body| body["error"].as_str().map(str::to_owned));
             match detail {
-                Some(detail) if detail.contains("model") && detail.contains("not found") => bail!("Ollama says: {detail}. On the Hive Mind server run `ollama pull {model}`, or choose an installed model in Settings > AI Providers."),
-                detail => bail!("{endpoint} answered 404 Not Found{}. Check the Ollama endpoint in Settings > AI Providers.",
+                Some(detail) if detail.contains("model") && detail.contains("not found") => bail!("Ollama says: {detail}. On the Hive Mind server run `ollama pull {model}`, or choose an installed model on the AIs page."),
+                detail => bail!("{endpoint} answered 404 Not Found{}. Check the Ollama endpoint on the AIs page.",
                     detail.map(|text| format!(" ({text})")).unwrap_or_default()),
             }
         }

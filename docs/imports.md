@@ -1,6 +1,6 @@
 # Import from AI platforms
 
-Open **Plugins** or **Advanced → Import from AI platforms**. Choose a local folder, a file, a ZIP or the root URL of a public GitHub repository. The app only reads the source and installs reviewed items into the current Hive-Mind workspace.
+Open **Plugins → Import from AI platforms**. Choose a local folder, a file, a ZIP or the root URL of a public GitHub repository. The app only reads the source and installs reviewed items into the current Hive-Mind workspace.
 
 The scan buttons read these places in your home folder. Choose a custom path for anything stored elsewhere.
 
@@ -16,7 +16,7 @@ Claude servers added for a single project, skills installed by Claude or Grok pl
 ## Move an existing conversation
 
 1. Click **Copy handoff prompt** and paste it into the earlier conversation on the other platform.
-2. Read the resulting summary and remove sensitive details. Paste the response containing `/hive-import` into Hive-Mind chat and press Send. The desktop opens a preview without asking a model, even if the reply has an introduction or a code fence around it. For plain JSON use the Advanced import box.
+2. Read the resulting summary and remove sensitive details. Paste the response containing `/hive-import` into Hive-Mind chat and press Send. The desktop opens a preview without asking a model, even if the reply has an introduction or a code fence around it. For plain JSON use the import box under **Team → Your setup**.
 3. Review each item, edit its name or content if needed and choose **Install in Hive-Mind**. Existing skills and servers are never replaced by installing.
 4. Use `/project-context` followed by your next request to load the imported summary. This brings over selected context, not the original chat history.
 

@@ -290,7 +290,7 @@ impl App {
             }
         }
         if !config["agents"].as_object().into_iter().flatten().any(|(_, agent)| can_use(agent)) {
-            ui.label("Add Claude Code or Codex under AI Providers first.");
+            ui.label("Add Claude Code or Codex on the AIs page first.");
         } else if others {
             ui.label(egui::RichText::new("Your other AIs cannot use MCP servers yet.").small().color(MUTED));
         }

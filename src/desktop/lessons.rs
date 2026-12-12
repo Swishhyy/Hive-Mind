@@ -279,7 +279,7 @@ impl App {
                 if here && !form.folder.is_empty() { ui.label(&form.folder); }
             });
             if readers.is_empty() {
-                ui.label(egui::RichText::new("Add a Claude or ChatGPT AI in AI Providers first.").color(HONEY));
+                ui.label(egui::RichText::new("Add a Claude or ChatGPT AI on the AIs page first.").color(HONEY));
                 return;
             }
             ui.horizontal_wrapped(|ui| {
