@@ -220,6 +220,18 @@ impl App {
             self.history.clear();
             self.carry_vaults(ctx, &old, unsent);
         }
+        if let Some(turn) = self.turn.as_ref().filter(|t| t.chat == self.current()) {
+            let view = &turn.view;
+            if ui.available_width() >= 880.0 && view["state"] == "working"
+                && view["coordinator"].as_str().is_some_and(|name| !name.is_empty()) {
+                egui::SidePanel::right("live-team").default_width(264.0).width_range(220.0..=340.0)
+                    .show_inside(ui, |ui| {
+                        egui::ScrollArea::vertical().id_salt("agent-monitor").show(ui, |ui| {
+                            monitor(ui, view);
+                        });
+                    });
+            }
+        }
         self.transcript(ui, ctx);
     }
 
@@ -643,9 +655,22 @@ impl App {
     fn settle(&mut self, ctx: &egui::Context) {
         let Some(turn) = self.turn.as_ref() else { return };
         match turn.view["state"].as_str().unwrap_or_default() {
-            "done" => {
+            "done" | "partial" => {
                 let answer = turn.view["answer"].as_str().unwrap_or_default().to_owned();
                 if turn.chat == self.current() {
+                    if let Some(routes) = turn.view["routes"].as_array().filter(|r| !r.is_empty()) {
+                        // Keep a compact receipt for the latest reply, without retaining prompts or reports.
+                        let mut lines = Vec::new();
+                        for (i, step) in turn.view["steps"].as_array().into_iter().flatten().enumerate() {
+                            lines.push(format!("{} · {} · {}", step["who"].as_str().unwrap_or("Agent"),
+                                step["status"].as_str().unwrap_or_default(), duration_label(&turn.view, i)));
+                        }
+                        lines.extend(routes.iter().filter_map(|r| r.as_str().map(str::to_string)));
+                        ctx.data_mut(|data| data.insert_temp(egui::Id::new("last-team-receipt"),
+                            (self.project.clone(), chat_key(&turn.chat), self.history.len(), lines)));
+                    } else {
+                        ctx.data_mut(|data| data.remove::<(String, String, usize, Vec<String>)>(egui::Id::new("last-team-receipt")));
+                    }
                     self.history.push((REPLY.into(), answer));
                 }
                 self.turn = None;
@@ -737,6 +762,20 @@ impl App {
                             Some(Under::Save) => save = true,
                             None => {}
                         }
+                        if index + 1 == self.history.len() {
+                            let receipt = ctx.data(|data| data.get_temp::<(String, String, usize, Vec<String>)>(
+                                egui::Id::new("last-team-receipt")));
+                            if let Some((project, chat, at, lines)) = receipt {
+                                if at == index && project == self.project && chat == chat_key(&current) {
+                                    ui.collapsing("Team activity", |ui| {
+                                        for line in lines {
+                                            ui.label(egui::RichText::new(line).small().color(MUTED));
+                                        }
+                                    });
+                                }
+                            }
+                        }
+                        }
                     });
                 }
                 self.lessons_under_reply(ui, ctx);
@@ -807,6 +846,52 @@ fn doing(ui: &mut egui::Ui, view: &Value, seconds: u64, names: bool) {
     }
 }
 
+fn duration_label(view: &Value, index: usize) -> String {
+    let Some(n) = view["elapsed"][index].as_u64() else { return String::new() };
+    format!("{}:{:02}", n / 60, n % 60)
+}
+
+fn monitor(ui: &mut egui::Ui, view: &Value) {
+    let steps = view["steps"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let running = steps.iter().filter(|s| s["status"] == "working").count();
+    ui.add_space(10.0);
+    ui.label(egui::RichText::new("ORCHESTRATOR").small().color(MUTED));
+    ui.strong(view["coordinator"].as_str().unwrap_or("Team"));
+    ui.label(egui::RichText::new(view["phase"].as_str().unwrap_or_default()).small().color(MUTED));
+    ui.add_space(12.0);
+    ui.separator();
+    ui.label(egui::RichText::new(format!("Active assignments · {running}")).strong().color(HONEY));
+    for status in ["working", "waiting"] {
+        for (index, step) in steps.iter().enumerate().filter(|(_, s)| s["status"] == status) {
+            let who = step["who"].as_str().unwrap_or("Specialist");
+            let active = status == "working";
+            ui.add_space(6.0);
+            egui::Frame::new().fill(FIELD).corner_radius(8).inner_margin(10).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    if active { ui.spinner(); }
+                    ui.label(egui::RichText::new(if active { duration_label(view, index) } else { "Queued".into() }).small().color(MUTED));
+                    ui.add(egui::Label::new(egui::RichText::new(who).strong()).truncate()).on_hover_text(who);
+                });
+                let latest = view["activity"].as_array().and_then(|lines| lines.iter().rev()
+                    .find(|line| line["who"] == who)).and_then(|line| line["what"].as_str());
+                let task = step["task"].as_str().unwrap_or_default();
+                let detail = if active { latest.unwrap_or(task) } else { task };
+                ui.add(egui::Label::new(egui::RichText::new(hive_mind::memory::truncate(detail, 110))
+                    .small().color(MUTED)).wrap()).on_hover_text(task);
+            });
+        }
+    }
+    if let Some(routes) = view["routes"].as_array().filter(|r| !r.is_empty()) {
+        ui.add_space(12.0);
+        ui.separator();
+        ui.strong("Recent handoffs");
+        for route in routes.iter().rev().take(8) {
+            ui.label(egui::RichText::new(route.as_str().unwrap_or_default()).small().color(MUTED));
+        }
+    }
+}
+
 /// Who is doing what, while a reply is being put together.
 fn progress(ui: &mut egui::Ui, view: &Value, seconds: u64) -> Option<Action> {
     let mut action = None;
@@ -838,11 +923,14 @@ fn progress(ui: &mut egui::Ui, view: &Value, seconds: u64) -> Option<Action> {
         }
         for (index, step) in steps.iter().enumerate() {
             let status = step["status"].as_str().unwrap_or("waiting");
-            let color = match status { "done" | "advised" => HONEY, "failed" => DANGER, _ => MUTED };
+            let color = match status { "done" | "advised" => HONEY, "failed" | "blocked" => DANGER, _ => MUTED };
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(step["who"].as_str().unwrap_or_default()).strong());
                 ui.label(egui::RichText::new(status).small().color(color));
+                if status != "waiting" {
+                    ui.label(egui::RichText::new(duration_label(view, index)).small().color(MUTED));
+                }
             });
             let task = step["task"].as_str().unwrap_or_default();
             ui.add(egui::Label::new(egui::RichText::new(hive_mind::memory::truncate(task, 220)).color(MUTED)).wrap());
@@ -1126,4 +1214,21 @@ mod tests {
         screen.key(egui::Key::Enter, egui::Modifiers::NONE);
         assert_eq!(screen.app.history.len(), 1);
     }
+}
+
+#[test]
+fn agent_panel_renders_with_and_without_server_timers() {
+    let ctx = egui::Context::default();
+    let mut view = json!({
+        "coordinator": "Lead", "phase": "Building",
+        "steps": [{"status":"working","who":"A","task":"Update settings"},
+                  {"status":"waiting","who":"B","task":"Verify changes"}],
+        "routes": ["Lead → A · assigned"]
+    });
+    assert!(duration_label(&view, 0).is_empty());
+    view["elapsed"] = json!([72, 0]);
+    assert_eq!(duration_label(&view, 0), "1:12");
+    let _ = ctx.run(egui::RawInput::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| monitor(ui, &view));
+    });
 }

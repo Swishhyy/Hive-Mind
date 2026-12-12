@@ -1,0 +1,52 @@
+# Team execution and live activity
+
+## Follow a chat
+
+On a wide chat pane (880 points or more), a team turn opens a resizable panel on the right. The panel shows the current orchestrator, current phase, running and queued assignments, and the eight most recent handoffs. For a narrower window, check the inline task list. Expand a report there to see the result.
+
+Each timer counts wall time since that specialist started its attempt. Waiting for approval or capacity does not count. A replacement starts at zero. A handoff records dispatch or return through the team engine. It does not imply a separate model call or a direct conversation between agents. Tool activity depends on provider support. The panel uses existing status polls and closes when the turn ends. Expand **Team activity** below the latest reply to see durations and handoffs for a turn that finished while you were watching. This compact recap is kept in desktop memory only.
+
+## Set up a team
+
+1. Choose an orchestrator to answer routine questions and assign work. The advisor is optional.
+2. For major changes, use a dedicated `planner` for architecture. Developers receive a bounded summary of earlier reports.
+3. Assign implementation to one or more developers. Shared-folder CLI assignments run one at a time unless isolated.
+4. Add a dedicated `reviewer` for a final check. Ask it to identify what it could verify directly.
+
+Only assigned roles run. In each batch, dedicated planners go first, general workers follow and dedicated reviewers go last. An agent with multiple specialist roles stays in the general group. Planning and review request read-only folder access and omit extra editor tools. The orchestrator's optional report review is separate. Its follow-ups share the original task count budget.
+
+## Incomplete work
+
+A specialist can return `BLOCKED: reason` at the start of its report. A blocked or failed assignment stops later stages after the current batch settles. A failed head review also prevents automatic commits. The desktop stores the partial report in chat. Inspect the changes before retrying. Local edits are preserved. A successful report alone does not prove the project compiles.
+
+The turn API adds `coordinator`, `elapsed` (seconds indexed like `steps`) and `routes`. Handle `partial` as a terminal state with an answer. The last 24 handoffs are retained per turn.
+
+## Retry an interrupted chat
+
+After a specialist returns, the server saves a short progress note next to that chat's history. Resend the same unanswered message in the same chat to include that note as context. The team is asked to check files before repeating work. This is a fresh attempt, not a replay of commands. Attach files again when needed. A different message or a saved answer clears the note.
+
+A replacement waits for its own concurrency slot. After a quota error the worker skips fallback aliases with the same recognized CLI, account and model for that assignment. Separate models may still share provider limits.
+
+## Parallel development
+
+Enable **Advanced → Parallel development** to use separate Git checkouts for eligible chat assignments. Use a clean repository root with at least one commit, at least two independent file-capable CLI assignments, no attached editor tools and a parallel limit of two or higher. Other batches use the normal queue. Git worktrees also affect scheduled runs.
+
+Workers start from the same revision. Hive-Mind checks for overlapping paths, changed branch history and changes in the original folder, then checks and applies one combined patch. This leaves the original index alone. Automatic commits, if enabled, happen later. Keep automatic commits disabled if you need to run a build yourself first. Git patch checks do not run project tests.
+
+Inspect retained checkouts with `git worktree list`. They take disk space and may contain uncommitted files. Keep `.hive/` out of version control. Review changes before removing checkouts. Git worktrees are not a sandbox.
+
+## Scheduled runs
+
+Scheduled runs use explicit dependencies and can use isolated worktrees. Dependency summaries split three quarters of the reference budget evenly. Remaining space goes to vault notes. Empty or blocked replies fail the task. Dependent tasks wait for successful completion.
+
+## Check a build
+
+Run `cargo test --all-targets`. With a disposable workspace, delegate a design, a code change and a review. Confirm the developer receives the design and the reviewer sees the developer's report. Repeat with a worker returning `BLOCKED: missing input`. Check that the review never starts, the partial report survives reopening the chat, and Git HEAD is unchanged. Try a narrow window and a takeover to check the timers.
+
+## Ponytail
+
+Open **Advanced → Code optimization** and click **PonyTail V5** to view the upstream project. The switch defaults to **On** for new and existing workspaces. Turn it off to omit the prompt from subsequent requests. The corresponding setting is `team.ponytail`.
+
+Hive-Mind includes the guidance for agents with the coder, planner or reviewer role in chat and scheduled work. Coordinating and advising do not add the prompt. It encourages reuse and small complete changes without dropping requested work or tests.
+
+Hive-Mind bundles an adaptation of the [compact Ponytail prompt](https://github.com/dietrichgebert/ponytail/blob/4b36f09c2754e7663f93afe1ee8b79b684e59356/AGENTS.md) by DietrichGebert under its [MIT license](../third-party/ponytail/LICENSE). The adaptation keeps structured team replies intact. No plugin install, background hooks, usage tracking or additional model calls are required. This integration uses the default coding approach only.

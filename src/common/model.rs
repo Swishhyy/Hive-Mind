@@ -138,6 +138,8 @@ fn default_depth()->usize{3}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Team {
+    /// Use Ponytail for implementation, planning and review.
+    pub ponytail: bool,
     pub head: Option<String>,
     /// A stronger model the head may consult.
     pub advisor: Option<String>,
@@ -153,7 +155,7 @@ pub struct Team {
 }
 impl Default for Team {
     fn default() -> Self {
-        Self { head: None, advisor: None, head_reviews: true, follow_ups: 2, preferred: BTreeMap::new(), leader: None }
+        Self { ponytail: true, head: None, advisor: None, head_reviews: true, follow_ups: 2, preferred: BTreeMap::new(), leader: None }
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -184,4 +186,13 @@ pub struct Run {
     pub assistant: String,
     pub objective: String,
     pub tasks: Vec<Task>,
+}
+
+#[test]
+fn ponytail_defaults_on_and_respects_opt_out() {
+    let mut team: Team = serde_json::from_str(r#"{"head":"sol"}"#).unwrap();
+    assert!(team.ponytail);
+    team.ponytail = false;
+    let saved = serde_json::to_value(team).unwrap();
+    assert!(!serde_json::from_value::<Team>(saved).unwrap().ponytail);
 }

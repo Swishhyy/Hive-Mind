@@ -334,8 +334,40 @@ impl App {
             });
         }
         let replying = self.replying();
-        let mut save_limits = None;
+        let mut save_advanced = None;
         if let Some(draft) = &mut self.config {
+            card(ui, |ui| {
+                ui.strong("Code optimization");
+                ui.horizontal(|ui| {
+                    ui.hyperlink_to("PonyTail V5", "https://github.com/dietrichgebert/ponytail");
+                    let mut on = draft["team"]["ponytail"].as_bool().unwrap_or(true);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let label = if on { "On" } else { "Off" };
+                        if ui.add_enabled(!replying, egui::Button::new(label).selected(on)
+                            .corner_radius(14).min_size(egui::vec2(58.0, 26.0))).clicked() {
+                            on = !on;
+                            if !draft["team"].is_object() { draft["team"] = json!({}); }
+                            draft["team"]["ponytail"] = json!(on);
+                            self.config_text = serde_json::to_string_pretty(draft).unwrap_or_default();
+                            save_advanced = Some(draft.clone());
+                        }
+                    });
+                });
+                ui.label(egui::RichText::new("Keep changes small and reuse existing code. Applies to coders, planners and reviewers.").small().color(MUTED));
+                ui.collapsing("Ponytail license", |ui| {
+                    ui.label(include_str!("../../third-party/ponytail/LICENSE"));
+                });
+            });
+            card(ui, |ui| {
+                ui.strong("Parallel development");
+                let mut isolate = draft["git_worktrees"].as_bool().unwrap_or(false);
+                if ui.add_enabled(!replying, egui::Checkbox::new(&mut isolate, "Isolate CLI developers in Git worktrees")).changed() {
+                    draft["git_worktrees"] = json!(isolate);
+                    self.config_text = serde_json::to_string_pretty(draft).unwrap_or_default();
+                    save_advanced = Some(draft.clone());
+                }
+                ui.label(egui::RichText::new("Requires a clean repository. Worker checkouts stay in .hive/worktrees for inspection.").small().color(MUTED));
+            });
             card(ui, |ui| {
                 ui.strong("Usage limits");
                 ui.label(egui::RichText::new("Stop using an AI once its account has used this much.").color(MUTED));
@@ -355,10 +387,10 @@ impl App {
                 }
                 ui.label(egui::RichText::new("The next AI with the same role takes over. If there is none, you are asked first.").color(MUTED).small());
                 if changed { self.config_text = serde_json::to_string_pretty(draft).unwrap_or_default(); }
-                if ui.add_enabled(!replying, egui::Button::new("Save limits")).clicked() { save_limits = Some(draft.clone()); }
+                if ui.add_enabled(!replying, egui::Button::new("Save limits")).clicked() { save_advanced = Some(draft.clone()); }
             });
         }
-        if let Some(config) = save_limits {
+        if let Some(config) = save_advanced {
             let path = self.path("config");
             self.start(ctx, "config_saved", Method::PUT, path, Some(config));
         }

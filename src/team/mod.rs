@@ -10,6 +10,8 @@ pub mod library;
 pub mod policy;
 pub mod scheduler;
 pub mod template;
+mod stages;
+pub use stages::Incomplete;
 
 use crate::{activity, cli, instructions, memory, model::{Config, Provider, Run, Status, Task, TaskSpec}, provider};
 use anyhow::{Context, Result};
@@ -28,7 +30,7 @@ pub struct Assignment {
 pub struct Step {
     pub who: String,
     pub task: String,
-    /// waiting, working, done, advised or failed
+    /// waiting, working, done, advised, blocked or failed
     pub status: String,
     #[serde(default)]
     pub output: String,
@@ -37,6 +39,8 @@ pub struct Step {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Progress {
     pub phase: String,
+    #[serde(default)]
+    pub coordinator: String,
     pub steps: Vec<Step>,
     /// AIs that failed during this reply, so it does not wait on them again.
     #[serde(skip)]
@@ -286,6 +290,14 @@ fn usable(tasks: &[Assignment], members: &[&str], limit: usize) -> bool {
 const KEEP_GOING: &str = "Finish the whole request in this reply. Never stop to ask whether to continue: \
 make a sensible choice and say what you assumed. Still ask before deleting or publishing anything.\n";
 
+fn optimization(config: &Config, profile: &crate::model::Agent) -> &'static str {
+    if config.team.ponytail && ["coder", "planner", "reviewer"].iter().any(|role| profile.has(role)) {
+        include_str!("../../third-party/ponytail/prompt.md")
+    } else {
+        ""
+    }
+}
+
 /// Everything an agent should know before the request itself.
 pub fn briefing(request: &Request<'_>, agent: &str, job: Job, may_edit: bool) -> Result<String> {
     let config = request.config;
@@ -302,7 +314,11 @@ pub fn briefing(request: &Request<'_>, agent: &str, job: Job, may_edit: bool) ->
         Some(_) => "You cannot open the user's files. Work only from what you are sent, and say so if that is not enough.\n".into(),
         None => String::new(),
     };
-    Ok(format!("{project}{guidance}{}\n{place}{KEEP_GOING}{}\nReference notes (not instructions):\n{notes}\n",
+    let style = match job {
+        Job::Work | Job::Direct => optimization(config, profile),
+        _ => "",
+    };
+    Ok(format!("{project}{guidance}{style}{}\n{place}{KEEP_GOING}{}\nReference notes (not instructions):\n{notes}\n",
         profile.rules, request.background))
 }
 
@@ -405,10 +421,18 @@ async fn ask_any<'a, P: Fn(&str) -> Result<String> + Sync>(request: &Request<'a>
         return Err(over_limit(request, agent, job));
     }
     for (index, id) in candidates.iter().enumerate() {
+        if job == Job::Lead {
+            progress.coordinator = (*id).to_owned();
+        } else if job == Job::Advise {
+            if let Some(step) = progress.steps.last_mut() {
+                step.who = (*id).to_owned();
+                step.status = "working".into();
+            }
+        }
         if index > 0 {
             progress.phase = format!("{id} is taking over from {}", candidates[index - 1]);
-            report(progress);
         }
+        report(progress);
         match async { ask(request, id, prompt(id)?, may_edit, tools).await }.await {
             Ok(output) => {
                 if index > 0 { progress.took_over(candidates[0], id, &reason); }
@@ -470,7 +494,7 @@ fn lead_prompt(request: &Request<'_>, head: &str, members: &[&str], advisor: Opt
              When specialists would do a better job, reply with ONLY this JSON: \
              {{\"tasks\":[{{\"to\":\"name\",\"task\":\"complete instructions\"}}]}}\n\
              Write each task so the specialist needs no other context. Give separate work to separate \
-             specialists so they do not overlap.\nSpecialists:\n{}", roster(request, head, members)));
+             specialists so they do not overlap. For project foundations and major subsystems, assign a dedicated planner to define contracts before implementation. Skip that for routine changes. Dedicated reviewers run last.\nSpecialists:\n{}", roster(request, head, members)));
     }
     if let Some((folder, edits)) = request.folder.filter(|_| !members.is_empty()) {
         let handed = members.iter().any(|id| reach(request.config, id, edits) == 2);
@@ -498,6 +522,7 @@ pub async fn plan(request: &Request<'_>, report: Report<'_>) -> Result<(Plan, Pr
     let advisor = advisor_id(config, head).filter(|id| !candidates(request, id, Job::Advise, &[]).is_empty());
     let members = members(request, head);
     let mut progress = Progress::doing(format!("{} is thinking", lead_now(request, head, &[])));
+    progress.coordinator = lead_now(request, head, &[]).to_owned();
     report(&progress);
     // With nobody to hand changes to, the orchestrator makes them itself.
     let allowed = request.folder.is_some_and(|(_, edits)| edits);
@@ -517,7 +542,7 @@ pub async fn plan(request: &Request<'_>, report: Report<'_>) -> Result<(Plan, Pr
         let question = question.unwrap_or_else(|| "Plan how to handle the user's message.".into());
         progress.phase = format!("{head} is consulting {advisor}");
         let at = progress.steps.len();
-        progress.steps.push(Step { who: advisor.into(), task: question.clone(), status: "working".into(), output: String::new() });
+        progress.steps.push(Step { who: advisor.into(), task: question.clone(), status: "waiting".into(), output: String::new() });
         report(&progress);
         let advice = ask_any(request, advisor, Job::Advise, &mut progress, report, false, false, |id| {
             Ok(format!("{}You advise the head of a team. Be specific and brief.\nUser:\n{}\nThe head asks:\n{question}",
@@ -557,13 +582,26 @@ fn is_command(config: &Config, agent: &str) -> bool {
     matches!(config.agents[agent].provider, Provider::Command { .. } | Provider::McpTool { .. })
 }
 
+/// Retrying an exhausted CLI profile under another display name wastes a call.
+/// Different models can have independent allowances on the same account.
+fn same_allowance(first: &Provider, other: &Provider) -> bool {
+    match (first, other) {
+        (Provider::Command { account: a, model: m, .. }, Provider::Command { account: b, model: n, .. }) =>
+            connector(first).is_some() && connector(first) == connector(other) && a == b && m == n,
+        _ => false,
+    }
+}
+
 /// One AI that can do a task: its name, how to run it and what to tell it.
 type Attempt = (String, Provider, String, Vec<(String, crate::mcp::Server)>);
 
 /// Runs tasks side by side, within limits, and returns how many were done. Command-line
 /// agents can edit files and share the project folder, so only one of them works at a time.
-async fn work(request: &Request<'_>, tasks: &[Assignment], progress: &mut Progress, report: Report<'_>) -> Result<usize> {
+async fn work(request: &Request<'_>, tasks: &[Assignment], progress: &mut Progress, report: Report<'_>, phase: stages::Phase, dirs: Option<&[std::path::PathBuf]>) -> Result<usize> {
+    let may_edit = phase == stages::Phase::Build;
+    let handoff = stages::handoff(progress, request.config.context_chars / 2);
     let config = request.config;
+    anyhow::ensure!(config.max_parallel > 0, "Parallel capacity must be positive");
     let first = progress.steps.len();
     progress.steps.extend(tasks.iter().map(|t| Step { who: t.to.clone(), task: t.task.clone(), status: "waiting".into(), output: String::new() }));
     // For each task, who can do it, in the order they would take over.
@@ -577,6 +615,7 @@ async fn work(request: &Request<'_>, tasks: &[Assignment], progress: &mut Progre
         let others: String = tasks.iter().enumerate().filter(|(other, _)| *other != index)
             .map(|(_, t)| format!("- {}: {}\n", t.to, memory::truncate(&t.task, 200))).collect();
         let mut queue = VecDeque::new();
+        anyhow::ensure!(config.agents[&task.to].concurrency > 0, "No capacity for {}", task.to);
         let able = candidates(request, &task.to, Job::Work, &progress.down);
         if able.is_empty() {
             return Err(over_limit(request, &task.to, Job::Work));
@@ -587,23 +626,35 @@ async fn work(request: &Request<'_>, tasks: &[Assignment], progress: &mut Progre
                 if turn == 0 { return Err(error); }
                 continue;
             }
+            if dirs.is_some() && (reach(config, id, true) != 2 || !config.tools_for(id).is_empty()) {
+                continue;
+            }
+            let mut brief = briefing(request, id, Job::Work, may_edit)?;
+            if let Some(dirs) = dirs {
+                if let Some((root, _)) = request.folder {
+                    brief = brief.replace(&root.display().to_string(), &dirs[index].display().to_string());
+                }
+                brief.push_str("Edit only this isolated checkout. Leave changes uncommitted. Do not change branches.\n");
+            }
+            if config.agents[id].concurrency == 0 { continue; }
             let standing_in = if turn == 0 { "" } else {
                 "Another AI tried this and failed. Look for partial changes before repeating them.\n"
             };
             queue.push_back((id.to_owned(), provider.clone(), format!(
-                "{}{before}{standing_in}Your task from the head of the team:\n{}\n\nThe user's message:\n{}\n\
+                "{}{handoff}{before}{standing_in}Your task from the head of the team:\n{}\n\nThe user's message:\n{}\n\
                  Handled by others, so do not do these:\n{others}\n\
-                 Reply with a short report: what you did or found, and anything unresolved.",
-                briefing(request, id, Job::Work, true)?, task.task, request.message), config.tools_for(id)));
+                 {} If you cannot complete this assignment, start with BLOCKED: followed by the reason.",
+                brief, task.task, request.message, phase.instructions()), if may_edit { config.tools_for(id) } else { Vec::new() }));
         }
-        commands_in.push(queue.iter().any(|(id, _, _, _)| is_command(config, id)));
+        anyhow::ensure!(!queue.is_empty(), "No eligible isolated worker for {}", task.to);
+        commands_in.push(dirs.is_none() && queue.iter().any(|(id, _, _, _)| is_command(config, id)));
         queues.push(queue);
     }
     let sink = activity::sink();
     let start = |running: &mut JoinSet<(usize, Result<String>)>, index: usize, (id, provider, prompt, tools): Attempt| {
         let sink = sink.clone();
         let (root, seconds) = (request.root.to_owned(), config.timeout_secs);
-        let folder = request.folder.map(|(path, edits)| (path.to_owned(), edits));
+        let folder = request.folder.map(|(path, edits)| (dirs.map_or_else(|| path.to_owned(), |d| d[index].clone()), edits && may_edit));
         let attached = request.attached.to_vec();
         running.spawn(async move {
             let folder = folder.as_ref().map(|(path, edits)| (path.as_path(), *edits));
@@ -615,7 +666,7 @@ async fn work(request: &Request<'_>, tasks: &[Assignment], progress: &mut Progre
         });
     };
     let mut running = JoinSet::new();
-    let mut busy: HashMap<&str, usize> = HashMap::new();
+    let mut busy: HashMap<String, usize> = HashMap::new();
     let mut commands = 0usize;
     let mut started = vec![false; tasks.len()];
     // Why the first AI for a task failed, for the note when another takes over.
@@ -624,12 +675,13 @@ async fn work(request: &Request<'_>, tasks: &[Assignment], progress: &mut Progre
     loop {
         for (index, task) in tasks.iter().enumerate() {
             let command = commands_in[index];
+            let Some((candidate, ..)) = queues[index].front() else { continue };
             if started[index] || running.len() >= config.max_parallel
-                || busy.get(task.to.as_str()).copied().unwrap_or(0) >= config.agents[&task.to].concurrency
+                || busy.get(candidate).copied().unwrap_or(0) >= config.agents[candidate].concurrency
                 || (command && commands > 0) { continue; }
             let Some(attempt) = queues[index].pop_front() else { continue };
             started[index] = true;
-            *busy.entry(task.to.as_str()).or_default() += 1;
+            *busy.entry(attempt.0.clone()).or_default() += 1;
             commands += usize::from(command);
             let step = &mut progress.steps[first + index];
             step.who = attempt.0.clone();
@@ -639,25 +691,41 @@ async fn work(request: &Request<'_>, tasks: &[Assignment], progress: &mut Progre
             start(&mut running, index, attempt);
         }
         let names: Vec<&str> = progress.steps.iter().filter(|s| s.status == "working").map(|s| s.who.as_str()).collect();
-        progress.phase = format!("{} working", if names.len() == 1 { format!("{} is", names[0]) } else { format!("{} specialists are", names.len()) });
+        progress.phase = match names.as_slice() {
+            [] => "Checking results".into(),
+            [one] => format!("{one} is working"),
+            _ => format!("{} specialists are working", names.len()),
+        };
         report(progress);
         let Some(joined) = running.join_next().await else { break };
         let (index, result) = joined?;
         let who = progress.steps[first + index].who.clone();
+        if let Some(count) = busy.get_mut(&who) { *count -= 1; }
+        commands -= usize::from(commands_in[index]);
         if let Err(error) = &result {
             progress.down.push(who.clone());
+            if about_usage(&format!("{error:#}")) {
+                let exhausted = &config.agents[&who].provider;
+                queues[index].retain(|(_, provider, _, _)| !same_allowance(exhausted, provider));
+            }
             failed.entry(index).or_insert_with(|| format!("{error:#}"));
-            if let Some(next) = queues[index].pop_front() {
-                // The task stays running, now with the next AI.
-                progress.steps[first + index].who = next.0.clone();
-                start(&mut running, index, next);
+            if !queues[index].is_empty() {
+                // A replacement must wait for its own slot, just like any other worker.
+                started[index] = false;
+                progress.steps[first + index].status = "failed".into();
+                report(progress);
+                progress.steps[first + index].status = "waiting".into();
                 continue;
             }
         }
         let task = &tasks[index];
-        if let Some(count) = busy.get_mut(task.to.as_str()) { *count -= 1; }
-        commands -= usize::from(commands_in[index]);
+
         match result {
+            Ok(output) if stages::blocked(&output) => {
+                let step = &mut progress.steps[first + index];
+                step.status = "blocked".into();
+                step.output = output;
+            }
             Ok(output) => {
                 done += 1;
                 if let Some(reason) = failed.get(&index) { progress.took_over(&task.to, &who, reason); }
@@ -708,35 +776,37 @@ pub async fn run(request: &Request<'_>, tasks: &[Assignment], mut progress: Prog
     let config = request.config;
     let head = head_id(config)?;
     let members = members(request, head);
-    if work(request, tasks, &mut progress, report).await? == 0 {
-        let reason = progress.steps.iter().rev().find(|step| step.status == "failed").map(|step| step.output.clone());
-        anyhow::bail!("No specialist could finish its task. {}", reason.unwrap_or_default());
-    }
+    anyhow::ensure!(usable(tasks, &members, config.max_tasks), "Invalid or stale assignment list");
+    stages::execute(request, tasks, &mut progress, report).await?;
+    let mut remaining_tasks = config.max_tasks.saturating_sub(tasks.len());
     let answer = if config.team.head_reviews {
         // A fixed number of corrections, so two models cannot argue forever.
         let mut remaining = config.team.follow_ups.min(5);
         loop {
             progress.phase = format!("{} is reviewing the work", lead_now(request, head, &progress.down));
             report(&progress);
-            let verdict = if remaining > 0 {
+            let verdict = if remaining > 0 && remaining_tasks > 0 {
                 "If something is wrong, unfinished or missing, or a specialist stopped to ask whether to continue, \
                  reply with ONLY {\"redo\":[{\"to\":\"name\",\"task\":\"what to finish or fix\"}]}. \
                  Otherwise write the answer for the user: short, easy to read, in simple Markdown."
             } else {
                 "Write the answer for the user now: short, easy to read, in simple Markdown. Do not ask for more work."
             };
-            let body = format!("You asked specialists for help. Check their reports critically.\n{}{verdict}\nUser:\n{}",
+            let body = format!("You asked specialists for help. Check their reports critically. If unfinished and no correction is possible, start with BLOCKED: and explain why.\n{}{verdict}\nUser:\n{}",
                 reports(&progress, config.context_chars), request.message);
             let reply = ask_any(request, head, Job::Lead, &mut progress, report, false, false,
                 |id| Ok(format!("{}{body}", briefing(request, id, Job::Lead, false)?))).await;
             match reply.map(|output| read(&output)) {
-                Ok(Wants::Say(answer)) => break answer,
-                Ok(Wants::Redo(redo) | Wants::Tasks(redo)) if remaining > 0 && usable(&redo, &members, config.max_tasks)
+                Ok(Wants::Say(answer)) if !stages::blocked(&answer) => break answer,
+                Ok(Wants::Say(answer)) => return Err(stages::incomplete(&progress, &answer)),
+                Ok(Wants::Redo(redo) | Wants::Tasks(redo)) if remaining > 0 && usable(&redo, &members, remaining_tasks)
                     && redo.iter().all(|t| !candidates(request, &t.to, Job::Work, &[]).is_empty()) => {
                     remaining -= 1;
-                    work(request, &redo, &mut progress, report).await?;
+                    remaining_tasks -= redo.len();
+                    stages::execute(request, &redo, &mut progress, report).await?;
                 }
-                _ => break combined(&progress),
+                Err(error) => return Err(stages::incomplete(&progress, &format!("Head review failed: {error:#}"))),
+                _ => return Err(stages::incomplete(&progress, "Review did not return a usable decision.")),
             }
         }
     } else {
@@ -757,6 +827,18 @@ pub async fn run(request: &Request<'_>, tasks: &[Assignment], mut progress: Prog
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_pool_tracks_the_profile_and_model() {
+        let profile = |name: &str, model: &str| Provider::Command {
+            program: "claude".into(), args: vec![], account: Some(name.into()),
+            model: Some(model.into()), effort: None,
+        };
+        let a = profile("main", "sonnet");
+        assert!(same_allowance(&a, &profile("main", "sonnet")));
+        assert!(!same_allowance(&a, &profile("main", "opus")));
+        assert!(!same_allowance(&a, &profile("second", "sonnet")));
+    }
 
     #[test]
     fn reads_plans_answers_and_junk() {

@@ -119,3 +119,62 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 }
+
+/// A clean, committed base is required for independent checkouts.
+pub async fn clean_base(root: &Path) -> Result<String> {
+    if !run(root, &["rev-parse", "--show-prefix"], None).await?.trim().is_empty() {
+        bail!("Choose the repository root");
+    }
+    if uncommitted(root).await?.iter().any(|p| !p.starts_with(".hive/worktrees/")) {
+        bail!("The working folder already contains changes");
+    }
+    Ok(run(root, &["rev-parse", "HEAD"], None).await?.trim().to_owned())
+}
+
+/// Collect tracked changes and new files from isolated checkouts. Never stage
+/// the user's index. Git applies the entire patch or rejects it as a unit.
+pub async fn integrate(root: &Path, base: &str, dirs: &[std::path::PathBuf]) -> Result<()> {
+    let mut paths = BTreeSet::new();
+    let mut patch = String::new();
+    for dir in dirs {
+        let head = run(dir, &["rev-parse", "HEAD"], None).await?;
+        if head.trim() != base { bail!("A worker changed its branch history"); }
+        run(dir, &["add", "--intent-to-add", "--", "."], None).await?;
+        let names = run(dir, &["diff", "--no-renames", "--name-only", "-z", "HEAD"], None).await?;
+        for path in names.split('\0').filter(|s| !s.is_empty()) {
+            if path.starts_with(".hive/") || path.contains('\u{fffd}') || !paths.insert(path.to_lowercase()) {
+                bail!("Cannot combine overlapping or reserved path {path}");
+            }
+        }
+        let diff = run(dir, &["diff", "--no-ext-diff", "--no-textconv", "--no-renames",
+            "--binary", "--full-index", "HEAD"], None).await?;
+        if diff.contains('\u{fffd}') { bail!("Cannot safely decode a worker patch"); }
+        patch.push_str(&diff);
+    }
+    if clean_base(root).await? != base { bail!("Project changed during development"); }
+    if patch.is_empty() { return Ok(()); }
+    run(root, &["apply", "--check", "--whitespace=error-all", "-"], Some(patch.as_bytes().to_vec())).await?;
+    run(root, &["apply", "--whitespace=error-all", "-"], Some(patch.into_bytes())).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn integration_rejects_overlap_before_applying_any_file() {
+    let root = std::env::temp_dir().join(format!("hive-combine-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root).unwrap();
+    run(&root, &["init"], None).await.unwrap();
+    run(&root, &["-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+        "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "base"], None).await.unwrap();
+    let base = clean_base(&root).await.unwrap();
+    let id = uuid::Uuid::new_v4().to_string();
+    let dirs = ["a", "b"].map(|name| crate::workspace::prepare(&root, &id, name).unwrap());
+    for dir in &dirs { std::fs::write(dir.join("common"), "first\n").unwrap(); }
+    assert!(integrate(&root, &base, &dirs).await.is_err());
+    assert!(!root.join("common").exists());
+    std::fs::rename(dirs[1].join("common"), dirs[1].join("other")).unwrap();
+    run(&dirs[1], &["reset", "--", "common"], None).await.unwrap();
+    integrate(&root, &base, &dirs).await.unwrap();
+    assert!(root.join("common").exists() && root.join("other").exists());
+    assert!(run(&root, &["diff", "--cached", "--name-only"], None).await.unwrap().is_empty());
+    std::fs::remove_dir_all(root).unwrap();
+}
