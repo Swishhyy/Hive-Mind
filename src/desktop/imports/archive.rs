@@ -28,37 +28,70 @@ pub(super) async fn download(input: String) -> Result<Vec<u8>> {
     Ok(data)
 }
 
-pub(super) fn local(path: &Path) -> Result<Vec<Value>> {
+pub(super) fn local(path: &Path) -> Result<Found> {
     let mut data = Vec::new();
     fs::File::open(path)?.take((MAX + 1) as u64).read_to_end(&mut data)?;
     unpack(data)
 }
 
-pub(super) fn unpack(data: Vec<u8>) -> Result<Vec<Value>> {
+/// Settings files are only read from a tool's own folder or the top: other projects use these names too.
+fn portable_file(path: &Path) -> bool {
+    let folder = path.parent().and_then(Path::file_name).and_then(|n| n.to_str());
+    match path.file_name().and_then(|n| n.to_str()).unwrap_or("") {
+        "SKILL.md" | ".mcp.json" | "mcp.json" | "mcp_config.json" => true,
+        "config.toml" => matches!(folder, None | Some(".codex" | ".grok")),
+        "settings.json" => matches!(folder, None | Some(".claude" | ".gemini")),
+        _ => false,
+    }
+}
+
+pub(super) fn unpack(data: Vec<u8>) -> Result<Found> {
     if data.len() > MAX { bail!("ZIP exceeds 16 MiB"); }
     let mut zip = zip::ZipArchive::new(Cursor::new(data))?;
     if zip.len() > 4096 { bail!("Too many files. Choose a smaller plugin folder."); }
-    let mut found = Vec::new();
+    let mut found = Found::default();
     let mut budget = 4_000_000;
+    let mut others = Vec::new();
+    let mut skills = Vec::new();
     for i in 0..zip.len() {
-        let file = zip.by_index(i)?;
-        let Some(path) = file.enclosed_name() else { continue };
-        if !file.is_file() || file.size() > 256_000 || path.components().count() > 6 { continue; }
-        let leaf = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        if !matches!(leaf, "SKILL.md" | ".mcp.json" | "mcp.json" | "mcp_config.json") { continue; }
-        let mut text = String::new();
-        file.take(256_001).read_to_string(&mut text)?;
-        if text.len() > 256_000 || text.len() > budget { bail!("Plugin text is too large"); }
-        budget -= text.len();
-        if leaf == "SKILL.md" {
-            let name = path.parent().and_then(Path::file_name).and_then(|n| n.to_str()).unwrap_or("imported");
-            found.push(json!({"kind":"skill","name":name,"body":text}));
-        } else if let Ok(items) = serde_json::from_str(&text).context("Invalid MCP JSON").and_then(|v| portable(&v)) {
-            found.extend(items);
+        let file = match zip.by_index(i) {
+            Ok(file) => file,
+            Err(error) => { found.notes.push(format!("An entry could not be read: {error}")); continue; }
+        };
+        let Some(path) = file.enclosed_name() else {
+            found.notes.push("An entry pointing outside the archive was skipped".into());
+            continue;
+        };
+        if !file.is_file() { continue; }
+        if !portable_file(&path) { others.push(path); continue; }
+        let shown = path.display().to_string();
+        if file.size() > 256_000 || path.components().count() > 6 {
+            found.notes.push(format!("{shown}: too large or nested too deeply"));
+            continue;
         }
-        if found.len() >= 64 { break; }
+        let mut text = String::new();
+        if let Err(error) = file.take(256_001).read_to_string(&mut text) {
+            found.notes.push(format!("{shown}: {error}"));
+            continue;
+        }
+        if text.len() > 256_000 || text.len() > budget {
+            found.notes.push(format!("{shown}: plugin text limit reached"));
+            continue;
+        }
+        budget -= text.len();
+        if path.ends_with("SKILL.md") { skills.extend(path.parent().map(Path::to_owned)); }
+        if let Err(error) = parse(&path, &text, &mut found) { found.notes.push(format!("{shown}: {error}")); }
     }
-    if found.is_empty() { bail!("No portable SKILL.md or supported MCP definitions found"); }
+    for name in ["hooks", "commands", "agents"] {
+        let count = others.iter().filter(|path| path.components().any(|part| part.as_os_str() == name)).count();
+        if count > 0 { found.notes.push(format!("{name}/ is not imported ({count} files)")); }
+    }
+    for skill in skills {
+        if others.iter().any(|path| path.starts_with(&skill)) {
+            let name = skill.file_name().and_then(|n| n.to_str()).unwrap_or("Skill");
+            found.notes.push(format!("{name}: only SKILL.md is installed, its other files are left out"));
+        }
+    }
     Ok(found)
 }
 
@@ -78,12 +111,18 @@ mod tests {
     #[test]
     fn reads_skills_without_extracting_hooks() {
         let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
-        for file in ["repo/skills/hello/SKILL.md","repo/hooks/start.sh","../outside/SKILL.md"] {
+        for (file, text) in [("repo/skills/hello/SKILL.md", &b"Example"[..]), ("repo/skills/hello/ref.md", b"More"),
+            ("repo/skills/binary/SKILL.md", b"\xff\xfe"), ("repo/hooks/start.sh", b"echo"), ("../outside/SKILL.md", b"Example"),
+            ("repo/.codex/config.toml", b"[mcp_servers.build]\ncommand='build'"), ("repo/.cargo/config.toml", b"[build]")] {
             writer.start_file(file, zip::write::SimpleFileOptions::default()).unwrap();
-            writer.write_all(b"Example").unwrap();
+            writer.write_all(text).unwrap();
         }
-        let items = unpack(writer.finish().unwrap().into_inner()).unwrap();
-        assert_eq!(items.len(), 1);
-        assert_eq!(items[0]["name"], "hello");
+        let found = unpack(writer.finish().unwrap().into_inner()).unwrap();
+        let names: Vec<_> = found.items.iter().map(|item| item["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["hello", "build"]);
+        let notes = found.notes.join("|");
+        for expected in ["outside the archive", "binary", "hooks/ is not imported (1 files)", "hello: only SKILL.md"] {
+            assert!(notes.contains(expected), "{notes}");
+        }
     }
 }

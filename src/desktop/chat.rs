@@ -1124,6 +1124,11 @@ mod tests {
         assert!(screen.app.page == Page::Advanced);
         assert!(screen.app.turn.is_none() && screen.app.history.is_empty());
         assert!(screen.app.input.is_empty());
+        screen.app.page = Page::Chat;
+        screen.app.input = "Here is the handoff:\n```text\n/hive-import {\"skills\":[]}\n```".into();
+        screen.app.send_message(&screen.ctx);
+        assert!(screen.app.page == Page::Advanced);
+        assert!(screen.app.turn.is_none() && screen.app.history.is_empty());
     }
 
     #[test]

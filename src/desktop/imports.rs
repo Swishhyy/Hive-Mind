@@ -5,7 +5,7 @@ use anyhow::{bail, Context, Result};
 use eframe::egui;
 use reqwest::Method;
 use serde_json::{Value, json};
-use std::{fs, path::Path};
+use std::{collections::HashSet, fs, path::Path};
 
 const PROMPT: &str = r#"Prepare a portable handoff for Hive-Mind from the project information you can actually access. Output only /hive-import followed by one JSON object like this:
 {"skills":[{"name":"project-context","body":"Compact Markdown covering goals, decisions, conventions, tests and unfinished work"}],"mcpServers":{}}
@@ -16,107 +16,248 @@ pub(super) struct Import {
     pub(super) open: bool,
     draft: String,
     repo: String,
-    pending: Option<std::sync::mpsc::Receiver<Result<Vec<Value>>>>,
+    pending: Option<std::sync::mpsc::Receiver<Result<Found>>>,
     items: Vec<String>,
+    notes: Vec<String>,
     notice: String,
 }
 
-fn read(path: &Path) -> Result<String> {
+/// What a source offered, and what was left out of it and why.
+#[derive(Default)]
+struct Found {
+    items: Vec<Value>,
+    notes: Vec<String>,
+}
+
+const FILE_MAX: u64 = 1_000_000;
+const SHOWN: usize = 64;
+const LEFT_OUT: [&str; 7] = ["env", "env_vars", "headers", "http_headers", "env_http_headers", "bearer_token_env_var", "cwd"];
+const ADDRESS: [&str; 3] = ["serverUrl", "httpUrl", "url"];
+
+fn read(path: &Path, max: u64) -> Result<String> {
     let meta = fs::symlink_metadata(path)?;
-    if !meta.is_file() || meta.len() > 1_000_000 { bail!("Choose a regular file under 1 MB"); }
+    if !meta.is_file() || meta.len() > max { bail!("Choose a regular file under {} MB", max / 1_000_000); }
     Ok(fs::read_to_string(path)?)
 }
 
+/// Codex and Grok tables, in the JSON shape the rest of the importer reads.
 fn from_toml(raw: &str) -> Result<Value> {
     let doc = raw.parse::<toml_edit::DocumentMut>().map_err(|_| anyhow::anyhow!("Invalid TOML"))?;
-    let servers = doc.get("mcp_servers").and_then(|v| v.as_table_like()).context("No mcp_servers table")?;
-    let mut result = json!({"mcpServers":{}});
+    let mut result = json!({});
+    let Some(servers) = doc.get("mcp_servers").and_then(|v| v.as_table_like()) else { return Ok(result) };
     for (name, item) in servers.iter() {
         let Some(table) = item.as_table_like() else { continue };
-        if table.get("enabled").and_then(|v| v.as_bool()) == Some(false) { continue; }
         let mut entry = json!({});
         for key in ["command", "url"] {
             if let Some(value) = table.get(key).and_then(|v| v.as_str()) { entry[key] = json!(value); }
         }
         if let Some(args) = table.get("args").and_then(|v| v.as_array()) {
-            entry["args"] = json!(args.iter().map(|v| v.as_str().context("Use string arguments")).collect::<Result<Vec<_>>>()?);
+            entry["args"] = args.iter().map(|v| v.as_str().map_or(Value::Null, |s| json!(s))).collect();
+        }
+        if table.get("enabled").and_then(|v| v.as_bool()) == Some(false) { entry["enabled"] = json!(false); }
+        // Only that these exist is passed on, so the note can say they were left out.
+        for key in LEFT_OUT {
+            if table.get(key).is_some() { entry[key] = json!(true); }
         }
         result["mcpServers"][name] = entry;
     }
     Ok(result)
 }
 
-fn portable(value: &Value) -> Result<Vec<Value>> {
-    let mut items = Vec::new();
+fn looks_secret(arg: &str) -> bool {
+    let arg = arg.to_ascii_lowercase();
+    ["token", "secret", "password", "apikey", "api_key", "api-key", "bearer "].iter().any(|word| arg.contains(word))
+        || ["sk-", "ghp_", "github_pat_"].iter().any(|start| arg.starts_with(start))
+}
+
+/// `gemini`: in Gemini's settings.json a plain `url` means the older SSE transport.
+fn portable(value: &Value, gemini: bool, found: &mut Found) {
     for skill in value["skills"].as_array().into_iter().flatten() {
-        if let (Some(name), Some(body)) = (skill["name"].as_str(), skill["body"].as_str()) {
-            items.push(json!({"kind":"skill","name":name,"body":body}));
+        match (skill["name"].as_str(), skill["body"].as_str()) {
+            (Some(name), Some(body)) => found.items.push(json!({"kind":"skill","name":name,"body":body})),
+            _ => found.notes.push("A skill without a name and body was skipped".into()),
         }
     }
     let servers = ["mcpServers","mcp_servers","servers"].iter().find_map(|k| value[*k].as_object())
+        // A bare map of servers. `type: command` is a status line or hook in a settings file, not a server.
         .or_else(|| value.as_object().filter(|map| !map.is_empty() && map.values().all(|item|
-            item["command"].is_string() || item["url"].is_string() || item["httpUrl"].is_string())));
-    if let Some(servers) = servers {
-        for (name, server) in servers {
-            if server["disabled"] == true || server["enabled"] == false { continue; }
-            if let Some(url) = server["url"].as_str().or(server["httpUrl"].as_str()) {
-                let Ok(address) = reqwest::Url::parse(url) else { continue };
-                if address.query().is_some() || address.fragment().is_some() || !address.username().is_empty()
-                    || address.password().is_some() || !matches!(address.scheme(), "http" | "https") { continue; }
-                items.push(json!({"kind":"mcp","name":name,"url":url}));
-            } else if let Some(cmd) = server["command"].as_str() {
-                let args = server.get("args").cloned().unwrap_or(json!([]));
-                items.push(json!({"kind":"mcp","name":name,"command":cmd,"args":args}));
-            }
+            item["type"] != "command" && (item["command"].is_string() || ADDRESS.iter().any(|k| item[*k].is_string())))));
+    for (name, server) in servers.into_iter().flatten() {
+        let excluded = value["mcp"]["excluded"].as_array().is_some_and(|list| list.iter().any(|v| v == name.as_str()));
+        if excluded || server["disabled"] == true || server["enabled"] == false {
+            found.notes.push(format!("{name}: disabled where it came from, not imported"));
+            continue;
         }
+        let item = if let Some(url) = ADDRESS.iter().find_map(|k| server[*k].as_str()) {
+            let plain = reqwest::Url::parse(url).is_ok_and(|a| a.query().is_none() && a.fragment().is_none()
+                && a.username().is_empty() && a.password().is_none() && matches!(a.scheme(), "http" | "https"));
+            if !plain {
+                found.notes.push(format!("{name}: not a plain http(s) address (it may carry credentials), not imported"));
+                continue;
+            }
+            let mut item = json!({"kind":"mcp","name":name,"url":url});
+            if server["type"] == "sse" || (gemini && server["type"].is_null() && server["url"].is_string() && server["httpUrl"].is_null()) {
+                item["sse"] = json!(true);
+            }
+            item
+        } else if let Some(command) = server["command"].as_str() {
+            let args = server.get("args").cloned().unwrap_or(json!([]));
+            let Some(list) = args.as_array().filter(|list| list.iter().all(Value::is_string)) else {
+                found.notes.push(format!("{name}: arguments must be a list of text, not imported"));
+                continue;
+            };
+            if list.iter().filter_map(Value::as_str).any(looks_secret) {
+                found.notes.push(format!("{name}: an argument looks like a secret. Remove it before installing"));
+            }
+            json!({"kind":"mcp","name":name,"command":command,"args":args})
+        } else {
+            found.notes.push(format!("{name}: no command or address, not imported"));
+            continue;
+        };
+        if LEFT_OUT.iter().any(|k| !server[*k].is_null()) {
+            found.notes.push(format!("{name}: environment, header and folder settings were left out. Set them under Tools & MCP"));
+        }
+        found.items.push(item);
     }
-    if items.is_empty() { bail!("No portable skills or supported MCP definitions found"); }
-    Ok(items)
 }
 
-fn scan(path: &Path) -> Result<Vec<Value>> {
-    if path.is_file() {
-        if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip")) { return archive::local(path); }
-        let raw = read(path)?;
-        return match path.extension().and_then(|s| s.to_str()) {
-            Some("toml") => portable(&from_toml(&raw)?),
-            Some("md") => {
-                let name = if path.ends_with("SKILL.md") { path.parent().and_then(Path::file_name) } else { path.file_stem() };
-                Ok(vec![json!({"kind":"skill","name":name.and_then(|n| n.to_str()).unwrap_or("imported"),"body":raw})])
-            }
-            _ => portable(&serde_json::from_str(&raw).context("Expected JSON, TOML or Markdown")?),
-        };
+/// One text file, whether it came from disk or an archive.
+fn parse(path: &Path, raw: &str, found: &mut Found) -> Result<()> {
+    let is = |ext: &str| path.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext));
+    let leaf = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let folder = path.parent().and_then(Path::file_name).and_then(|n| n.to_str());
+    if is("md") {
+        let name = if leaf.eq_ignore_ascii_case("SKILL.md") { folder } else { path.file_stem().and_then(|n| n.to_str()) };
+        found.items.push(json!({"kind":"skill","name":name.unwrap_or("imported"),"body":raw}));
+    } else if is("toml") {
+        portable(&from_toml(raw)?, false, found);
+    } else if is("json") {
+        let value = serde_json::from_str(raw).context("Invalid JSON")?;
+        portable(&value, leaf == "settings.json" && folder == Some(".gemini"), found);
+    } else {
+        bail!("Expected JSON, TOML or Markdown");
     }
-    let mut found = Vec::new();
-    for name in ["SKILL.md", ".mcp.json", "mcp.json", "mcp_config.json", "settings.json", "config.toml", "config.json"] {
-        let file = path.join(name);
-        if file.is_file() {
-            if let Ok(items) = scan(&file) { found.extend(items); }
-        }
+    Ok(())
+}
+
+/// Reads one file found in a folder. A bad one is reported and the rest carry on.
+fn add(base: &Path, file: &Path, max: u64, found: &mut Found) {
+    if !file.is_file() { return; }
+    if let Err(error) = read(file, max).and_then(|raw| parse(file, &raw, found)) {
+        found.notes.push(format!("{}: {error}", file.strip_prefix(base).unwrap_or(file).display()));
+    }
+}
+
+fn folder(path: &Path, found: &mut Found) -> Result<()> {
+    for name in ["SKILL.md", ".mcp.json", "mcp.json", "mcp_config.json", "config/mcp_config.json",
+        "settings.json", "config.toml", "config.json"] {
+        add(path, &path.join(name), FILE_MAX, found);
+    }
+    for name in ["hooks", "commands", "agents"] {
+        if path.join(name).is_dir() { found.notes.push(format!("{name}/ is not imported: only skills and MCP definitions are")); }
+    }
+    if path.join("SKILL.md").is_file() && fs::read_dir(path)?.count() > 1 {
+        found.notes.push("Only SKILL.md is installed. The skill's other files are left out".into());
     }
     let nested = path.join("skills");
     let root = if nested.is_dir() { nested.as_path() } else { path };
-    if fs::symlink_metadata(root)?.is_dir() {
-        for entry in fs::read_dir(root)?.take(256).flatten() {
-            if !entry.file_type()?.is_dir() { continue; }
-            let file = entry.path().join("SKILL.md");
-            if file.is_file() {
-                if let Ok(items) = scan(&file) { found.extend(items); }
-            }
-            if found.len() >= 64 { break; }
+    for (index, entry) in fs::read_dir(root)?.flatten().enumerate() {
+        if index == 256 { found.notes.push("Only the first 256 skill folders were read".into()); break; }
+        let file = entry.path().join("SKILL.md");
+        if !file.is_file() { continue; }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !entry.file_type()?.is_dir() {
+            found.notes.push(format!("{name}: linked folder, not followed. Choose it directly"));
+            continue;
+        }
+        add(path, &file, FILE_MAX, found);
+        if fs::read_dir(entry.path())?.count() > 1 {
+            found.notes.push(format!("{name}: only SKILL.md is installed, its other files are left out"));
         }
     }
-    if found.is_empty() { bail!("No portable entries found. Choose the skills directory or an MCP configuration file."); }
+    Ok(())
+}
+
+fn scan(path: &Path) -> Result<Found> {
+    if path.is_file() && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip")) { return archive::local(path); }
+    let mut found = Found::default();
+    if path.is_file() { parse(path, &read(path, FILE_MAX)?, &mut found)?; }
+    else { folder(path, &mut found)?; }
     Ok(found)
 }
 
+/// Where each tool keeps user-wide skills and servers, relative to the home folder.
+const PROFILES: [(&str, &[&str]); 4] = [
+    ("Claude", &[".claude", ".claude.json"]),
+    ("Codex", &[".codex", ".agents"]),
+    ("Gemini", &[".gemini", ".agents"]),
+    ("Grok", &[".grok", ".agents"]),
+];
+
+fn profile(home: &Path, places: &[&str]) -> Result<Found> {
+    let mut found = Found::default();
+    for place in places {
+        let path = home.join(place);
+        if path.is_dir() { folder(&path, &mut found)?; continue; }
+        // Claude's file also holds history, so it can be far larger than a settings file.
+        add(home, &path, 16 * FILE_MAX, &mut found);
+        let value: Value = read(&path, 16 * FILE_MAX).ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok()).unwrap_or_default();
+        if value["projects"].as_object().into_iter().flatten()
+            .any(|(_, project)| project["mcpServers"].as_object().is_some_and(|m| !m.is_empty())) {
+            found.notes.push("Claude servers added for a single project are not imported. Paste them or choose that project's .mcp.json".into());
+        }
+    }
+    Ok(found)
+}
+
+/// Strips the opening of a Markdown code fence.
+fn unfence(text: &str) -> &str {
+    let text = text.trim_start();
+    match text.strip_prefix("```") {
+        Some(rest) => rest.split_once(['\n', ' ']).map_or(rest, |(_, body)| body).trim_start(),
+        None => text,
+    }
+}
+
+/// What follows `/hive-import`, wherever an AI's reply put it. Anything found here must not reach a model.
+fn envelope(text: &str) -> Option<&str> {
+    unfence(text).strip_prefix("/hive-import").or_else(|| text.match_indices("/hive-import")
+        .map(|(at, marker)| &text[at + marker.len()..])
+        .find(|rest| unfence(rest).starts_with('{')))
+}
+
+/// Skill names are folders, which Windows treats as the same in any case.
+fn key(item: &Value) -> String {
+    let name = item["name"].as_str().unwrap_or("");
+    match item["kind"].as_str() {
+        Some("skill") => format!("skill/{}", name.to_ascii_lowercase()),
+        _ => format!("mcp/{name}"),
+    }
+}
+
+/// Why the server would refuse this entry, checked against the text as edited.
+fn problem(item: &Value, taken: &HashSet<String>) -> Option<&'static str> {
+    if !hive_mind::team::library::valid_id(item["name"].as_str().unwrap_or("")) {
+        return Some("rename: 1–64 letters, digits, - or _");
+    }
+    taken.contains(&key(item)).then_some("name already in use")
+}
+
 impl Import {
-    fn preview(&mut self, result: Result<Vec<Value>>) {
+    fn preview(&mut self, result: Result<Found>) {
         self.items.clear();
+        self.notes.clear();
         self.notice = match result {
-            Ok(items) => {
-                self.items = items.iter().take(64).map(|item| serde_json::to_string_pretty(item).unwrap()).collect();
-                format!("{} entries shown (up to 64). Review each before installing.", self.items.len())
+            Ok(found) => {
+                let total = found.items.len();
+                self.items = found.items.iter().take(SHOWN).map(|item| serde_json::to_string_pretty(item).unwrap()).collect();
+                self.notes = found.notes;
+                match total {
+                    0 => "No portable skills or supported MCP definitions found".into(),
+                    n if n > SHOWN => format!("Showing {SHOWN} of {n} entries. Choose a smaller folder for the rest."),
+                    n => format!("{n} entries. Review each before installing."),
+                }
             }
             Err(e) => e.to_string(),
         };
@@ -124,18 +265,21 @@ impl Import {
 
     fn paste(&mut self) {
         self.pending = None;
-        let text = self.draft.trim().trim_start_matches("```json").trim_start_matches("```")
-            .trim().trim_start_matches("/hive-import").trim().trim_end_matches("```").trim();
-        let result = serde_json::from_str(text).context("Paste the JSON handoff from your AI").and_then(|v| portable(&v));
-        if result.is_ok() { self.draft.clear(); }
+        // Plain JSON is taken whole, even when a skill inside it mentions the command.
+        let plain = unfence(&self.draft).starts_with('{');
+        let text = envelope(&self.draft).filter(|_| !plain).unwrap_or(&self.draft);
+        let json = &text[text.find('{').unwrap_or(0)..];
+        let result = serde_json::Deserializer::from_str(json).into_iter::<Value>().next()
+            .and_then(Result::ok).context("Paste the JSON handoff from your AI")
+            .map(|value| { let mut found = Found::default(); portable(&value, false, &mut found); found });
+        if result.as_ref().is_ok_and(|found| !found.items.is_empty()) { self.draft.clear(); }
         self.preview(result);
     }
 }
 
 impl App {
     pub(super) fn review_import(&mut self, ctx: &egui::Context) -> bool {
-        let text = self.input.trim_start().trim_start_matches("```json").trim_start_matches("```").trim_start();
-        if !text.starts_with("/hive-import") { return false; }
+        if envelope(&self.input).is_none() { return false; }
         self.importer.pending = None;
         self.importer.open = true;
         self.importer.draft = std::mem::take(&mut self.input);
@@ -163,6 +307,11 @@ impl App {
 
     pub(super) fn import_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let ready = !self.replying() && self.pending.is_none() && !self.project.is_empty();
+        let mut taken: HashSet<String> = self.skills.iter().filter_map(|s| s["id"].as_str())
+            .map(|name| key(&json!({"kind":"skill","name":name})))
+            .chain(self.config.iter().filter_map(|c| c["mcp_servers"].as_object()).flat_map(|servers| servers.keys())
+                .map(|name| key(&json!({"kind":"mcp","name":name}))))
+            .collect();
         let form = &mut self.importer;
         let mut selected = None;
         if let Some(rx) = &form.pending {
@@ -180,12 +329,15 @@ impl App {
         header.show(ui, |ui| {
             ui.label("Claude Code, Codex, Gemini / Antigravity and Grok Build");
             if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
+                let home = Path::new(&home);
                 ui.horizontal_wrapped(|ui| {
-                    for (name, dir) in [("Claude", ".claude"), ("Codex", ".codex"), ("Gemini", ".gemini"), ("Grok", ".grok")] {
-                        let path = Path::new(&home).join(dir);
-                        if path.is_dir() && ui.small_button(format!("Scan {name}")).on_hover_text(path.display().to_string()).clicked() {
+                    for (name, places) in PROFILES {
+                        let paths: Vec<_> = places.iter().map(|place| home.join(place)).filter(|path| path.exists()).collect();
+                        if paths.is_empty() { continue; }
+                        let hover = paths.iter().map(|path| path.display().to_string()).collect::<Vec<_>>().join("\n");
+                        if ui.small_button(format!("Scan {name}")).on_hover_text(hover).clicked() {
                             form.pending = None;
-                            form.preview(scan(&path));
+                            form.preview(profile(home, places));
                         }
                     }
                 });
@@ -197,6 +349,7 @@ impl App {
                     let (tx, rx) = std::sync::mpsc::channel();
                     form.pending = Some(rx);
                     form.items.clear();
+                    form.notes.clear();
                     form.notice = "Reading public repository…".into();
                     let url = form.repo.clone();
                     Self::runtime().spawn(async move {
@@ -225,16 +378,31 @@ impl App {
                 if ui.button("Clear").clicked() { *form = Import::default(); }
             });
             ui.label(&form.notice);
+            if !form.notes.is_empty() {
+                egui::CollapsingHeader::new(format!("Left out or needs attention ({})", form.notes.len()))
+                    .id_salt("import-notes").default_open(true).show(ui, |ui| {
+                        egui::ScrollArea::vertical().id_salt("import-notes-list").max_height(140.0)
+                            .show(ui, |ui| for note in &form.notes { ui.label(note); });
+                    });
+            }
             if !form.items.is_empty() {
                 ui.label(egui::RichText::new("Check text and arguments for secrets. Only install trusted items. MCP commands can run when connected.").color(HONEY));
                 ui.label(format!("Destination: {} on {}", self.project, if self.client_only { "connected server" } else { "this workspace" }));
             }
             for (index, raw) in form.items.iter_mut().enumerate() {
-                let name = serde_json::from_str::<Value>(raw).unwrap_or_default();
-                let label = format!("{} · {}", name["kind"].as_str().unwrap_or("Edit"), name["name"].as_str().unwrap_or("Invalid JSON"));
+                let item = serde_json::from_str::<Value>(raw).unwrap_or_default();
+                let mut label = format!("{} · {}", item["kind"].as_str().unwrap_or("Edit"), item["name"].as_str().unwrap_or("Invalid JSON"));
+                if item["sse"] == true { label.push_str(" · SSE"); }
+                let problem = item.is_object().then(|| problem(&item, &taken)).flatten();
+                match problem {
+                    Some(problem) => label = format!("{label} — {problem}"),
+                    None if item.is_object() => { taken.insert(key(&item)); }
+                    None => {}
+                }
                 egui::CollapsingHeader::new(label).id_salt(("import", index)).show(ui, |ui| {
                     ui.add(egui::TextEdit::multiline(raw).code_editor().desired_width(f32::INFINITY));
-                    if ui.add_enabled(ready && name.is_object(), egui::Button::new("Install in Hive-Mind")).clicked() { selected = Some(name); }
+                    let allowed = ready && item.is_object() && problem.is_none();
+                    if ui.add_enabled(allowed, egui::Button::new("Install in Hive-Mind")).clicked() { selected = Some(item); }
                 });
             }
         });
@@ -247,10 +415,18 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn found(value: Value) -> Found {
+        let mut found = Found::default();
+        portable(&value, false, &mut found);
+        found
+    }
+
     #[test]
     fn flat_mcp_files_and_pasted_context_are_portable() {
-        let items = portable(&json!({"docs":{"command":"docs"},"old":{"command":"old","disabled":true}})).unwrap();
-        assert_eq!(items.len(), 1);
+        let items = found(json!({"docs":{"command":"docs"},"old":{"command":"old","disabled":true}}));
+        assert_eq!(items.items.len(), 1);
+        assert!(items.notes[0].starts_with("old: disabled"));
         let mut form = Import::default();
         form.draft = r#"/hive-import {"skills":[{"name":"project-context","body":"Run tests"}]}"#.into();
         form.paste();
@@ -259,13 +435,102 @@ mod tests {
     }
 
     #[test]
+    fn a_handoff_is_recognised_however_the_reply_wraps_it() {
+        let body = r#"{"skills":[{"name":"a","body":"Use /hive-import later"}]}"#;
+        for text in [format!("/hive-import {body}"), format!("```json\n/hive-import\n{body}\n```"),
+            format!("Here is your handoff:\n\n```text\n/hive-import {body}\n```\nAnything else?"),
+            format!("Sure.\n/hive-import\n```json\n{body}\n```"), "/hive-import oops".into()] {
+            assert!(envelope(&text).is_some(), "{text}");
+        }
+        for text in ["What does /hive-import do?", PROMPT, "hello"] {
+            assert!(envelope(text).is_none(), "{text}");
+        }
+        let mut form = Import::default();
+        form.draft = format!("Here you go:\n```\n/hive-import {body}\n```\nDone.");
+        form.paste();
+        assert_eq!(form.items.len(), 1);
+        form.draft = r#"{"skills":[{"name":"a","body":"Paste /hive-import {json} here"}]}"#.into();
+        form.paste();
+        assert_eq!(form.items.len(), 1);
+        assert!(found(json!({"statusLine":{"type":"command","command":"status"}})).items.is_empty());
+    }
+
+    #[test]
     fn import_only_picks_portable_configuration() {
-        let v = from_toml("[mcp_servers.docs]\ncommand='docs'\nargs=['read']\nenv={TOKEN='private'}").unwrap();
-        let items = portable(&v).unwrap();
-        assert_eq!(items[0]["args"][0], "read");
-        assert!(!items[0].to_string().contains("private"));
-        let v = json!({"mcpServers":{"x":{"httpUrl":"https://example.org/mcp","headers":{"Authorization":"private"}}}});
-        assert!(!portable(&v).unwrap()[0].to_string().contains("private"));
-        assert!(portable(&json!({"mcpServers":{"x":{"url":"https://example.org/?token=private"}}})).is_err());
+        let docs = found(from_toml("[mcp_servers.docs]\ncommand='docs'\nargs=['read']\nenv={TOKEN='private'}\n[mcp_servers.off]\ncommand='x'\nenabled=false").unwrap());
+        assert_eq!(docs.items.len(), 1);
+        assert_eq!(docs.items[0]["args"][0], "read");
+        assert!(docs.notes.iter().any(|note| note.starts_with("docs: environment")));
+        let headers = found(json!({"mcpServers":{"x":{"httpUrl":"https://example.org/mcp","headers":{"Authorization":"private"}}}}));
+        let unsafe_url = found(json!({"mcpServers":{"x":{"url":"https://example.org/?token=private"}}}));
+        let bad_args = found(json!({"mcpServers":{"x":{"command":"a","args":[1]}}}));
+        assert!(unsafe_url.items.is_empty() && bad_args.items.is_empty());
+        for part in [&docs, &headers, &unsafe_url] {
+            assert!(!format!("{:?}{:?}", part.items, part.notes).contains("private"));
+        }
+        let secret = found(json!({"mcpServers":{"x":{"command":"a","args":["--api-key=abc123"]}}}));
+        assert!(secret.notes[0].contains("looks like a secret") && !secret.notes[0].contains("abc123"));
+    }
+
+    #[test]
+    fn each_tools_remote_keys_keep_their_transport() {
+        let item = |server: Value, gemini| {
+            let mut found = Found::default();
+            portable(&json!({"mcpServers":{"x":server}}), gemini, &mut found);
+            found.items.remove(0)
+        };
+        let url = "https://example.org/mcp";
+        assert_eq!(item(json!({"serverUrl":url}), false)["url"], url);
+        assert_eq!(item(json!({"type":"sse","url":url}), false)["sse"], true);
+        assert_eq!(item(json!({"url":url}), true)["sse"], true);
+        assert!(item(json!({"httpUrl":url}), true)["sse"].is_null());
+        assert!(item(json!({"url":url}), false)["sse"].is_null());
+        let mut excluded = Found::default();
+        portable(&json!({"mcpServers":{"x":{"command":"a"}},"mcp":{"excluded":["x"]}}), true, &mut excluded);
+        assert!(excluded.items.is_empty());
+    }
+
+    #[test]
+    fn profile_folders_are_read_and_problems_reported() {
+        let home = std::env::temp_dir().join(format!("hive-import-{}", uuid::Uuid::new_v4()));
+        let write = |file: &str, text: &str| {
+            let path = home.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        };
+        write(".claude/skills/review/SKILL.md", "Review");
+        write(".claude/skills/review/scripts/run.sh", "echo");
+        write(".claude/hooks/start.sh", "echo");
+        write(".claude/settings.json", "{}");
+        write(".claude.json", r#"{"mcpServers":{"docs":{"command":"docs"}},"projects":{"a":{"mcpServers":{"local":{"command":"l"}}}}}"#);
+        write(".codex/config.toml", "[mcp_servers.build]\ncommand='build'");
+        write(".agents/skills/shared/SKILL.md", "Shared");
+        write(".gemini/settings.json", "not json");
+        write(".gemini/config/mcp_config.json", r#"{"mcpServers":{"anti":{"serverUrl":"https://example.org/mcp"}}}"#);
+        let names = |tool: &str| {
+            let places = PROFILES.iter().find(|(name, _)| *name == tool).unwrap().1;
+            let found = profile(&home, places).unwrap();
+            let mut names: Vec<_> = found.items.iter().map(|item| item["name"].as_str().unwrap().to_owned()).collect();
+            names.sort();
+            (names.join(","), found.notes.join("|"))
+        };
+        let (claude, notes) = names("Claude");
+        assert_eq!(claude, "docs,review");
+        for expected in ["hooks/", "review: only SKILL.md", "single project"] { assert!(notes.contains(expected), "{notes}"); }
+        assert_eq!(names("Codex").0, "build,shared");
+        let (gemini, notes) = names("Gemini");
+        assert_eq!(gemini, "anti,shared");
+        assert!(notes.contains("settings.json: Invalid JSON"), "{notes}");
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn names_the_server_would_refuse_are_flagged_before_installing() {
+        let taken = HashSet::from(["skill/debugging".to_owned(), "mcp/docs".to_owned()]);
+        let item = |kind: &str, name: &str| json!({"kind":kind,"name":name});
+        assert!(problem(&item("skill", "Debugging"), &taken).is_some());
+        assert!(problem(&item("mcp", "docs"), &taken).is_some());
+        assert!(problem(&item("skill", "my notes"), &taken).is_some());
+        assert!(problem(&item("mcp", "debugging"), &taken).is_none());
     }
 }
