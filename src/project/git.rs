@@ -146,15 +146,17 @@ pub async fn integrate(root: &Path, base: &str, dirs: &[std::path::PathBuf]) -> 
                 bail!("Cannot combine overlapping or reserved path {path}");
             }
         }
+        // The prefixes are spelled out because `diff.noprefix` and friends would change them.
         let diff = run(dir, &["diff", "--no-ext-diff", "--no-textconv", "--no-renames",
-            "--binary", "--full-index", "HEAD"], None).await?;
+            "--src-prefix=a/", "--dst-prefix=b/", "--binary", "--full-index", "HEAD"], None).await?;
         if diff.contains('\u{fffd}') { bail!("Cannot safely decode a worker patch"); }
         patch.push_str(&diff);
     }
     if clean_base(root).await? != base { bail!("Project changed during development"); }
     if patch.is_empty() { return Ok(()); }
-    run(root, &["apply", "--check", "--whitespace=error-all", "-"], Some(patch.as_bytes().to_vec())).await?;
-    run(root, &["apply", "--whitespace=error-all", "-"], Some(patch.into_bytes())).await?;
+    // Trailing spaces are the worker's style, not a reason to throw its work away.
+    run(root, &["apply", "--check", "--whitespace=nowarn", "-"], Some(patch.as_bytes().to_vec())).await?;
+    run(root, &["apply", "--whitespace=nowarn", "-"], Some(patch.into_bytes())).await?;
     Ok(())
 }
 
@@ -177,4 +179,37 @@ async fn integration_rejects_overlap_before_applying_any_file() {
     assert!(root.join("common").exists() && root.join("other").exists());
     assert!(run(&root, &["diff", "--cached", "--name-only"], None).await.unwrap().is_empty());
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn combines_renames_binaries_and_loose_whitespace_under_any_git_settings() {
+    let root = std::env::temp_dir().join(format!("hive-combine-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    run(&root, &["init"], None).await.unwrap();
+    for (key, value) in [("diff.noprefix", "true"), ("core.autocrlf", "false"), ("commit.gpgsign", "false"),
+        ("user.name", "Test"), ("user.email", "test@example.invalid")] {
+        run(&root, &["config", key, value], None).await.unwrap();
+    }
+    std::fs::write(root.join("src/old.rs"), "fn old() {}\n").unwrap();
+    std::fs::write(root.join("src/edit.rs"), "one\n").unwrap();
+    run(&root, &["add", "."], None).await.unwrap();
+    run(&root, &["commit", "-m", "base"], None).await.unwrap();
+    let base = clean_base(&root).await.unwrap();
+    let id = uuid::Uuid::new_v4().to_string();
+    let dirs = ["a", "b"].map(|name| crate::workspace::prepare(&root, &id, name).unwrap());
+    std::fs::rename(dirs[0].join("src/old.rs"), dirs[0].join("src/new.rs")).unwrap();
+    std::fs::write(dirs[0].join("art.bin"), [0u8, 159, 146, 150, 0, 1]).unwrap();
+    std::fs::write(dirs[1].join("src/edit.rs"), "one\ntrailing space \n\n").unwrap();
+
+    // A change of the user's own stops everything before a file is touched.
+    std::fs::write(root.join("notes.txt"), "mine").unwrap();
+    assert!(integrate(&root, &base, &dirs).await.is_err());
+    assert!(!root.join("src/new.rs").exists());
+    std::fs::remove_file(root.join("notes.txt")).unwrap();
+
+    integrate(&root, &base, &dirs).await.unwrap();
+    assert!(root.join("src/new.rs").exists() && !root.join("src/old.rs").exists());
+    assert_eq!(std::fs::read(root.join("art.bin")).unwrap(), [0u8, 159, 146, 150, 0, 1]);
+    assert_eq!(std::fs::read_to_string(root.join("src/edit.rs")).unwrap(), "one\ntrailing space \n\n");
+    std::fs::remove_dir_all(root).ok();
 }

@@ -19,11 +19,18 @@ pub fn prepare(root:&Path,run:&str,task:&str)->Result<PathBuf>{
     if directory.exists(){
         let actual=git(&directory,&["branch","--show-current"])?;
         if actual!=branch{bail!("Existing worktree branch mismatch");}
-        return directory.canonicalize().map_err(Into::into);
+        return Ok(plain(directory.canonicalize()?));
     }
     let path=directory.to_str().context("Worktree path is not valid UTF-8")?;
     git(root,&["worktree","add","-b",&branch,path,"HEAD"])?;
-    directory.canonicalize().map_err(Into::into)
+    Ok(plain(directory.canonicalize()?))
+}
+/// Windows' `\\?\` form of a path, which `cmd.exe` cannot start in, written the ordinary way.
+fn plain(path:PathBuf)->PathBuf{
+    match path.to_str().and_then(|text|text.strip_prefix(r"\\?\")){
+        Some(rest) if !rest.starts_with(r"UNC\")=>PathBuf::from(rest),
+        _=>path,
+    }
 }
 
 #[cfg(test)]
@@ -42,6 +49,7 @@ mod tests{
         fs::write(a.join("one.txt"),"a").unwrap();
         assert!(!b.join("one.txt").exists());assert!(!root.join("one.txt").exists());
         assert_eq!(prepare(&root,&run,"worker-a").unwrap(),a);
+        assert!(!a.to_str().unwrap().starts_with(r"\\?\"));
         fs::remove_dir_all(root).unwrap();
     }
 }
