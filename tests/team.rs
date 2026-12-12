@@ -3,7 +3,7 @@
 use axum::{extract::State, http::StatusCode, routing::post, Json, Router};
 use hive_mind::{model::{Config, Provider}, team::{self, Plan}};
 use serde_json::{json, Value};
-use std::{collections::VecDeque, fs, path::PathBuf, sync::{Arc, Mutex}};
+use std::{collections::{HashMap, VecDeque}, fs, path::PathBuf, sync::{Arc, Mutex}};
 
 #[derive(Default)]
 struct Script {
@@ -13,6 +13,10 @@ struct Script {
     prompts: Vec<String>,
     /// AIs that answer with a server error.
     down: Vec<String>,
+    /// What a specialist says, in order, before it goes back to a plain report.
+    replies: HashMap<String, VecDeque<String>>,
+    /// A file the named specialist writes when it is asked for the given time.
+    writes: Option<(String, usize, PathBuf)>,
 }
 
 async fn model(State(script): State<Arc<Mutex<Script>>>, Json(body): Json<Value>) -> (StatusCode, Json<Value>) {
@@ -26,8 +30,14 @@ async fn model(State(script): State<Arc<Mutex<Script>>>, Json(body): Json<Value>
     let content = match who.as_str() {
         "manager" => script.head.pop_front().unwrap_or_else(|| "nothing scripted".into()),
         "sage" => "Advice: split it in two.".into(),
-        other => format!("report from {other}"),
+        other => script.replies.get_mut(other).and_then(VecDeque::pop_front).unwrap_or_else(|| format!("report from {other}")),
     };
+    if let Some((writer, turn, folder)) = script.writes.clone() {
+        let asked = script.calls.iter().filter(|call| **call == who).count();
+        if who == writer {
+            fs::write(folder.join(if asked >= turn { "fixed" } else { "draft" }), asked.to_string()).unwrap();
+        }
+    }
     (StatusCode::OK, Json(json!({"message": {"content": content}})))
 }
 
@@ -498,4 +508,176 @@ async fn failed_implementation_stops_review_and_preserves_design() {
     assert!(result.to_string().contains("report from designer"));
     assert_eq!(setup.calls(), ["manager", "designer", "researcher"]);
     assert!(setup.script.lock().unwrap().prompts[2].contains("report from designer"));
+}
+
+/// The user's own stages: (box, role or "checks"/"done") and (from, to, when).
+mod staged {
+    use super::*;
+
+    fn draw(setup: &mut Setup, boxes: &[(&str, &str)], arrows: &[(&str, &str, &str)]) {
+        let nodes: Vec<Value> = boxes.iter().enumerate().map(|(index, (id, role))| match *role {
+            "checks" | "done" => json!({"id": id, "kind": role, "start": index == 0}),
+            _ => json!({"id": id, "role": role, "start": index == 0}),
+        }).collect();
+        let edges: Vec<Value> = arrows.iter().map(|(from, to, when)| json!({"from": from, "to": to, "when": when})).collect();
+        setup.config.team.flow = Some(serde_json::from_value(json!({"nodes": nodes, "edges": edges})).unwrap());
+    }
+
+    /// One AI for each role, named after it.
+    fn staff(setup: &mut Setup, roles: &[&str]) {
+        for role in roles {
+            let mut agent = setup.config.agents["researcher"].clone();
+            agent.role = (*role).into();
+            if let Provider::Ollama { model, .. } = &mut agent.provider { *model = (*role).into(); }
+            setup.config.agents.insert((*role).into(), agent);
+        }
+        setup.config.agents.remove("researcher");
+        if !roles.contains(&"reviewer") {
+            setup.config.agents.remove("reviewer");
+        }
+    }
+
+    fn says(setup: &Setup, who: &str, replies: &[&str]) {
+        setup.script.lock().unwrap().replies.insert(who.into(), replies.iter().map(|reply| (*reply).to_owned()).collect());
+    }
+
+    fn prompts(setup: &Setup, who: &str) -> Vec<String> {
+        let script = setup.script.lock().unwrap();
+        script.calls.iter().zip(&script.prompts).filter(|(call, _)| *call == who).map(|(_, prompt)| prompt.clone()).collect()
+    }
+
+    const BRIEF: &str = r#"{"brief":"make the thing"}"#;
+
+    fn build_and_review(setup: &mut Setup) {
+        staff(setup, &["coder", "reviewer"]);
+        draw(setup, &[("build", "coder"), ("review", "reviewer"), ("end", "done")],
+            &[("build", "review", "then"), ("review", "build", "changes"), ("review", "end", "approved")]);
+    }
+
+    #[tokio::test]
+    async fn changes_go_back_with_the_reason_until_the_review_passes() {
+        let mut setup = Setup::new(&[BRIEF, "All done."], false, true).await;
+        build_and_review(&mut setup);
+        says(&setup, "reviewer", &["BLOCKED: no tests", "Fine now."]);
+        let request = team::Request { config: &setup.config, root: &setup.root, message: "build it", background: "",
+            members: &[], folder: None, attached: &[] };
+        let (plan, progress) = team::plan(&request, &|_| {}).await.unwrap();
+        let Plan::Delegate(tasks) = plan else { panic!("the brief was not handed to the flow") };
+        assert_eq!(tasks.iter().map(|task| task.to.as_str()).collect::<Vec<_>>(), ["coder", "reviewer"]);
+        assert_eq!(team::run(&request, &tasks, progress, &|_| {}).await.unwrap(), "All done.");
+        assert_eq!(setup.calls(), ["manager", "coder", "reviewer", "coder", "reviewer", "manager"]);
+        let build = prompts(&setup, "coder");
+        assert!(build[0].contains("make the thing") && build[1].contains("BLOCKED: no tests"), "{build:?}");
+        assert!(prompts(&setup, "reviewer")[0].contains("start your reply with BLOCKED:"));
+    }
+
+    #[tokio::test]
+    async fn a_small_question_never_reaches_the_flow() {
+        let mut setup = Setup::new(&["Four."], false, true).await;
+        build_and_review(&mut setup);
+        assert_eq!(setup.ask("what is 2+2").await.unwrap(), "Four.");
+        assert_eq!(setup.calls(), ["manager"]);
+    }
+
+    #[tokio::test]
+    async fn a_loop_stops_at_the_reply_limit_and_a_problem_without_an_arrow_at_once() {
+        let mut setup = Setup::new(&[BRIEF, BRIEF], false, true).await;
+        build_and_review(&mut setup);
+        setup.config.max_tasks = 4;
+        says(&setup, "reviewer", &["BLOCKED: again", "BLOCKED: again", "BLOCKED: again"]);
+        let error = setup.ask("build it").await.unwrap_err().to_string();
+        assert!(error.contains("more than 4 stages"), "{error}");
+        assert_eq!(setup.calls().len(), 5);
+        draw(&mut setup, &[("review", "reviewer"), ("end", "done")], &[("review", "end", "then")]);
+        says(&setup, "reviewer", &["BLOCKED: broken"]);
+        let error = setup.ask("build it").await.unwrap_err().to_string();
+        assert!(error.contains("no arrow leads on") && error.contains("BLOCKED: broken"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn branches_join_before_the_next_box() {
+        // A head that names specialists instead is still handing out work, so it goes through the flow.
+        let mut setup = Setup::new(&[r#"{"tasks":[{"to":"writer","task":"write about it"}]}"#, "Joined."], false, true).await;
+        staff(&mut setup, &["planner", "coder", "writer", "reviewer"]);
+        draw(&mut setup, &[("plan", "planner"), ("code", "coder"), ("words", "writer"), ("review", "reviewer"), ("end", "done")],
+            &[("plan", "code", "then"), ("plan", "words", "then"), ("code", "review", "then"),
+              ("words", "review", "then"), ("review", "end", "then")]);
+        assert_eq!(setup.ask("do it").await.unwrap(), "Joined.");
+        let calls = setup.calls();
+        assert_eq!(calls.len(), 6, "{calls:?}");
+        assert_eq!((calls[1].as_str(), calls[4].as_str()), ("planner", "reviewer"), "{calls:?}");
+        let review = &prompts(&setup, "reviewer")[0];
+        assert!(review.contains("report from coder") && review.contains("report from writer"), "{review}");
+    }
+
+    #[tokio::test]
+    async fn the_unavailable_arrow_covers_a_limit_and_a_failure_without_passing_either() {
+        let mut setup = Setup::new(&[BRIEF, "Spare.", BRIEF, "Spare.", BRIEF], false, true).await;
+        staff(&mut setup, &["coder", "writer"]);
+        // Holds both roles, so it may stand in for neither the other's box nor its guidance.
+        let boxes = [("build", "coder"), ("spare", "writer"), ("end", "done")];
+        draw(&mut setup, &boxes, &[("build", "end", "then"), ("build", "spare", "unavailable"), ("spare", "end", "then")]);
+        past(&mut setup, &["coder"]);
+        assert_eq!(setup.ask("build it").await.unwrap(), "Spare.");
+        assert_eq!(setup.calls(), ["manager", "writer", "manager"]);
+        setup.config.over.clear();
+        setup.fail("coder");
+        assert!(setup.ask("build it").await.unwrap().starts_with("Spare."));
+        assert_eq!(setup.calls()[3..], ["manager", "coder", "writer", "manager"]);
+        // With no arrow for it, the limit is a question for the user, as it always was.
+        draw(&mut setup, &boxes, &[("build", "end", "then")]);
+        past(&mut setup, &["coder"]);
+        let (message, _) = refused(setup.ask("build it").await);
+        assert!(message.starts_with("coder is unavailable"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn a_box_keeps_to_its_role() {
+        let mut setup = Setup::new(&[BRIEF], false, true).await;
+        staff(&mut setup, &["coder", "reviewer"]);
+        setup.config.agents.get_mut("reviewer").unwrap().more_roles = vec!["coder".into()];
+        draw(&mut setup, &[("review", "reviewer"), ("end", "done")], &[("review", "end", "then")]);
+        setup.fail("reviewer");
+        let error = setup.ask("check it").await.unwrap_err().to_string();
+        assert!(error.contains("no arrow leads on"), "{error}");
+        assert_eq!(setup.calls(), ["manager", "reviewer"]);
+    }
+
+    #[tokio::test]
+    async fn pause_stops_before_the_next_box() {
+        let mut setup = Setup::new(&[BRIEF], false, true).await;
+        build_and_review(&mut setup);
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let error = team::pausable(flag, setup.ask("build it")).await.unwrap_err().to_string();
+        assert!(error.contains("Paused") && setup.calls() == ["manager"], "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_checks_box_sends_failures_back_and_is_not_run_again_after_the_reply() {
+        let mut setup = Setup::new(&[BRIEF, "Passed."], false, true).await;
+        staff(&mut setup, &["coder"]);
+        draw(&mut setup, &[("build", "coder"), ("check", "checks"), ("end", "done")],
+            &[("build", "check", "then"), ("check", "build", "failed"), ("check", "end", "passed")]);
+        let folder = setup.root.join("project");
+        fs::create_dir_all(&folder).unwrap();
+        setup.script.lock().unwrap().writes = Some(("coder".into(), 2, folder.clone()));
+        let (program, flag, line) = if cfg!(windows) {
+            ("cmd", "/c", "echo x>> ..\\runs.log & if not exist fixed exit 1")
+        } else {
+            ("sh", "-c", "echo x >> ../runs.log; test -f fixed")
+        };
+        setup.config.checks = vec![hive_mind::model::Check { program: program.into(), args: vec![flag.into(), line.into()], optional: false }];
+        let request = team::Request { config: &setup.config, root: &setup.root, message: "build it", background: "",
+            members: &[], folder: Some((&folder, true)), attached: &[] };
+        let gate = Arc::new(hive_mind::checks::Gate::open(&setup.config, request.folder).await.unwrap());
+        let answer = team::gated(Some(gate.clone()), async {
+            let (Plan::Delegate(tasks), progress) = team::plan(&request, &|_| {}).await? else { anyhow::bail!("not handed out") };
+            let answer = team::run(&request, &tasks, progress, &|_| {}).await?;
+            team::verify(&request, &gate, "coder", answer, &|_| {}).await
+        }).await.unwrap();
+        assert!(answer.starts_with("Passed.") && answer.contains("passed: exit 0"), "{answer}");
+        assert_eq!(setup.calls(), ["manager", "coder", "coder", "manager"]);
+        assert!(prompts(&setup, "coder")[1].contains("FAILED"));
+        assert_eq!(fs::read_to_string(setup.root.join("runs.log")).unwrap().lines().count(), 2);
+    }
 }

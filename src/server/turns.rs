@@ -358,10 +358,10 @@ fn launch(app: &App, user: &Identity, project: &Project, id: String, mut request
             Arc::new(move |who: &str, what: &str| change(&turns, &id, |turn| turn.view.noted(who, what)))
         };
         // Taken before any AI runs, so checks run only for a reply that changed files.
-        let gate = hive_mind::checks::Gate::open(&config, work.folder).await;
+        let gate = hive_mind::checks::Gate::open(&config, work.folder).await.map(Arc::new);
         // Ok(None) means the plan is waiting for the user.
         let meter = activity::Meter::default();
-        let outcome: Result<Option<String>> = activity::measured(Some(meter.clone()), activity::watched(Some(sink.clone()), "", team::pausable(pause.clone(), async {
+        let outcome: Result<Option<String>> = activity::measured(Some(meter.clone()), activity::watched(Some(sink.clone()), "", team::gated(gate.clone(), team::pausable(pause.clone(), async {
             match (&lead, approved) {
                 (Lead::Direct(agent), _) => {
                     report(&Progress::doing(format!("{agent} is writing")));
@@ -385,7 +385,7 @@ fn launch(app: &App, user: &Identity, project: &Project, id: String, mut request
                     }
                 },
             }
-        }))).await;
+        })))).await;
         // Pressed during the last part: nothing more starts, and nothing is committed.
         let outcome = match outcome {
             Ok(Some(answer)) if pause.load(std::sync::atomic::Ordering::Relaxed) => Err(team::Incomplete(format!(

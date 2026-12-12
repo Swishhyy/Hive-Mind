@@ -121,7 +121,8 @@ impl Flow {
             }
             if node.note.len() > MAX_NOTE { return Err("A box's instruction is too long".into()); }
             if !node.x.is_finite() || !node.y.is_finite() { return Err("A box is placed nowhere".into()); }
-            if node.kind == Kind::Step && (!super::library::valid_id(&node.role) || super::is_lead_role(&node.role)) {
+            if node.kind == Kind::Step && (node.role.trim().is_empty() || node.role.len() > 100
+                || node.role.chars().any(char::is_control) || super::is_lead_role(&node.role)) {
                 return Err("Every step needs a role that does work, not the orchestrator or advisor".into());
             }
         }
@@ -143,6 +144,15 @@ impl Flow {
             }
             if !arrows.insert((&edge.from, &edge.to, edge.when.label())) { return Err("The same arrow is drawn twice".into()); }
         }
+        let done = |id: &str| self.node(id).is_some_and(|node| node.kind == Kind::Done);
+        let mut seen: HashSet<&str> = self.nodes.iter().filter(|node| node.start).map(|node| node.id.as_str()).collect();
+        let mut open: Vec<&str> = seen.iter().copied().collect();
+        while let Some(at) = open.pop() {
+            for edge in self.edges.iter().filter(|edge| edge.from == at) {
+                if seen.insert(&edge.to) { open.push(&edge.to); }
+            }
+        }
+        if !seen.iter().any(|id| done(id)) { return Err("Nothing leads from the start to Done".into()); }
         Ok(())
     }
 
@@ -216,7 +226,8 @@ mod tests {
         good.check().unwrap();
         Flow::default().check().unwrap();
         type Break = (&'static str, fn(&mut Flow));
-        let breaks: [Break; 8] = [
+        let breaks: [Break; 9] = [
+            ("leads from the start", |f| f.edges.retain(|edge| edge.to != "done")),
             ("its own name", |f| f.nodes[1].id = "build".into()),
             ("not the orchestrator", |f| f.nodes[0].role = "orchestrator".into()),
             ("exactly one Done", |f| f.nodes[2].kind = Kind::Checks),

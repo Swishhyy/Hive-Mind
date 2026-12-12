@@ -83,6 +83,8 @@ pub struct Gate {
     checks: Vec<Check>,
     secs: u64,
     before: Snapshot,
+    /// The folder as the checks left it when they last passed, and what they said.
+    passed: std::sync::Mutex<Option<(Snapshot, String)>>,
 }
 
 impl Gate {
@@ -91,16 +93,34 @@ impl Gate {
         let path = folder.filter(|(_, edits)| *edits && !config.checks.is_empty())?.0.to_owned();
         let walked = path.clone();
         let before = tokio::task::spawn_blocking(move || crate::folder::snapshot(&walked)).await.ok()?;
-        Some(Self { folder: path, checks: config.checks.clone(), secs: config.timeout_secs, before })
+        Some(Self { folder: path, checks: config.checks.clone(), secs: config.timeout_secs, before, passed: Default::default() })
     }
 
-    /// None when no file changed, so a question does not start a build.
+    async fn untouched_since(&self, before: Snapshot) -> bool {
+        let path = self.folder.clone();
+        tokio::task::spawn_blocking(move || crate::folder::changed_files(&path, &before))
+            .await.ok().flatten().is_some_and(|files| files.is_empty())
+    }
+
+    /// None when no file changed, so a question does not start a build. With nothing edited
+    /// since they last passed, that result is given again without running them.
     pub async fn run(&self) -> Option<Result<String, String>> {
-        let (path, before) = (self.folder.clone(), self.before.clone());
-        let untouched = tokio::task::spawn_blocking(move || crate::folder::changed_files(&path, &before))
-            .await.ok().flatten().is_some_and(|files| files.is_empty());
-        if untouched { return None; }
-        Some(run(&self.folder, &self.checks, self.secs).await)
+        if self.untouched_since(self.before.clone()).await { return None; }
+        let last = self.passed.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some((then, report)) = last {
+            if self.untouched_since(then).await { return Some(Ok(report)); }
+        }
+        let result = run(&self.folder, &self.checks, self.secs).await;
+        let after = match &result {
+            Ok(report) => {
+                let path = self.folder.clone();
+                tokio::task::spawn_blocking(move || crate::folder::snapshot(&path)).await.ok()
+                    .map(|after| (after, report.clone()))
+            }
+            Err(_) => None,
+        };
+        *self.passed.lock().unwrap_or_else(|e| e.into_inner()) = after;
+        Some(result)
     }
 }
 

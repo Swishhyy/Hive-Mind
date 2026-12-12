@@ -40,7 +40,7 @@ impl Project {
     }
 
     async fn run(&self) -> anyhow::Result<String> {
-        let tasks = ["worker", "tester"].map(|to| Assignment { to: to.into(), task: "Make your file".into() });
+        let tasks = ["worker", "tester"].map(|to| Assignment { to: to.into(), task: "Make your file".into(), ..Assignment::default() });
         let request = team::Request { config: &self.config, root: &self.root, message: "Build it", background: "",
             members: &[], folder: Some((&self.root, true)), attached: &[] };
         team::run(&request, &tasks, Progress::default(), &|_| {}).await

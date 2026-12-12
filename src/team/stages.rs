@@ -104,25 +104,7 @@ pub(super) async fn execute(request: &Request<'_>, tasks: &[Assignment],
         if super::pause_asked() {
             return Err(incomplete(progress, &format!("Paused, as you asked: {finished} of {} assignments were run and nothing more was started. Send \"continue\" to carry on.", tasks.len())));
         }
-        // A diff from an earlier round would describe changes that have since moved on.
-        if phase == Phase::Build { progress.combined.clear(); }
-        let isolated = if phase == Phase::Build { isolate(request, &batch).await? } else { None };
-        let dirs = isolated.as_ref().map(|(_, dirs)| dirs.as_slice());
-        let count = work(request, &batch, progress, report, phase, dirs).await?;
-        if let Some((base, dirs)) = &isolated {
-            let locations = dirs.iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join("\n");
-            let note = format!("Worker checkouts retained for inspection:\n{locations}");
-            if count != batch.len() { return Err(incomplete(progress, &note)); }
-            progress.phase = "Checking and combining worker changes".into();
-            report(progress);
-            let root = request.folder.expect("isolated folder").0;
-            match crate::git::integrate(root, base, dirs).await {
-                Ok(patch) => progress.combined = patch,
-                Err(error) => return Err(incomplete(progress, &format!("Integration stopped: {error:#}\n{note}"))),
-            }
-            progress.notes.push(note);
-        }
-        report(progress);
+        let count = self::batch(request, &batch, progress, report, phase).await?;
         if count == 0 && finished == 0 && !progress.steps.iter().any(|s| s.status == "done" || s.status == "blocked") {
             let reason = progress.steps.iter().rev().find(|s| s.status == "failed")
                 .map(|s| s.output.as_str()).unwrap_or("No report");
@@ -136,6 +118,32 @@ pub(super) async fn execute(request: &Request<'_>, tasks: &[Assignment],
         finished += count;
     }
     Ok(finished)
+}
+
+/// One kind of work run side by side, in checkouts of their own where that is possible.
+/// Returns how many assignments were done.
+pub(super) async fn batch(request: &Request<'_>, batch: &[Assignment], progress: &mut Progress,
+    report: Report<'_>, phase: Phase) -> Result<usize> {
+    // A diff from an earlier round would describe changes that have since moved on.
+    if phase == Phase::Build { progress.combined.clear(); }
+    let isolated = if phase == Phase::Build { isolate(request, batch).await? } else { None };
+    let dirs = isolated.as_ref().map(|(_, dirs)| dirs.as_slice());
+    let count = work(request, batch, progress, report, phase, dirs).await?;
+    if let Some((base, dirs)) = &isolated {
+        let locations = dirs.iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join("\n");
+        let note = format!("Worker checkouts retained for inspection:\n{locations}");
+        if count != batch.len() { return Err(incomplete(progress, &note)); }
+        progress.phase = "Checking and combining worker changes".into();
+        report(progress);
+        let root = request.folder.expect("isolated folder").0;
+        match crate::git::integrate(root, base, dirs).await {
+            Ok(patch) => progress.combined = patch,
+            Err(error) => return Err(incomplete(progress, &format!("Integration stopped: {error:#}\n{note}"))),
+        }
+        progress.notes.push(note);
+    }
+    report(progress);
+    Ok(count)
 }
 
 #[cfg(test)]

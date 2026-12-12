@@ -12,6 +12,7 @@ pub mod policy;
 pub mod scheduler;
 pub mod template;
 mod stages;
+mod walk;
 pub use stages::Incomplete;
 
 use crate::{activity, cli, instructions, memory, model::{Agent, Config, Provider, Run, Status, Task, TaskSpec}, provider};
@@ -25,6 +26,12 @@ use tokio::task::JoinSet;
 pub struct Assignment {
     pub to: String,
     pub task: String,
+    /// The role a box of the flow asks for, so only AIs with it do the work.
+    #[serde(skip)]
+    pub role: Option<String>,
+    /// More for the AI than the short task shown to the user.
+    #[serde(skip)]
+    pub context: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -39,6 +46,8 @@ pub struct Step {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Progress {
+    /// What the orchestrator asked for, when the stages of a flow do the work.
+    pub brief: String,
     pub phase: String,
     #[serde(default)]
     pub coordinator: String,
@@ -203,7 +212,7 @@ fn read(output: &str) -> Wants {
             return Wants::Advice(question.to_owned());
         }
     }
-    if !alone && inner.starts_with('{') && ["\"tasks\"", "\"redo\"", "\"advisor\""].iter().any(|key| inner.contains(key)) {
+    if !alone && inner.starts_with('{') && ["\"tasks\"", "\"redo\"", "\"advisor\"", "\"brief\":"].iter().any(|key| inner.contains(key)) {
         return Wants::Garbled;
     }
     Wants::Say(text.to_owned())
@@ -384,6 +393,20 @@ pub async fn direct(request: &Request<'_>, agent: &str) -> Result<String> {
 
 tokio::task_local! { static PAUSE: std::sync::Arc<std::sync::atomic::AtomicBool>; }
 
+tokio::task_local! { static GATE: std::sync::Arc<crate::checks::Gate>; }
+
+/// Runs `work` with the reply's checks, so a flow's Checks box runs the same ones.
+pub async fn gated<F: std::future::Future>(gate: Option<std::sync::Arc<crate::checks::Gate>>, work: F) -> F::Output {
+    match gate {
+        Some(gate) => GATE.scope(gate, work).await,
+        None => work.await,
+    }
+}
+
+fn gate() -> Option<std::sync::Arc<crate::checks::Gate>> {
+    GATE.try_with(Clone::clone).ok()
+}
+
 /// Runs `work` so that setting `flag` stops it before it starts another part.
 pub async fn pausable<F: std::future::Future>(flag: std::sync::Arc<std::sync::atomic::AtomicBool>, work: F) -> F::Output {
     PAUSE.scope(flag, work).await
@@ -462,6 +485,32 @@ fn candidates<'a>(request: &Request<'a>, agent: &'a str, job: Job, down: &[Strin
         if list.is_empty() { list.push(agent); }
     }
     list
+}
+
+/// Who may take an assignment, in order. One from a flow stays with its role, unless the
+/// user has let other AIs step in and nobody with the role is left.
+fn able<'a>(request: &Request<'a>, task: &'a Assignment, down: &[String]) -> Vec<&'a str> {
+    let mut list = candidates(request, &task.to, Job::Work, down);
+    if let Some(role) = &task.role {
+        let holds = |id: &&str| request.config.agents[*id].has(role);
+        if list.iter().any(holds) {
+            list.retain(holds);
+        } else if !request.config.any_ai {
+            list.clear();
+        }
+    }
+    list
+}
+
+/// The settings with one AI holding only the role it is working in, so the guidance it is
+/// given is that role's and no other.
+fn only_as(config: &Config, agent: &str, role: Option<&str>) -> Option<Config> {
+    let role = role.filter(|role| config.agents.get(agent).is_some_and(|profile| profile.has(role)))?;
+    let mut config = config.clone();
+    let profile = config.agents.get_mut(agent)?;
+    profile.role = role.into();
+    profile.more_roles.clear();
+    Some(config)
 }
 
 /// Who would speak for the orchestrator right now.
@@ -544,9 +593,13 @@ fn roster(request: &Request<'_>, head: &str, members: &[&str]) -> String {
     list
 }
 
-fn lead_prompt(request: &Request<'_>, head: &str, members: &[&str], advisor: Option<&str>, may_consult: bool) -> String {
+fn lead_prompt(request: &Request<'_>, head: &str, members: &[&str], advisor: Option<&str>, may_consult: bool, staged: bool) -> String {
     let mut rules = String::new();
-    if !members.is_empty() {
+    if staged {
+        rules.push_str("You are the head of a team that works in stages the user set up. Answer simple messages yourself, \
+            briefly and clearly. When the message needs real work, or any change to files, reply with ONLY this JSON: \
+            {\"brief\":\"what has to be done, with everything the team needs to know\"}\n");
+    } else if !members.is_empty() {
         rules.push_str(&format!(
             "You are the head of a team. Answer simple messages yourself, briefly and clearly. \
              When specialists would do a better job, reply with ONLY this JSON: \
@@ -554,7 +607,7 @@ fn lead_prompt(request: &Request<'_>, head: &str, members: &[&str], advisor: Opt
              Write each task so the specialist needs no other context. Give separate work to separate \
              specialists so they do not overlap. For project foundations and major subsystems, assign a dedicated planner to define contracts before implementation. Skip that for routine changes. Dedicated reviewers run last.\nSpecialists:\n{}", roster(request, head, members)));
     }
-    if let Some((folder, edits)) = request.folder.filter(|_| !members.is_empty()) {
+    if let Some((folder, edits)) = request.folder.filter(|_| !staged && !members.is_empty()) {
         let handed = members.iter().any(|id| reach(request.config, id, edits) == 2);
         rules.push_str(&format!("The user's files are in {}. Give file work only to specialists that can see them.{}\n",
             folder.display(), match (edits, handed) {
@@ -569,10 +622,23 @@ fn lead_prompt(request: &Request<'_>, head: &str, members: &[&str], advisor: Opt
     format!("{rules}\nUser:\n{}", request.message)
 }
 
+/// With a flow, anything the head hands out is the brief for its stages, however it words it.
+fn handed_out(output: &str) -> Option<String> {
+    match read(output) {
+        Wants::Tasks(tasks) if !tasks.is_empty() => Some(tasks.into_iter().map(|task| task.task).collect::<Vec<_>>().join("\n")),
+        Wants::Say(text) => text.match_indices('{').find_map(|(at, _)| {
+            let value = serde_json::Deserializer::from_str(&text[at..]).into_iter::<Value>().next()?.ok()?;
+            value.get("brief")?.as_str().filter(|brief| !brief.trim().is_empty()).map(str::to_owned)
+        }),
+        _ => None,
+    }
+}
+
 /// Asks the head what to do. This is the only model call for an ordinary message.
 pub async fn plan(request: &Request<'_>, report: Report<'_>) -> Result<(Plan, Progress)> {
     let config = request.config;
     let head = head_id(config)?;
+    let flow = walk::active(request)?;
     if candidates(request, head, Job::Lead, &[]).is_empty() {
         return Err(over_limit(request, head, Job::Lead));
     }
@@ -584,12 +650,16 @@ pub async fn plan(request: &Request<'_>, report: Report<'_>) -> Result<(Plan, Pr
     report(&progress);
     // With nobody to hand changes to, the orchestrator makes them itself.
     let allowed = request.folder.is_some_and(|(_, edits)| edits);
-    let alone = !members.iter().any(|id| reach(config, id, allowed) == 2);
+    // With a flow, changes are the stages' work and never the orchestrator's.
+    let alone = flow.is_none() && !members.iter().any(|id| reach(config, id, allowed) == 2);
     // Likewise the editor tools: the orchestrator uses its own only if no specialist has any.
-    let own_tools = members.iter().all(|id| *id == head || config.tools_for(id).is_empty());
+    let own_tools = flow.is_none() && members.iter().all(|id| *id == head || config.tools_for(id).is_empty());
     let first = ask_any(request, head, Job::Lead, &mut progress, report, alone, own_tools, |id| {
-        Ok(format!("{}{}", briefing(request, id, Job::Lead, alone)?, lead_prompt(request, head, &members, advisor, true)))
+        Ok(format!("{}{}", briefing(request, id, Job::Lead, alone)?, lead_prompt(request, head, &members, advisor, true, flow.is_some())))
     }).await?;
+    if let Some((flow, brief)) = flow.zip(handed_out(&first)) {
+        return walk::planned(request, flow, brief, progress);
+    }
     let question = match read(&first) {
         Wants::Say(answer) => return Ok((Plan::Answer(progress.noted(answer)), progress)),
         Wants::Tasks(tasks) if usable(&tasks, &members, config.max_tasks) => return Ok((Plan::Delegate(tasks), progress)),
@@ -614,8 +684,11 @@ pub async fn plan(request: &Request<'_>, report: Report<'_>) -> Result<(Plan, Pr
                 report(&progress);
                 let second = ask_any(request, head, Job::Lead, &mut progress, report, alone, own_tools, |id| {
                     Ok(format!("{}Advice from {advisor}:\n{advice}\n\n{}",
-                        briefing(request, id, Job::Lead, alone)?, lead_prompt(request, head, &members, Some(advisor), false)))
+                        briefing(request, id, Job::Lead, alone)?, lead_prompt(request, head, &members, Some(advisor), false, flow.is_some())))
                 }).await?;
+                if let Some((flow, brief)) = flow.zip(handed_out(&second)) {
+                    return walk::planned(request, flow, brief, progress);
+                }
                 return Ok(match read(&second) {
                     Wants::Say(answer) => (Plan::Answer(progress.noted(answer)), progress),
                     Wants::Tasks(tasks) if usable(&tasks, &members, config.max_tasks) => (Plan::Delegate(tasks), progress),
@@ -674,7 +747,7 @@ async fn work(request: &Request<'_>, tasks: &[Assignment], progress: &mut Progre
             .map(|(_, t)| format!("- {}: {}\n", t.to, memory::truncate(&t.task, 200))).collect();
         let mut queue = VecDeque::new();
         anyhow::ensure!(config.agents[&task.to].concurrency > 0, "No capacity for {}", task.to);
-        let able = candidates(request, &task.to, Job::Work, &progress.down);
+        let able = able(request, task, &progress.down);
         if able.is_empty() {
             return Err(over_limit(request, &task.to, Job::Work));
         }
@@ -687,7 +760,9 @@ async fn work(request: &Request<'_>, tasks: &[Assignment], progress: &mut Progre
             if dirs.is_some() && !isolatable(config, id) {
                 continue;
             }
-            let mut brief = briefing(request, id, Job::Work, may_edit)?;
+            let narrowed = only_as(config, id, task.role.as_deref());
+            let asked = Request { config: narrowed.as_ref().unwrap_or(config), ..*request };
+            let mut brief = briefing(&asked, id, Job::Work, may_edit)?;
             if let Some(dirs) = dirs {
                 if let Some((root, _)) = request.folder {
                     brief = brief.replace(&root.display().to_string(), &dirs[index].display().to_string());
@@ -699,10 +774,10 @@ async fn work(request: &Request<'_>, tasks: &[Assignment], progress: &mut Progre
                 "Another AI tried this and failed. Look for partial changes before repeating them.\n"
             };
             queue.push_back((id.to_owned(), provider.clone(), format!(
-                "{}{handoff}{before}{standing_in}Your task from the head of the team:\n{}\n\nThe user's message:\n{}\n\
+                "{}{handoff}{before}{standing_in}Your task from the head of the team:\n{}{}\n\nThe user's message:\n{}\n\
                  Handled by others, so do not do these:\n{others}\n\
                  {} If you cannot complete this assignment, start with BLOCKED: followed by the reason.",
-                brief, task.task, request.message, phase.instructions()), if may_edit { config.tools_for(id) } else { Vec::new() }));
+                brief, task.task, task.context, request.message, phase.instructions()), if may_edit { config.tools_for(id) } else { Vec::new() }));
         }
         anyhow::ensure!(!queue.is_empty(), "No eligible isolated worker for {}", task.to);
         commands_in.push(dirs.is_none() && queue.iter().any(|(id, _, _, _)| is_command(config, id)));
@@ -835,10 +910,18 @@ pub async fn run(request: &Request<'_>, tasks: &[Assignment], mut progress: Prog
     let config = request.config;
     let head = head_id(config)?;
     let members = members(request, head);
-    anyhow::ensure!(usable(tasks, &members, config.max_tasks), "Invalid or stale assignment list");
-    stages::execute(request, tasks, &mut progress, report).await?;
+    let flow = walk::active(request)?;
+    if flow.is_none() {
+        anyhow::ensure!(usable(tasks, &members, config.max_tasks), "Invalid or stale assignment list");
+        stages::execute(request, tasks, &mut progress, report).await?;
+    }
     let mut remaining_tasks = config.max_tasks.saturating_sub(tasks.len());
-    let answer = if config.team.head_reviews {
+    let answer = if let Some(flow) = flow {
+        if progress.brief.is_empty() {
+            progress.brief = request.message.into();
+        }
+        walk::walk(request, flow, head, &mut progress, report).await?
+    } else if config.team.head_reviews {
         // A fixed number of corrections, so two models cannot argue forever.
         let mut remaining = config.team.follow_ups.min(5);
         loop {
@@ -904,7 +987,7 @@ mod tests {
 
     #[test]
     fn reads_plans_answers_and_junk() {
-        let task = Assignment { to: "coder".into(), task: "fix it".into() };
+        let task = Assignment { to: "coder".into(), task: "fix it".into(), ..Assignment::default() };
         let json = r#"{"tasks":[{"to":"coder","task":"fix it"}]}"#;
         assert_eq!(read(json), Wants::Tasks(vec![task.clone()]));
         assert_eq!(read(&format!("```json\n{json}\n```")), Wants::Tasks(vec![task.clone()]));
@@ -918,7 +1001,7 @@ mod tests {
         assert_eq!(read(tasks_json), Wants::Say(tasks_json.into()));
         // What a small local model really sends: talk, a fenced plan, then more talk.
         let chatty = format!("I will split this.\n\n```json\n{json}\n```\n\nThen I will check {{each}} report {{}}.");
-        assert_eq!(read(&chatty), Wants::Tasks(vec![Assignment { to: "coder".into(), task: "fix it".into() }]));
+        assert_eq!(read(&chatty), Wants::Tasks(vec![Assignment { to: "coder".into(), task: "fix it".into(), ..Assignment::default() }]));
         assert_eq!(read("Hello! How can I help?"), Wants::Say("Hello! How can I help?".into()));
         assert_eq!(read("Use `{ \"a\": 1 }` here."), Wants::Say("Use `{ \"a\": 1 }` here.".into()));
     }
