@@ -1,9 +1,9 @@
 //! The team's flow as a chart on the Team page: boxes to drag, and a panel for the picked one.
 //! Everything the chart does can also be done from the box list and that panel, by keyboard.
 
-use super::{providers::{add_role, chosen, holders, is_lead, set_preferred}, theme::*, App, Page};
+use super::{providers::{add_role, chosen, holders, is_lead, set_preferred, Kind as Tool}, theme::*, App, Page};
 use eframe::egui::{self, pos2, vec2, Color32, Pos2, Rect, Stroke};
-use hive_mind::flow::{Edge, Flow, Kind, Node, When};
+use hive_mind::{flow::{Edge, Flow, Kind, Node, When}, library::ORCHESTRATOR};
 use serde_json::{json, Value};
 
 const BOX: egui::Vec2 = egui::Vec2::new(150.0, 56.0);
@@ -24,6 +24,8 @@ pub(super) struct Editor {
     arrow_when: When,
     arrow_to: String,
     confirm_delete: bool,
+    /// A suggested flow is being looked at; true lets a local model lead.
+    pub(super) proposal: Option<bool>,
 }
 
 fn title(node: &Node) -> String {
@@ -66,6 +68,107 @@ fn blank() -> Flow {
     flow
 }
 
+/// Plan, build, check, review, with anything that fails going back to be built again.
+fn usual() -> Flow {
+    let node = |id: &str, kind: Kind, role: &str, x: f32, y: f32| Node {
+        id: id.into(), kind, role: role.into(), start: id == "plan", x, y, ..Node::default()
+    };
+    let edge = |from: &str, to: &str, when: When| Edge { from: from.into(), to: to.into(), when };
+    Flow {
+        off: false,
+        nodes: vec![node("plan", Kind::Step, "planner", 0.0, 0.0), node("build", Kind::Step, "coder", 200.0, 0.0),
+            node("checks", Kind::Checks, "", 400.0, 0.0), node("review", Kind::Step, "reviewer", 400.0, 140.0),
+            node("done", Kind::Done, "", 200.0, 140.0)],
+        edges: vec![edge("plan", "build", When::Then), edge("build", "checks", When::Then),
+            edge("checks", "review", When::Passed), edge("checks", "build", When::Failed),
+            edge("review", "done", When::Approved), edge("review", "build", When::Changes)],
+    }
+}
+
+/// An AI as the suggestion sees it.
+struct Member {
+    name: String,
+    tool: Tool,
+    plan: String,
+}
+
+impl Member {
+    /// Bigger plans are leaned on first. Ones a tool does not report count the same.
+    fn rank(&self) -> u8 {
+        let has = |word: &str| self.plan.to_ascii_lowercase().contains(word);
+        match self.tool {
+            // Local models and paid keys are not leaned on for the heavy work.
+            Tool::Ollama | Tool::Api | Tool::Custom => 0,
+            _ if has("api key") => 0,
+            Tool::Claude if has("max") => 5,
+            Tool::Codex if has("pro") => 4,
+            Tool::Claude if has("pro") => 3,
+            Tool::Codex if has("plus") => 2,
+            _ => 1,
+        }
+    }
+
+    /// Whether it can change the user's files.
+    fn edits(&self) -> bool {
+        matches!(self.tool, Tool::Claude | Tool::Codex | Tool::Gemini)
+    }
+
+    fn shown(&self) -> String {
+        let tool = match self.tool {
+            Tool::Claude => "Claude", Tool::Codex => "ChatGPT", Tool::Grok => "Grok", Tool::Gemini => "Gemini",
+            Tool::Ollama => "local model", Tool::Api => "API key", Tool::Custom => "custom",
+        };
+        let plan = if self.plan.is_empty() { String::new() } else { format!(" {}", self.plan) };
+        format!("{} ({tool}{plan})", self.name)
+    }
+}
+
+fn members(config: &Value, accounts: &Value) -> Vec<Member> {
+    config["agents"].as_object().into_iter().flatten().map(|(name, agent)| {
+        let provider = &agent["provider"];
+        let tool = Tool::of(provider);
+        let key = match tool { Tool::Claude => "claude", Tool::Codex => "codex", Tool::Grok => "grok", Tool::Gemini => "gemini", _ => "" };
+        let plan = accounts["accounts"].as_array().into_iter().flatten()
+            .find(|entry| entry["tool"] == key && entry["account"].as_str() == provider["account"].as_str())
+            .and_then(|entry| entry["plan"].as_str()).unwrap_or_default().to_owned();
+        Member { name: name.clone(), tool, plan }
+    }).collect()
+}
+
+/// The settings with the usual flow and the roles it needs handed out by plan, and who
+/// would do what, in words. Permissions are left as they are.
+fn suggest(config: &Value, accounts: &Value, local_leads: bool) -> Option<(Value, Vec<String>)> {
+    let members = members(config, accounts);
+    // The first name wins a tie, so the same setup is always suggested the same way.
+    let best = |score: &dyn Fn(&Member) -> (bool, bool, u8)| members.iter().rev().max_by_key(|member| score(member));
+    let builder = best(&|m| (m.edits(), m.rank() > 0, m.rank()))?;
+    let planner = best(&|m| (m.rank() > 0, m.edits(), m.rank()))?;
+    let other = |m: &Member| m.name != builder.name;
+    let reviewer = best(&|m| (other(m) && m.rank() > 0, other(m) && m.tool != builder.tool, m.rank()))?;
+    let mut config = config.clone();
+    for (member, role) in [(planner, "planner"), (builder, "coder"), (reviewer, "reviewer")] {
+        add_role(&mut config, &member.name, role);
+    }
+    let local = members.iter().find(|member| member.tool == Tool::Ollama);
+    if let Some(local) = local.filter(|_| local_leads) {
+        add_role(&mut config, &local.name, ORCHESTRATOR);
+    } else if chosen(&config, ORCHESTRATOR).is_none() {
+        add_role(&mut config, &planner.name, ORCHESTRATOR);
+    }
+    let head = chosen(&config, ORCHESTRATOR)?;
+    let head = members.iter().find(|member| member.name == head)?;
+    let lines = vec![
+        format!("{} answers small questions and writes the replies", head.shown()),
+        format!("{} plans", planner.shown()),
+        format!("{} builds", builder.shown()),
+        format!("{} reviews, after your folder's checks", reviewer.shown()),
+        "Failed checks and changes asked in review go back to be built again.".into(),
+    ];
+    if !config["team"].is_object() { config["team"] = json!({}); }
+    config["team"]["flow"] = json!(usual());
+    Some((config, lines))
+}
+
 /// Everything drawn, with room around it for arrows that loop underneath.
 fn bounds(flow: &Flow) -> Rect {
     let mut all = Rect::NOTHING;
@@ -76,21 +179,23 @@ fn bounds(flow: &Flow) -> Rect {
     all.expand(30.0).with_max_y(all.max.y + 70.0)
 }
 
-/// The curve of an arrow. Ones that send work back loop underneath.
+/// The curve of an arrow: between rows top to bottom, along a row side to side. Ones that
+/// send work back along a row loop underneath it.
 fn curve(from: Rect, to: Rect, back: bool) -> [Pos2; 4] {
-    if back || to.right() <= from.left() {
-        let dip = from.bottom().max(to.bottom()) + 50.0;
-        let (start, end) = (from.center_bottom(), to.center_bottom());
-        [start, pos2(start.x, dip), pos2(end.x, dip), end]
-    } else if to.left() > from.right() {
-        let (start, end) = (from.right_center(), to.left_center());
-        let pull = (end.x - start.x) / 2.0;
-        [start, start + vec2(pull, 0.0), end - vec2(pull, 0.0), end]
-    } else {
-        let down = to.top() >= from.center().y;
+    if to.top() > from.bottom() || to.bottom() < from.top() {
+        let down = to.top() > from.bottom();
         let (start, end) = if down { (from.center_bottom(), to.center_top()) } else { (from.center_top(), to.center_bottom()) };
         let pull = vec2(0.0, (end.y - start.y) / 2.0);
         [start, start + pull, end - pull, end]
+    } else if !back && (to.left() > from.right() || to.right() < from.left()) {
+        let (start, end) = if to.left() > from.right() { (from.right_center(), to.left_center()) }
+            else { (from.left_center(), to.right_center()) };
+        let pull = vec2((end.x - start.x) / 2.0, 0.0);
+        [start, start + pull, end - pull, end]
+    } else {
+        let dip = from.bottom().max(to.bottom()) + 50.0;
+        let (start, end) = (from.center_bottom(), to.center_bottom());
+        [start, pos2(start.x, dip), pos2(end.x, dip), end]
     }
 }
 
@@ -170,12 +275,21 @@ impl App {
         let replying = self.replying();
         card(ui, |ui| {
             ui.strong("How work flows");
+            if self.flow.proposal.is_some() {
+                self.proposal_view(ui, ctx);
+                return;
+            }
             let Some(flow) = self.flow_shown() else {
                 intro(ui, "The orchestrator decides who does what. Draw your own stages to have real work go through them every time, such as build, check and review.");
-                if ui.add_enabled(!replying, primary("Draw a flow")).clicked() {
-                    self.flow.view = None;
-                    self.put_flow(ctx, Some(&blank()));
-                }
+                ui.add_enabled_ui(!replying, |ui| ui.horizontal_wrapped(|ui| {
+                    if ui.add(primary("Suggest a flow")).on_hover_text("Built from the plans your AIs report").clicked() {
+                        self.flow.proposal = Some(true);
+                    }
+                    if ui.button("Start blank").clicked() {
+                        self.flow.view = None;
+                        self.put_flow(ctx, Some(&blank()));
+                    }
+                }));
                 return;
             };
             intro(ui, "Small questions are still answered by the orchestrator. Anything it hands out goes through these boxes.");
@@ -209,6 +323,39 @@ impl App {
         self.settle_flow(ctx, holding);
     }
 
+    /// What the suggested flow would change, before anything is.
+    fn proposal_view(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let Some(mut local_leads) = self.flow.proposal else { return };
+        let Some(config) = self.config.clone() else { return };
+        if self.accounts.is_null() {
+            intro(ui, "Checking which plans you have…");
+            if ui.button("Not now").clicked() { self.flow.proposal = None; }
+            return;
+        }
+        let local = members(&config, &self.accounts).into_iter().find(|member| member.tool == Tool::Ollama);
+        if let Some(local) = &local {
+            ui.checkbox(&mut local_leads, format!("Let {} answer small questions, at no cost", local.name));
+            self.flow.proposal = Some(local_leads);
+        }
+        let suggested = suggest(&config, &self.accounts, local_leads);
+        if let Some((_, lines)) = &suggested {
+            intro(ui, "Plan, build, check, review. Bigger plans do more of the work:");
+            for line in lines { ui.add(egui::Label::new(format!("•  {line}")).wrap()); }
+        } else {
+            intro(ui, "Add an AI first.");
+        }
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            if let Some((suggested, _)) = suggested {
+                if ui.add_enabled(!self.replying(), primary("Use it")).clicked() {
+                    self.flow = Default::default();
+                    self.save_config(ctx, suggested);
+                }
+            }
+            if ui.button("Not now").clicked() { self.flow.proposal = None; }
+        });
+    }
+
     fn flow_buttons(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, flow: &mut Flow) {
         ui.horizontal_wrapped(|ui| {
             let mut on = !flow.off;
@@ -222,6 +369,9 @@ impl App {
                 self.flow.view = None;
             }
             if ui.button("Fit").on_hover_text("Show every box").clicked() { self.flow.view = None; }
+            if ui.button("Suggest").on_hover_text("Look at a flow built from your plans before replacing this one").clicked() {
+                self.flow.proposal = Some(true);
+            }
             if self.flow.confirm_delete {
                 if ui.button(egui::RichText::new("Really delete").color(DANGER)).clicked() {
                     self.flow.confirm_delete = false;
@@ -406,5 +556,36 @@ mod tests {
         flow.check().unwrap();
         remove_box(&mut flow, "coder");
         assert!(flow.edges.is_empty() && flow.check().is_err());
+    }
+
+    #[test]
+    fn the_bigger_plan_leads_the_work_and_another_company_reviews() {
+        let command = |program: &str| json!({"role": "general", "provider": {"kind": "command", "program": program, "args": []}});
+        let mut config = json!({"agents": {"claude": command("claude"), "codex": command("codex"),
+            "local": {"role": "general", "provider": {"kind": "ollama", "endpoint": "http://127.0.0.1:11434", "model": "m"}},
+            "paid": {"role": "general", "provider": {"kind": "open_ai_compatible", "endpoint": "https://api.openai.com/v1", "model": "m"}}}});
+        let plans = |claude: &str, codex: &str| json!({"accounts": [
+            {"tool": "claude", "account": null, "plan": claude}, {"tool": "codex", "account": null, "plan": codex}]});
+        let holder = |config: &Value, role: &str| chosen(config, role).unwrap_or_default();
+        let (made, _) = suggest(&config, &plans("max", "pro"), true).unwrap();
+        assert_eq!([holder(&made, "planner"), holder(&made, "coder"), holder(&made, "reviewer"), holder(&made, ORCHESTRATOR)],
+            ["claude", "claude", "codex", "local"]);
+        assert!(made["autonomy"].is_null(), "a suggestion switches no permission on");
+        serde_json::from_value::<Flow>(made["team"]["flow"].clone()).unwrap().check().unwrap();
+        config["agents"].as_object_mut().unwrap().remove("local");
+        let (made, _) = suggest(&config, &plans("pro", "pro"), true).unwrap();
+        assert_eq!([holder(&made, "coder"), holder(&made, "reviewer"), holder(&made, ORCHESTRATOR)], ["codex", "claude", "codex"]);
+        // Plans nobody reports count the same, and the first name wins.
+        let (made, _) = suggest(&config, &json!({}), false).unwrap();
+        assert_eq!([holder(&made, "coder"), holder(&made, "reviewer")], ["claude", "codex"]);
+        assert!(suggest(&json!({"agents": {}}), &json!({}), false).is_none());
+    }
+
+    #[test]
+    fn the_suggested_flow_stays_readable_in_a_small_window() {
+        usual().check().unwrap();
+        let all = bounds(&usual());
+        // About what is left for the chart at 640x480, beside the sidebar.
+        assert!((370.0 / all.width()).min(HEIGHT / all.height()) >= 0.55, "{all:?}");
     }
 }

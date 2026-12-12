@@ -589,6 +589,8 @@ impl App {
                 self.get(ctx, "roles", "library/roles");
                 self.get(ctx, "rules", "library/rules");
                 self.get(ctx, "skills", "skills");
+                // A suggested flow goes by the plans the tools report.
+                self.check_accounts(ctx);
             }
             Page::Git => {
                 self.get(ctx, "config", "config");
@@ -1326,7 +1328,8 @@ fn pages_fit_a_narrow_window() {
     theme::apply(&ctx);
     // So the panel for a box is laid out too.
     app.flow.picked = Some("coder".into());
-    for size in [[640.0, 480.0], [800.0, 600.0]] {
+    for (size, proposal) in [([640.0, 480.0], None), ([800.0, 600.0], None), ([640.0, 480.0], Some(true))] {
+        app.flow.proposal = proposal;
         for page in [Page::Chat, Page::Providers, Page::Team, Page::Roles, Page::Skills, Page::Plugins, Page::Git, Page::Tools, Page::Instructions, Page::Memory, Page::Connection, Page::App, Page::Advanced, Page::Support] {
             app.page = page;
             let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(size[0], size[1]));
