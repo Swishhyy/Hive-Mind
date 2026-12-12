@@ -45,7 +45,7 @@ fn checkpoint(root:&FsPath,id:&str)->Result<PathBuf>{Ok(root.join(".hive/runs").
 fn config(p:&Project)->Result<Config>{
     let mut c:Config=serde_json::from_slice(&fs::read(p.root.join("hive.json"))?)?;
     if c.max_parallel==0||c.max_tasks==0||c.timeout_secs==0||c.agents.values().any(|a|a.concurrency==0){bail!("Limits must be positive");}
-    if c.vault.is_absolute()||c.vault.components().any(|x|matches!(x,std::path::Component::ParentDir)){bail!("Server vault must be project-relative");}
+    check_vault(&p.root,&c.vault)?;
     c.vault=p.root.join(c.vault);
     fs::create_dir_all(&c.vault)?;
     if !c.vault.canonicalize()?.starts_with(p.root.canonicalize()?){bail!("Vault resolves outside project");}
@@ -145,9 +145,38 @@ async fn assistants(State(a):State<App>,h:HeaderMap,Path(id):Path<String>)->Repl
         "admin":user.admin,"folder":c.work_folder.filter(|_|user.admin)})))
 }
 async fn get_config(State(a):State<App>,h:HeaderMap,Path(id):Path<String>)->Reply{
-    let (_,p)=access(&a,&h,&id,true,true)?;
+    let (user,p)=access(&a,&h,&id,true,true)?;
     let raw=fs::read(p.root.join("hive.json")).map_err(|e|err(StatusCode::INTERNAL_SERVER_ERROR,Code::Storage,e))?;
-    Ok(Json(serde_json::from_slice(&raw).map_err(|e|err(StatusCode::INTERNAL_SERVER_ERROR,Code::Configuration,e))?))
+    let mut config:Value=serde_json::from_slice(&raw).map_err(|e|err(StatusCode::INTERNAL_SERVER_ERROR,Code::Configuration,e))?;
+    if !user.admin{redact(&mut config);}
+    Ok(Json(config))
+}
+/// Blanks what may hold a key or name a private place. Only the administrator, who saves the
+/// settings, is sent them whole.
+fn redact(value:&mut Value){
+    match value{
+        Value::Object(fields)=>{
+            fields.remove("work_folder");
+            for (name,field) in fields{
+                match name.as_str(){
+                    "env"|"headers"=>*field=json!({}),
+                    "args"=>*field=json!([]),
+                    "url"=>*field=Value::Null,
+                    _=>redact(field),
+                }
+            }
+        }
+        Value::Array(items)=>items.iter_mut().for_each(redact),
+        _=>{}
+    }
+}
+/// A vault is a folder inside the project. Checked when settings are saved and when read, so
+/// a saved setting can never stop the server from starting.
+fn check_vault(root:&FsPath,vault:&FsPath)->Result<()>{
+    use std::path::Component::{CurDir,Normal};
+    if !vault.components().all(|part|matches!(part,Normal(_)|CurDir)){bail!("Server vault must be project-relative");}
+    if root.join(vault).ancestors().any(|path|path.is_file()){bail!("The vault must be a folder, not a file");}
+    Ok(())
 }
 async fn put_config(State(a):State<App>,h:HeaderMap,Path(id):Path<String>,Json(raw):Json<Value>)->Reply{
     let (u,p)=access(&a,&h,&id,true,true)?;
@@ -155,7 +184,8 @@ async fn put_config(State(a):State<App>,h:HeaderMap,Path(id):Path<String>,Json(r
     if !u.admin{return Err(err(StatusCode::FORBIDDEN,Code::Configuration,"Server administrator required to change provider configuration"));}
     let _guard=p.gate.try_lock().map_err(|_|err(StatusCode::CONFLICT,Code::Task,"Project busy"))?;
     let c:Config=serde_json::from_value(raw.clone()).map_err(|e|err(StatusCode::BAD_REQUEST,Code::Configuration,e))?;
-    if c.max_parallel==0||c.max_tasks==0||c.timeout_secs==0||c.agents.values().any(|a|a.concurrency==0)||c.vault.is_absolute()||c.vault.components().any(|x|matches!(x,std::path::Component::ParentDir)){return Err(err(StatusCode::BAD_REQUEST,Code::Configuration,"Invalid limits or vault path"));}
+    if c.max_parallel==0||c.max_tasks==0||c.timeout_secs==0||c.agents.values().any(|a|a.concurrency==0){return Err(err(StatusCode::BAD_REQUEST,Code::Configuration,"Limits must be positive"));}
+    check_vault(&p.root,&c.vault).map_err(|e|err(StatusCode::BAD_REQUEST,Code::Configuration,e))?;
     for (name,server) in &c.mcp_servers{
         if !valid_id(name){return Err(err(StatusCode::BAD_REQUEST,Code::Configuration,"Server names use letters, digits, - and _"));}
         server.check().map_err(|e|err(StatusCode::BAD_REQUEST,Code::Configuration,format!("{name}: {e}")))?;
@@ -740,10 +770,13 @@ pub async fn main()->Result<()>{
     if token.len()<24{bail!("HIVE_API_TOKEN must be at least 24 characters");}
     let sc:ServerConfig=if root.join("server.json").exists(){serde_json::from_slice(&fs::read(root.join("server.json"))?)?}else{ServerConfig{users:BTreeMap::new(),projects:default_projects(),max_active_projects:default_capacity()}};
     if sc.max_active_projects==0||sc.max_active_projects>32{bail!("Invalid max_active_projects");}
+    // Every AI and tool started from here would otherwise inherit the sign-in tokens.
+    std::env::remove_var("HIVE_API_TOKEN");
     let mut users=vec![Identity{name:"admin".into(),projects:BTreeMap::new(),admin:true,token}];
     for(name,u)in sc.users{
         if !valid_id(&name)||name=="admin"{bail!("Invalid user name");}
         let token=std::env::var(&u.token_env).context("Missing user token environment variable")?;
+        std::env::remove_var(&u.token_env);
         if token.len()<24||users.iter().any(|x|x.token==token){bail!("User tokens must be unique and at least 24 characters");}
         users.push(Identity{name,projects:u.projects,admin:false,token});
     }
@@ -824,6 +857,20 @@ mod tests {
     fn app()->App {
         let project=Project{root:PathBuf::from("."),gate:Arc::new(Mutex::new(()))};
         App{users:Arc::new(vec![Identity{name:"viewer".into(),projects:BTreeMap::from([("alpha".into(),Role::Viewer)]),admin:false,token:"test-token".into()}]),projects:Arc::new(BTreeMap::from([("alpha".into(),project.clone()),("beta".into(),project)])),slots:Arc::new(Semaphore::new(2)),turns:Default::default()}
+    }
+    #[test]
+    fn owners_get_no_keys_and_a_vault_stays_a_folder(){
+        let mut config=json!({"work_folder":{"path":"C:/mine"},"mcp_servers":{"a":{"program":"run","args":["--key","S1"],"env":{"K":"S2"}},"b":{"url":"https://x/?token=S3","headers":{"Authorization":"S4"}}},
+            "agents":{"m":{"provider":{"kind":"mcp_tool","server":{"env":{"K":"S5"}}}}}});
+        redact(&mut config);
+        let shown=config.to_string();
+        for secret in ["S1","S2","S3","S4","S5","C:/mine"]{assert!(!shown.contains(secret),"{secret}");}
+        assert!(serde_json::from_value::<hive_mind::mcp::Server>(config["mcp_servers"]["b"].clone()).is_ok());
+        let root=std::env::temp_dir().join(format!("hive-vault-{}",uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();fs::write(root.join("README.md"),"x").unwrap();
+        for good in ["vault","./notes","a/b"]{assert!(check_vault(&root,FsPath::new(good)).is_ok(),"{good}");}
+        for bad in ["README.md","README.md/inner","../up","/abs"]{assert!(check_vault(&root,FsPath::new(bad)).is_err(),"{bad}");}
+        fs::remove_dir_all(root).ok();
     }
     #[test]
     fn viewer_is_project_scoped(){

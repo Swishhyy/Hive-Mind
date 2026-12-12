@@ -47,7 +47,7 @@ impl Server {
         server.program = expand(&server.program);
         server.args = server.args.iter().map(|arg| expand(arg)).collect();
         server.url = server.url.as_deref().map(expand);
-        for value in server.env.values_mut() { *value = expand(value); }
+        for value in server.env.values_mut().chain(server.headers.values_mut()) { *value = expand(value); }
         server
     }
 }
@@ -220,6 +220,14 @@ async fn over_http(server: &Server, call: Option<(&str, Value)>) -> Result<Value
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn variables_are_filled_in_everywhere() {
+        let name = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+        let server: Server = serde_json::from_value(serde_json::json!({
+            "url": "https://example.invalid/mcp", "headers": { "X-Home": format!("%{name}%") } })).unwrap();
+        assert_eq!(server.expanded().headers["X-Home"], std::env::var(name).unwrap());
+    }
 
     #[tokio::test]
     async fn a_listening_server_can_be_checked() {
