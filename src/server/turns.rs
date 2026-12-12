@@ -22,12 +22,17 @@ pub(super) type Turns = Arc<std::sync::Mutex<BTreeMap<String, Turn>>>;
 /// What the app is shown.
 #[derive(Clone, Default, Serialize)]
 pub(super) struct View {
-    /// working, waiting, done, failed or stopped
+    /// working, waiting, done, partial, failed or stopped
     state: String,
     phase: String,
     steps: Vec<Step>,
     /// What the AIs are doing right now, oldest first. Only some tools report it.
     activity: Vec<Doing>,
+    coordinator: String,
+    routes: Vec<String>,
+    elapsed: Vec<u64>,
+    #[serde(skip)]
+    started: Vec<Option<std::time::Instant>>,
     answer: String,
     error: String,
     /// Set when a usage limit stopped the reply and the user may allow it once: "other" lets
@@ -36,6 +41,39 @@ pub(super) struct View {
 }
 
 impl View {
+    fn track(&mut self, steps: &[Step], now: std::time::Instant) {
+        self.started.resize(steps.len(), None);
+        self.elapsed.resize(steps.len(), 0);
+        for (i, step) in steps.iter().enumerate() {
+            let prior = self.steps.get(i);
+            let replaced = prior.is_some_and(|old| old.who != step.who && old.status == "working");
+            if step.status == "working" && (replaced || self.started[i].is_none()) {
+                if let Some(old) = prior.filter(|_| replaced) {
+                    self.routes.push(format!("{} → {} · failed", old.who, self.coordinator));
+                }
+                self.started[i] = Some(now);
+                self.elapsed[i] = 0;
+                self.routes.push(format!("{} → {} · assigned", self.coordinator, step.who));
+            } else if step.status != "working" {
+                if let Some(start) = self.started[i].take() {
+                    self.elapsed[i] = now.saturating_duration_since(start).as_secs();
+                    self.routes.push(format!("{} → {} · {}", step.who, self.coordinator, step.status));
+                }
+            }
+        }
+        let excess = self.routes.len().saturating_sub(24);
+        self.routes.drain(..excess);
+        self.steps = steps.to_vec();
+    }
+
+    fn snapshot(&self) -> Self {
+        let mut view = self.clone();
+        for (i, start) in self.started.iter().enumerate() {
+            if let Some(start) = start { view.elapsed[i] = start.elapsed().as_secs(); }
+        }
+        view
+    }
+
     fn noted(&mut self, who: &str, what: &str) {
         if self.activity.last().is_some_and(|last| last.who == who && last.what == what) { return; }
         if self.activity.last().is_some_and(|last| last.who == who && last.what == "Thinking") { self.activity.pop(); }
@@ -214,6 +252,9 @@ fn launch(app: &App, user: &Identity, project: &Project, id: String, mut request
     let committing = folder.as_ref().is_some_and(|(_, edits)| *edits) && config.git.auto_commit;
 
     let (turns, root, turn_id) = (app.turns.clone(), project.root.clone(), id.clone());
+    if let Lead::Team { head, .. } = &lead {
+        change(&turns, &turn_id, |turn| turn.view.coordinator = head.clone());
+    }
     let task = tokio::spawn(async move {
         let mut copies = Copies((!request.attached.is_empty()).then(|| (root.clone(), turn_id.clone())));
         let _held = (guard, slot);
@@ -229,7 +270,7 @@ fn launch(app: &App, user: &Identity, project: &Project, id: String, mut request
                 // A new stage starts with a clean list, so nothing old looks current.
                 if turn.view.phase != progress.phase { turn.view.activity.clear(); }
                 turn.view.phase = progress.phase.clone();
-                turn.view.steps = progress.steps.clone();
+                turn.view.track(&progress.steps, std::time::Instant::now());
             })
         };
         let members = match &lead { Lead::Team { members, .. } => members.clone(), Lead::Direct(_) => Vec::new() };
@@ -309,6 +350,13 @@ fn launch(app: &App, user: &Identity, project: &Project, id: String, mut request
             (Some(changed), Some(committed)) => Some(format!("{changed}\n{committed}")),
             (changed, _) => changed,
         };
+        // An incomplete run stays an error through the commit gate. Keep its report
+        // in history so reopening the chat never hides the failed assignments.
+        let partial = matches!(&outcome, Err(e) if e.is::<team::Incomplete>());
+        let outcome = match outcome {
+            Err(error) if partial => Ok(Some(error.to_string())),
+            other => other,
+        };
         let outcome = outcome.map(|answer| answer.map(|answer| match &changed {
             Some(line) => format!("{answer}\n\n{line}"),
             None => answer,
@@ -321,7 +369,7 @@ fn launch(app: &App, user: &Identity, project: &Project, id: String, mut request
         });
         match outcome {
             Ok(Some(answer)) => change(&turns, &turn_id, |turn| {
-                turn.view.state = "done".into();
+                turn.view.state = if partial { "partial" } else { "done" }.into();
                 turn.view.answer = answer;
             }),
             Ok(None) => {}
@@ -398,7 +446,7 @@ pub(super) async fn show(State(app): State<App>, h: HeaderMap, Path((id, turn)):
             turn.view.state = "failed".into();
             turn.view.error = "The task ended unexpectedly. Try again.".into();
         }
-        turn.view.clone()
+        turn.view.snapshot()
     })?;
     Ok(Json(json!(view)))
 }
@@ -437,6 +485,22 @@ pub(super) async fn go(State(app): State<App>, h: HeaderMap, Path((id, turn)): P
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timers_skip_queue_time_and_restart_on_takeover() {
+        let mut view = View { coordinator: "Lead".into(), ..Default::default() };
+        let start = std::time::Instant::now();
+        let mut step = Step { who: "A".into(), status: "waiting".into(), ..Default::default() };
+        for (seconds, name, status) in [(0,"A","waiting"), (4,"A","working"), (5,"A","working"),
+            (7,"B","working"), (16,"B","done")] {
+            step.who = name.into();
+            step.status = status.into();
+            view.track(std::slice::from_ref(&step), start + std::time::Duration::from_secs(seconds));
+        }
+        assert_eq!(view.snapshot().elapsed, vec![9]);
+        assert_eq!(view.routes.len(), 4);
+        assert_eq!(view.routes.last().unwrap(), "B → Lead · done");
+    }
 
     #[test]
     fn only_the_latest_steps_are_kept() {

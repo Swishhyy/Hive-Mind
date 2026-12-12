@@ -12,7 +12,7 @@ Use a local Markdown vault, including an Obsidian vault, to keep project rules, 
 
 Hive-Mind is in early beta. You can run it locally or connect the desktop app to a self-hosted server. The beta includes assistant chat, configurable agent teams, task planning and delegation, and context retrieval from local Markdown vaults.
 
-Ollama is the easiest way to get started. OpenAI-compatible APIs and official CLI adapters for Codex, Claude Code, and Grok Build are also configurable. The CLI adapters still need end-to-end testing with signed-in accounts.
+Ollama is the easiest way to get started. OpenAI-compatible APIs and official CLI adapters for Codex, Claude Code, Grok Build, and Google Antigravity are also configurable. The CLI adapters still need end-to-end testing with signed-in accounts.
 
 Multi-account collaboration, interactive prompt refinement, and automatic vault organization are still in development.
 
@@ -25,6 +25,11 @@ Download and run `Hive-Mind-Setup.exe` from [GitHub Releases](https://github.com
 - `--server` starts the headless API and uses `HIVE_API_TOKEN` for authentication.
 - `--client` opens the desktop client for an existing server.
 - No mode flag opens the desktop app with a workspace on this computer.
+
+## Documentation
+
+- [Team execution and live activity](docs/team-execution.md)
+- [Code layout](docs/code-layout.md)
 
 ## License
 

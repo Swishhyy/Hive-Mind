@@ -1,0 +1,30 @@
+# Team execution and live activity
+
+## Follow a chat
+
+On a wide chat pane (880 points or more), a team turn opens a resizable panel on the right. The panel shows the configured orchestrator, current phase, running and queued assignments, and the eight most recent handoffs. For a narrower window, check the inline task list. Expand a report there to see the result.
+
+Each timer counts wall time since that specialist started its attempt. Waiting for approval or capacity does not count. A replacement starts at zero. A handoff records dispatch or return through the team engine. It does not imply a separate model call or a direct conversation between agents. Tool activity depends on provider support. The panel uses existing status polls and closes when the turn ends.
+
+## Set up a team
+
+1. Choose an orchestrator to answer routine questions and assign work. The advisor is optional.
+2. For major changes, use a dedicated `planner` for architecture. Developers receive a bounded summary of earlier reports.
+3. Assign implementation to one or more developers. Shared-folder CLI assignments in chat still run one at a time.
+4. Add a dedicated `reviewer` for a final check. Ask it to identify what it could verify directly.
+
+Only assigned roles run. In each batch, dedicated planners go first, general workers follow and dedicated reviewers go last. An agent with multiple specialist roles stays in the general group. Planning and review request read-only folder access and omit extra editor tools. The orchestrator's optional report review is separate. Its follow-ups share the original task count budget.
+
+## Incomplete work
+
+A specialist can return `BLOCKED: reason` at the start of its report. A blocked or failed assignment stops later stages after the current batch settles. A failed head review also prevents automatic commits. The desktop stores the partial report in chat. Inspect the changes before retrying. Local edits are preserved. A successful report alone does not prove the project compiles.
+
+The turn API adds `coordinator`, `elapsed` (seconds indexed like `steps`) and `routes`. Handle `partial` as a terminal state with an answer. The last 24 handoffs are retained per turn.
+
+## Scheduled runs
+
+Scheduled runs use explicit dependencies and can use isolated worktrees. Dependency summaries split three quarters of the reference budget evenly. Remaining space goes to vault notes. Empty or blocked replies fail the task. Dependent tasks wait for successful completion.
+
+## Check a build
+
+Run `cargo test --all-targets`. With a disposable workspace, delegate a design, a code change and a review. Confirm the developer receives the design and the reviewer sees the developer's report. Repeat with a worker returning `BLOCKED: missing input`. Check that the review never starts, the partial report survives reopening the chat, and Git HEAD is unchanged. Try a narrow window and a takeover to check the timers.

@@ -218,6 +218,18 @@ impl App {
             self.history.clear();
             self.carry_vaults(ctx, &old, unsent);
         }
+        if let Some(turn) = self.turn.as_ref().filter(|t| t.chat == self.current()) {
+            let view = &turn.view;
+            if ui.available_width() >= 880.0 && view["state"] == "working"
+                && view["coordinator"].as_str().is_some_and(|name| !name.is_empty()) {
+                egui::SidePanel::right("live-team").default_width(264.0).width_range(220.0..=340.0)
+                    .show_inside(ui, |ui| {
+                        egui::ScrollArea::vertical().id_salt("agent-monitor").show(ui, |ui| {
+                            monitor(ui, view);
+                        });
+                    });
+            }
+        }
         self.transcript(ui, ctx);
     }
 
@@ -601,7 +613,7 @@ impl App {
     fn settle(&mut self, ctx: &egui::Context) {
         let Some(turn) = self.turn.as_ref() else { return };
         match turn.view["state"].as_str().unwrap_or_default() {
-            "done" => {
+            "done" | "partial" => {
                 let answer = turn.view["answer"].as_str().unwrap_or_default().to_owned();
                 if turn.chat == self.current() {
                     self.history.push((REPLY.into(), answer));
@@ -753,6 +765,52 @@ fn doing(ui: &mut egui::Ui, view: &Value, seconds: u64, names: bool) {
     }
 }
 
+fn duration_label(view: &Value, index: usize) -> String {
+    let Some(n) = view["elapsed"][index].as_u64() else { return String::new() };
+    format!("{}:{:02}", n / 60, n % 60)
+}
+
+fn monitor(ui: &mut egui::Ui, view: &Value) {
+    let steps = view["steps"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let running = steps.iter().filter(|s| s["status"] == "working").count();
+    ui.add_space(10.0);
+    ui.label(egui::RichText::new("ORCHESTRATOR").small().color(MUTED));
+    ui.strong(view["coordinator"].as_str().unwrap_or("Team"));
+    ui.label(egui::RichText::new(view["phase"].as_str().unwrap_or_default()).small().color(MUTED));
+    ui.add_space(12.0);
+    ui.separator();
+    ui.label(egui::RichText::new(format!("Active assignments · {running}")).strong().color(HONEY));
+    for status in ["working", "waiting"] {
+        for (index, step) in steps.iter().enumerate().filter(|(_, s)| s["status"] == status) {
+            let who = step["who"].as_str().unwrap_or("Specialist");
+            let active = status == "working";
+            ui.add_space(6.0);
+            egui::Frame::new().fill(FIELD).corner_radius(8).inner_margin(10).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    if active { ui.spinner(); }
+                    ui.label(egui::RichText::new(if active { duration_label(view, index) } else { "Queued".into() }).small().color(MUTED));
+                    ui.add(egui::Label::new(egui::RichText::new(who).strong()).truncate()).on_hover_text(who);
+                });
+                let latest = view["activity"].as_array().and_then(|lines| lines.iter().rev()
+                    .find(|line| line["who"] == who)).and_then(|line| line["what"].as_str());
+                let task = step["task"].as_str().unwrap_or_default();
+                let detail = if active { latest.unwrap_or(task) } else { task };
+                ui.add(egui::Label::new(egui::RichText::new(hive_mind::memory::truncate(detail, 110))
+                    .small().color(MUTED)).wrap()).on_hover_text(task);
+            });
+        }
+    }
+    if let Some(routes) = view["routes"].as_array().filter(|r| !r.is_empty()) {
+        ui.add_space(12.0);
+        ui.separator();
+        ui.strong("Recent handoffs");
+        for route in routes.iter().rev().take(8) {
+            ui.label(egui::RichText::new(route.as_str().unwrap_or_default()).small().color(MUTED));
+        }
+    }
+}
+
 /// Who is doing what, while a reply is being put together.
 fn progress(ui: &mut egui::Ui, view: &Value, seconds: u64) -> Option<Action> {
     let mut action = None;
@@ -784,11 +842,14 @@ fn progress(ui: &mut egui::Ui, view: &Value, seconds: u64) -> Option<Action> {
         }
         for (index, step) in steps.iter().enumerate() {
             let status = step["status"].as_str().unwrap_or("waiting");
-            let color = match status { "done" | "advised" => HONEY, "failed" => DANGER, _ => MUTED };
+            let color = match status { "done" | "advised" => HONEY, "failed" | "blocked" => DANGER, _ => MUTED };
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(step["who"].as_str().unwrap_or_default()).strong());
                 ui.label(egui::RichText::new(status).small().color(color));
+                if status != "waiting" {
+                    ui.label(egui::RichText::new(duration_label(view, index)).small().color(MUTED));
+                }
             });
             let task = step["task"].as_str().unwrap_or_default();
             ui.add(egui::Label::new(egui::RichText::new(hive_mind::memory::truncate(task, 220)).color(MUTED)).wrap());
