@@ -1135,3 +1135,20 @@ mod tests {
         assert_eq!(screen.app.history.len(), 1);
     }
 }
+
+#[test]
+fn agent_panel_renders_with_and_without_server_timers() {
+    let ctx = egui::Context::default();
+    let mut view = json!({
+        "coordinator": "Lead", "phase": "Building",
+        "steps": [{"status":"working","who":"A","task":"Update settings"},
+                  {"status":"waiting","who":"B","task":"Verify changes"}],
+        "routes": ["Lead → A · assigned"]
+    });
+    assert!(duration_label(&view, 0).is_empty());
+    view["elapsed"] = json!([72, 0]);
+    assert_eq!(duration_label(&view, 0), "1:12");
+    let _ = ctx.run(egui::RawInput::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| monitor(ui, &view));
+    });
+}

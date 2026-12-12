@@ -3,6 +3,7 @@
 use hive_mind::attachments::{self, Attached, Upload};
 use super::*;
 use hive_mind::activity;
+mod recovery;
 use std::path::Path as FsPath;
 use team::{Assignment, Plan, Progress, Step};
 use tokio::task::AbortHandle;
@@ -226,7 +227,9 @@ fn launch(app: &App, user: &Identity, project: &Project, id: String, mut request
                 uploads.iter().map(|file| file.name.as_str()).collect::<Vec<_>>().join(", "))
         };
     }
+    let previous = recovery::previous(&history_path, &request.said, config.context_chars / 3);
     let history = begin_history(&history_path, &request.said).map_err(task_error)?;
+    if previous.is_empty() { recovery::clear(&history_path); }
     let first = match &lead { Lead::Team { head, .. } => head, Lead::Direct(agent) => agent };
     let provider = &config.agents.get(first)
         .ok_or_else(|| err(StatusCode::BAD_REQUEST, Code::Configuration, "That AI is no longer set up"))?.provider;
@@ -234,7 +237,7 @@ fn launch(app: &App, user: &Identity, project: &Project, id: String, mut request
     let skill = request.skill.as_deref().map(|name| selected_skill(&project.root, name, config.context_chars / 4))
         .transpose().map_err(task_error)?;
     let rules = config.assistants.get(&request.with).map(|assistant| assistant.rules.clone()).unwrap_or_default();
-    let background = format!("{rules}\n{}\nPrevious conversation:\n{}",
+    let background = format!("{rules}\n{previous}\n{}\nPrevious conversation:\n{}",
         skill.map(|text| format!("Skill the user chose (follow it):\n{text}")).unwrap_or_default(),
         memory::recent_transcript(&history, config.context_chars / 2));
     if let Lead::Team { head, .. } = &lead {
@@ -266,15 +269,19 @@ fn launch(app: &App, user: &Identity, project: &Project, id: String, mut request
         config.any_ai = request.any_ai;
         let report = {
             let (turns, id) = (turns.clone(), turn_id.clone());
-            move |progress: &Progress| change(&turns, &id, |turn| {
-                // A new stage starts with a clean list, so nothing old looks current.
-                if turn.view.phase != progress.phase { turn.view.activity.clear(); }
-                turn.view.phase = progress.phase.clone();
-                if !progress.coordinator.is_empty() {
-                    turn.view.coordinator.clone_from(&progress.coordinator);
-                }
-                turn.view.track(&progress.steps, std::time::Instant::now());
-            })
+            let history = history_path.clone();
+            move |progress: &Progress| {
+                recovery::record(&history, progress);
+                change(&turns, &id, |turn| {
+                    // A new stage starts with a clean list, so nothing old looks current.
+                    if turn.view.phase != progress.phase { turn.view.activity.clear(); }
+                    turn.view.phase = progress.phase.clone();
+                    if !progress.coordinator.is_empty() {
+                        turn.view.coordinator.clone_from(&progress.coordinator);
+                    }
+                    turn.view.track(&progress.steps, std::time::Instant::now());
+                });
+            }
         };
         let members = match &lead { Lead::Team { members, .. } => members.clone(), Lead::Direct(_) => Vec::new() };
         // Say which repository this is, and note what the user had not committed yet.
@@ -367,6 +374,7 @@ fn launch(app: &App, user: &Identity, project: &Project, id: String, mut request
         let outcome = outcome.and_then(|answer| {
             if let Some(answer) = &answer {
                 finish_history(&history_path, &request.said, answer)?;
+                recovery::clear(&history_path);
             }
             Ok(answer)
         });

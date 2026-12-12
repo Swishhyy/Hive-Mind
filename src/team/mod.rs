@@ -582,6 +582,16 @@ fn is_command(config: &Config, agent: &str) -> bool {
     matches!(config.agents[agent].provider, Provider::Command { .. } | Provider::McpTool { .. })
 }
 
+/// Retrying an exhausted CLI profile under another display name wastes a call.
+/// Different models can have independent allowances on the same account.
+fn same_allowance(first: &Provider, other: &Provider) -> bool {
+    match (first, other) {
+        (Provider::Command { account: a, model: m, .. }, Provider::Command { account: b, model: n, .. }) =>
+            connector(first).is_some() && connector(first) == connector(other) && a == b && m == n,
+        _ => false,
+    }
+}
+
 /// One AI that can do a task: its name, how to run it and what to tell it.
 type Attempt = (String, Provider, String, Vec<(String, crate::mcp::Server)>);
 
@@ -626,6 +636,7 @@ async fn work(request: &Request<'_>, tasks: &[Assignment], progress: &mut Progre
                 }
                 brief.push_str("Edit only this isolated checkout. Leave changes uncommitted. Do not change branches.\n");
             }
+            if config.agents[id].concurrency == 0 { continue; }
             let standing_in = if turn == 0 { "" } else {
                 "Another AI tried this and failed. Look for partial changes before repeating them.\n"
             };
@@ -655,7 +666,7 @@ async fn work(request: &Request<'_>, tasks: &[Assignment], progress: &mut Progre
         });
     };
     let mut running = JoinSet::new();
-    let mut busy: HashMap<&str, usize> = HashMap::new();
+    let mut busy: HashMap<String, usize> = HashMap::new();
     let mut commands = 0usize;
     let mut started = vec![false; tasks.len()];
     // Why the first AI for a task failed, for the note when another takes over.
@@ -664,12 +675,13 @@ async fn work(request: &Request<'_>, tasks: &[Assignment], progress: &mut Progre
     loop {
         for (index, task) in tasks.iter().enumerate() {
             let command = commands_in[index];
+            let Some((candidate, ..)) = queues[index].front() else { continue };
             if started[index] || running.len() >= config.max_parallel
-                || busy.get(task.to.as_str()).copied().unwrap_or(0) >= config.agents[&task.to].concurrency
+                || busy.get(candidate).copied().unwrap_or(0) >= config.agents[candidate].concurrency
                 || (command && commands > 0) { continue; }
             let Some(attempt) = queues[index].pop_front() else { continue };
             started[index] = true;
-            *busy.entry(task.to.as_str()).or_default() += 1;
+            *busy.entry(attempt.0.clone()).or_default() += 1;
             commands += usize::from(command);
             let step = &mut progress.steps[first + index];
             step.who = attempt.0.clone();
@@ -688,19 +700,26 @@ async fn work(request: &Request<'_>, tasks: &[Assignment], progress: &mut Progre
         let Some(joined) = running.join_next().await else { break };
         let (index, result) = joined?;
         let who = progress.steps[first + index].who.clone();
+        if let Some(count) = busy.get_mut(&who) { *count -= 1; }
+        commands -= usize::from(commands_in[index]);
         if let Err(error) = &result {
             progress.down.push(who.clone());
+            if about_usage(&format!("{error:#}")) {
+                let exhausted = &config.agents[&who].provider;
+                queues[index].retain(|(_, provider, _, _)| !same_allowance(exhausted, provider));
+            }
             failed.entry(index).or_insert_with(|| format!("{error:#}"));
-            if let Some(next) = queues[index].pop_front() {
-                // The task stays running, now with the next AI.
-                progress.steps[first + index].who = next.0.clone();
-                start(&mut running, index, next);
+            if !queues[index].is_empty() {
+                // A replacement must wait for its own slot, just like any other worker.
+                started[index] = false;
+                progress.steps[first + index].status = "failed".into();
+                report(progress);
+                progress.steps[first + index].status = "waiting".into();
                 continue;
             }
         }
         let task = &tasks[index];
-        if let Some(count) = busy.get_mut(task.to.as_str()) { *count -= 1; }
-        commands -= usize::from(commands_in[index]);
+
         match result {
             Ok(output) if stages::blocked(&output) => {
                 let step = &mut progress.steps[first + index];
@@ -808,6 +827,18 @@ pub async fn run(request: &Request<'_>, tasks: &[Assignment], mut progress: Prog
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_pool_tracks_the_profile_and_model() {
+        let profile = |name: &str, model: &str| Provider::Command {
+            program: "claude".into(), args: vec![], account: Some(name.into()),
+            model: Some(model.into()), effort: None,
+        };
+        let a = profile("main", "sonnet");
+        assert!(same_allowance(&a, &profile("main", "sonnet")));
+        assert!(!same_allowance(&a, &profile("main", "opus")));
+        assert!(!same_allowance(&a, &profile("second", "sonnet")));
+    }
 
     #[test]
     fn reads_plans_answers_and_junk() {

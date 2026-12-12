@@ -21,6 +21,12 @@ A specialist can return `BLOCKED: reason` at the start of its report. A blocked 
 
 The turn API adds `coordinator`, `elapsed` (seconds indexed like `steps`) and `routes`. Handle `partial` as a terminal state with an answer. The last 24 handoffs are retained per turn.
 
+## Retry an interrupted chat
+
+After a specialist returns, the server saves a short progress note next to that chat's history. Resend the same unanswered message in the same chat to include that note as context. The team is asked to check files before repeating work. This is a fresh attempt, not a replay of commands. Attach files again when needed. A different message or a saved answer clears the note.
+
+A replacement waits for its own concurrency slot. After a quota error the worker skips fallback aliases with the same recognized CLI, account and model for that assignment. Separate models may still share provider limits.
+
 ## Parallel development
 
 Enable **Advanced → Parallel development** to use separate Git checkouts for eligible chat assignments. Use a clean repository root with at least one commit, at least two independent file-capable CLI assignments, no attached editor tools and a parallel limit of two or higher. Other batches use the normal queue. Git worktrees also affect scheduled runs.
