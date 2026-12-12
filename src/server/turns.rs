@@ -124,6 +124,8 @@ impl Drop for Copies {
 }
 
 pub(super) struct Turn {
+    /// Set when the user wants no further part of the reply started.
+    pause: Arc<std::sync::atomic::AtomicBool>,
     owner: String,
     order: u64,
     view: View,
@@ -291,6 +293,8 @@ fn launch(app: &App, user: &Identity, project: &Project, id: String, mut request
     if let Lead::Team { head, .. } = &lead {
         change(&turns, &turn_id, |turn| turn.view.coordinator = head.clone());
     }
+    let pause = app.turns.lock().unwrap_or_else(|e| e.into_inner()).get(&id)
+        .map(|turn| turn.pause.clone()).unwrap_or_default();
     let task = tokio::spawn(async move {
         let mut copies = Copies((!request.attached.is_empty()).then(|| (root.clone(), turn_id.clone())));
         let _held = (guard, slot);
@@ -300,11 +304,17 @@ fn launch(app: &App, user: &Identity, project: &Project, id: String, mut request
             config.over = hive_mind::usage::past_limits(&config, &root).await;
         }
         config.any_ai = request.any_ai;
+        // Where the folder stood, kept with the record of an unfinished reply.
+        let at = match &folder {
+            Some((path, _)) => hive_mind::git::revision(path).await,
+            None => None,
+        };
         let report = {
             let (turns, id) = (turns.clone(), turn_id.clone());
             let history = history_path.clone();
+            let at = at.clone();
             move |progress: &Progress| {
-                recovery::record(&history, progress);
+                recovery::record(&history, progress, at.as_deref());
                 change(&turns, &id, |turn| {
                     // A new stage starts with a clean list, so nothing old looks current.
                     if turn.view.phase != progress.phase { turn.view.activity.clear(); }
@@ -336,6 +346,10 @@ fn launch(app: &App, user: &Identity, project: &Project, id: String, mut request
             Some(path) => tokio::task::spawn_blocking(move || hive_mind::folder::snapshot(&path)).await.ok(),
             None => None,
         };
+        let background = match &at {
+            Some(at) => format!("{background}\nThe folder is now at {at}."),
+            None => background,
+        };
         let work = team::Request { config: &config, root: &root, message: &request.message, background: &background,
             members: &members, folder: folder.as_ref().map(|(path, edits)| (path.as_path(), *edits)),
             attached: &request.attached };
@@ -347,7 +361,7 @@ fn launch(app: &App, user: &Identity, project: &Project, id: String, mut request
         let gate = hive_mind::checks::Gate::open(&config, work.folder).await;
         // Ok(None) means the plan is waiting for the user.
         let meter = activity::Meter::default();
-        let outcome: Result<Option<String>> = activity::measured(Some(meter.clone()), activity::watched(Some(sink.clone()), "", async {
+        let outcome: Result<Option<String>> = activity::measured(Some(meter.clone()), activity::watched(Some(sink.clone()), "", team::pausable(pause, async {
             match (&lead, approved) {
                 (Lead::Direct(agent), _) => {
                     report(&Progress::doing(format!("{agent} is writing")));
@@ -371,7 +385,7 @@ fn launch(app: &App, user: &Identity, project: &Project, id: String, mut request
                     }
                 },
             }
-        })).await;
+        }))).await;
         let outcome = match (&gate, outcome) {
             (Some(gate), Ok(Some(answer))) => {
                 // Whoever last finished a part fixes a failure; for a reply by one AI, that AI.
@@ -428,7 +442,8 @@ fn launch(app: &App, user: &Identity, project: &Project, id: String, mut request
         let outcome = outcome.and_then(|answer| {
             if let Some(answer) = &answer {
                 finish_history(&history_path, &request.said, answer)?;
-                recovery::clear(&history_path);
+                // An incomplete reply keeps its record for whatever is asked next.
+                if !partial { recovery::clear(&history_path); }
             }
             Ok(answer)
         });
@@ -482,7 +497,7 @@ fn open(app: &App, id: &str, user: &Identity, project: &Project) -> String {
     }
     let order = turns.values().map(|turn| turn.order).max().unwrap_or(0) + 1;
     turns.insert(turn_id.clone(), Turn {
-        owner: owner(id, user), order, task: None, pending: None,
+        owner: owner(id, user), order, task: None, pending: None, pause: Default::default(),
         view: View { state: "working".into(), ..View::default() },
     });
     turn_id
@@ -658,6 +673,16 @@ pub(super) async fn stop(State(app): State<App>, h: HeaderMap, Path((id, turn)):
     })?;
     // Running work removes its own files; a waiting plan has no task left to do it.
     if view.state == "stopped" { attachments::remove(&project.root, &turn); }
+    Ok(Json(json!(view)))
+}
+
+/// Lets the part being worked on finish, then starts nothing more.
+pub(super) async fn pause(State(app): State<App>, h: HeaderMap, Path((id, turn)): Path<(String, String)>) -> Reply {
+    let (user, _) = access(&app, &h, &id, true, false)?;
+    let view = owned(&app, &id, &user, &turn, |turn| {
+        turn.pause.store(true, std::sync::atomic::Ordering::Relaxed);
+        turn.view.clone()
+    })?;
     Ok(Json(json!(view)))
 }
 

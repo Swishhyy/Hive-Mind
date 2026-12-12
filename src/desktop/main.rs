@@ -192,6 +192,10 @@ struct App {
     folder_wanted: Option<Option<(String, bool)>>,
     /// The check being typed on the Folder & Git page.
     check_draft: String,
+    /// A follow-up typed while a reply was still being written, with its chat.
+    queued: Option<(chat::Chat, String)>,
+    /// The assignments an incomplete reply did not finish: who and what.
+    retry: Option<(chat::Chat, Vec<(String, String)>)>,
     typed_folder: Option<String>,
     github: Option<folder_picker::GitHub>,
     // Settings forms
@@ -491,6 +495,8 @@ impl App {
         self.provider_form = None;
         self.folder_wanted = None;
         self.check_draft.clear();
+        self.queued = None;
+        self.retry = None;
         self.typed_folder = None;
         self.github = None;
         self.tests.clear();

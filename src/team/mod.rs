@@ -54,6 +54,13 @@ pub struct Progress {
 }
 
 impl Progress {
+    /// What was noted along the way, such as where worker checkouts are.
+    pub fn notes(&self) -> &[String] {
+        &self.notes
+    }
+}
+
+impl Progress {
     pub fn doing(phase: String) -> Self {
         Self { phase, ..Self::default() }
     }
@@ -372,6 +379,17 @@ pub async fn direct(request: &Request<'_>, agent: &str) -> Result<String> {
     }
     let prompt = format!("{}User:\n{}", briefing(request, agent, Job::Direct, true)?, request.message);
     ask(request, agent, prompt, true, true).await
+}
+
+tokio::task_local! { static PAUSE: std::sync::Arc<std::sync::atomic::AtomicBool>; }
+
+/// Runs `work` so that setting `flag` stops it before it starts another part.
+pub async fn pausable<F: std::future::Future>(flag: std::sync::Arc<std::sync::atomic::AtomicBool>, work: F) -> F::Output {
+    PAUSE.scope(flag, work).await
+}
+
+fn pause_asked() -> bool {
+    PAUSE.try_with(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(false)
 }
 
 /// Holds a finished reply to the workspace's checks, giving `fixer` one try at a failure.

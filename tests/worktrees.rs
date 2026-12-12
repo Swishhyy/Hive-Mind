@@ -142,3 +142,11 @@ async fn a_failing_check_gets_one_retry_and_then_blocks_the_reply() {
     let error = team::verify(&work, &gate, "worker", "Done".into(), &|_| {}).await.unwrap_err();
     assert!(error.is::<team::Incomplete>() && error.to_string().contains("FAILED: exit 7"), "{error}");
 }
+
+#[tokio::test]
+async fn a_paused_reply_starts_nothing_more() {
+    let project = Project::new("echo one> a.txt", "echo two> b.txt");
+    let asked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let report = team::pausable(asked, project.run()).await.unwrap_err().to_string();
+    assert!(report.contains("Paused") && project.files().is_empty(), "{report}");
+}

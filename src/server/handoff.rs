@@ -41,6 +41,37 @@ pub(super) async fn export(State(a): State<App>, h: HeaderMap, Path((id, key)): 
     Ok(Json(json!({"text": text})))
 }
 
+/// `GET …/summary`: what your chats did in the last day, newest first.
+pub(super) async fn summary(State(a): State<App>, h: HeaderMap, Path(id): Path<String>) -> Reply {
+    let (user, project) = access(&a, &h, &id, true, false)?;
+    let mut recent: Vec<_> = fs::read_dir(project.root.join(".hive/chats").join(&user.name)).into_iter().flatten().flatten()
+        .filter(|entry| entry.path().extension().is_some_and(|kind| kind == "json"))
+        .filter_map(|entry| Some((entry.metadata().and_then(|m| m.modified()).ok()?, entry.path())))
+        .filter(|(at, _)| at.elapsed().is_ok_and(|age| age.as_secs() < 86_400))
+        .collect();
+    recent.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut text = "# The last 24 hours\n".to_owned();
+    if recent.is_empty() { text.push_str("\nNo chat changed.\n"); }
+    for (at, path) in recent {
+        let Ok(history) = read_history(&path) else { continue };
+        let Some((asked, answer)) = history.last() else { continue };
+        let outcome = match answer.as_str() {
+            "" => "no finished reply",
+            answer if answer.starts_with("**Work incomplete**") => "incomplete",
+            _ => "answered",
+        };
+        let hours = at.elapsed().map_or(0, |age| age.as_secs() / 3600);
+        text.push_str(&format!("\n## {} — {outcome}, {hours}h ago\n\n**Asked:** {}\n",
+            memory::truncate(history[0].0.lines().next().unwrap_or_default(), 80), memory::truncate(asked, 600)));
+        if !answer.is_empty() { text.push_str(&format!("\n{}\n", memory::truncate(answer, 1500))); }
+    }
+    if user.admin {
+        let config = config(&project).map_err(task_error)?;
+        state(&mut text, &project.root, &config).await;
+    }
+    Ok(Json(json!({"text": text})))
+}
+
 async fn state(text: &mut String, root: &FsPath, config: &Config) {
     text.push_str("\n## Folder\n\n");
     match &config.work_folder {
@@ -114,6 +145,10 @@ mod tests {
             let text = reply["text"].as_str().unwrap();
             assert!(text.contains("Add a shop") && text.contains("no finished reply"), "{text}");
             assert_eq!(text.contains("## Usage"), operator, "{text}");
+            let mut headers = HeaderMap::new();
+            headers.insert("authorization", format!("Bearer {who}-token").parse().unwrap());
+            let Ok(Json(day)) = summary(State(app.clone()), headers, Path("alpha".into())).await else { panic!("{who}") };
+            assert!(day["text"].as_str().unwrap().contains("Add a shop — no finished reply"), "{day}");
         }
         fs::remove_dir_all(root).unwrap();
     }

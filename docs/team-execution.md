@@ -79,3 +79,10 @@ A check is a command that must pass after the AIs change files, such as `cargo t
 Usage figures are only the ones a tool reports, each shown with its age; where a tool reports none, none is shown or guessed. AIs signed in to the same tool and account are marked as sharing an allowance. Your limits under **Advanced** pause an AI and pass its work to the next one.
 
 When a reported window has 6% or less left, the chat shows a warning with **Export handoff…**. The same action is in every chat's right-click menu and works whatever the usage figures say: it asks no AI. It saves a Markdown file with the recent conversation, any unfinished reply's reports and, for the server operator, the folder, branch, uncommitted files, worker checkouts, checks and usage. It can hold anything typed into that chat, so read it before sharing it.
+
+## Pausing, resuming and follow-ups
+
+- **Pause after this part** lets the current design, build or review part finish and starts nothing more. The reply is marked incomplete and nothing is committed. **Stop** ends it at once.
+- After an incomplete or interrupted reply, the chat keeps the reports, the commit the folder was on and any worker checkouts. Send "continue", or the same message again, and the AIs are told what was recorded, where the folder is now, and to check before repeating anything. Under an incomplete reply, **Retry …'s part** writes a request for one assignment into the message box for you to send.
+- Press Enter while a reply is being written to queue one follow-up. It is sent by itself only when that reply finishes completely; otherwise it waits for you. It is not kept if you close the app, and it carries words only.
+- Right-click the empty space under your chats for **Summary of the last day…**, a file listing what each recent chat ended with and, for the server operator, the state of the folder.

@@ -69,6 +69,7 @@ enum Do {
     Archive(String, bool),
     AskDelete(Chat, String),
     Export(Chat),
+    Summary,
 }
 
 impl App {
@@ -251,6 +252,7 @@ impl App {
                 menu(ui);
                 if menu_item(ui, icons::PLUS, "New chat", TEXT) { action = Some(Do::NewChat(None)); }
                 if menu_item(ui, icons::FOLDER_PLUS, "New section", TEXT) { action = Some(Do::NewSection(None)); }
+                if menu_item(ui, icons::FILE_TEXT, "Summary of the last day…", TEXT) { action = Some(Do::Summary); }
             });
         });
         if let Some(action) = action {
@@ -444,6 +446,7 @@ impl App {
             }
             Do::AskDelete(chat, title) => self.deleting = Some((chat, title)),
             Do::Export(chat) => self.export_handoff(ctx, &chat),
+            Do::Summary => self.get(ctx, "handoff", "summary"),
             Do::ChatVaults(key, vaults) => self.set_chat_vaults(ctx, key, vaults),
             Do::SectionVaults(id, vaults) => {
                 if let Some(section) = self.sections.sections.iter_mut().find(|s| s.id == id) {

@@ -65,6 +65,9 @@ enum Action {
     Stop,
     Go,
     AlwaysGo,
+    Pause,
+    /// Put a request to redo one assignment in the composer, for the user to send.
+    Part(String),
 }
 
 impl App {
@@ -340,6 +343,15 @@ impl App {
             && (input.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
                 || input.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter)));
         let here = self.turn.as_ref().is_some_and(|turn| turn.chat == self.current());
+        // shortcut: one queued message per window, words only; a list would be the upgrade.
+        if here && enter && !self.input.trim().is_empty() {
+            let chat = self.current();
+            let text = std::mem::take(&mut self.input);
+            match self.queued.as_mut().filter(|(at, _)| *at == chat) {
+                Some((_, queued)) => { queued.push('\n'); queued.push_str(&text); }
+                None => self.queued = Some((chat, text)),
+            }
+        }
         let elsewhere = self.turn.is_some() && !here;
         // The server runs one job at a time in a project.
         let collecting = self.learning.as_ref().is_some_and(Learning::working);
@@ -359,6 +371,7 @@ impl App {
             if collecting {
                 ui.label(egui::RichText::new("Lessons are being collected. You can send when that finishes.").small().color(MUTED));
             }
+            self.queued_line(ui, ctx);
             let current = chat_key(&self.current());
             let enabled = self.workspace["ponytail"].as_bool().unwrap_or(true);
             self.bands.entry(current).or_default().show(ui, enabled, &mut self.input);
@@ -370,7 +383,7 @@ impl App {
                     self.attached_chips(ui);
                     let editor = egui::ScrollArea::vertical().id_salt("composer-draft").max_height(180.0)
                         .show(ui, |ui| ui.add(egui::TextEdit::multiline(&mut self.input).id(editor_id)
-                            .hint_text("Message Hive Mind, or type / for a skill").desired_width(f32::INFINITY)
+                            .hint_text(if here { "Enter queues a follow-up for when this reply finishes" } else { "Message Hive Mind, or type / for a skill" }).desired_width(f32::INFINITY)
                             .desired_rows(2).lock_focus(true).frame(false))).inner;
                     if std::mem::take(&mut self.focus_composer) { editor.request_focus(); }
                     if let Some(id) = &complete {
@@ -410,6 +423,36 @@ impl App {
                     if send { self.send_message(ctx); }
                 });
         });
+    }
+
+    fn queued_line(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let chat = self.current();
+        let Some((_, text)) = self.queued.clone().filter(|(at, _)| *at == chat) else { return };
+        let (mut edit, mut send) = (false, false);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new(format!("Queued: {}", hive_mind::memory::truncate(&text, 120))).small().color(MUTED));
+            edit = ui.small_button("Edit").clicked();
+            send = self.turn.is_none() && ui.small_button("Send now").clicked();
+        });
+        if edit {
+            self.queued = None;
+            self.input = if self.input.trim().is_empty() { text } else { format!("{text}\n{}", self.input) };
+            self.focus_composer = true;
+        } else if send {
+            self.send_queued(ctx);
+        }
+    }
+
+    /// Sends the queued message, leaving whatever is being typed where it is.
+    fn send_queued(&mut self, ctx: &egui::Context) {
+        let chat = self.current();
+        if self.turn.is_some() || self.history_loading || self.learning.as_ref().is_some_and(Learning::working) { return; }
+        let Some((_, text)) = self.queued.take_if(|(at, _)| *at == chat) else { return };
+        let draft = std::mem::replace(&mut self.input, text);
+        let files = std::mem::take(&mut self.files);
+        self.send_message(ctx);
+        self.input = draft;
+        self.files = files;
     }
 
     fn voice_buttons(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -699,9 +742,18 @@ impl App {
                     }
                     self.history.push((REPLY.into(), answer));
                 }
+                let chat = turn.chat.clone();
+                let complete = turn.view["state"] == "done";
+                let unfinished: Vec<(String, String)> = turn.view["steps"].as_array().into_iter().flatten()
+                    .filter(|step| !complete && matches!(step["status"].as_str(), Some("failed" | "blocked" | "waiting")))
+                    .map(|step| (step["who"].as_str().unwrap_or_default().to_owned(), step["task"].as_str().unwrap_or_default().to_owned()))
+                    .collect();
+                self.retry = (!unfinished.is_empty()).then(|| (chat.clone(), unfinished));
                 self.turn = None;
                 self.get(ctx, "chat_list", "chats");
                 self.check_usage(ctx);
+                // Only a finished reply sends the follow-up by itself; anything else waits for you.
+                if complete && chat == self.current() { self.send_queued(ctx); }
             }
             "failed" => {
                 let detail = turn.view["error"].as_str().unwrap_or("The reply failed").to_owned();
@@ -806,6 +858,15 @@ impl App {
                     });
                 }
                 self.lessons_under_reply(ui, ctx);
+                if let Some((_, parts)) = self.retry.as_ref().filter(|(chat, _)| *chat == current && self.turn.is_none()) {
+                    ui.horizontal_wrapped(|ui| {
+                        for (who, task) in parts {
+                            if ui.button(format!("Retry {who}'s part")).on_hover_text(task).clicked() {
+                                action = Some(Action::Part(format!("Retry only this assignment and keep what is finished.\n{who}: {task}")));
+                            }
+                        }
+                    });
+                }
                 if let Some(turn) = self.turn.as_ref().filter(|turn| turn.chat == current) {
                     ui.add_space(14.0);
                     action = progress(ui, &turn.view, turn.since.elapsed().as_secs());
@@ -829,6 +890,11 @@ impl App {
             }
             Some(Action::Stop) => self.stop(ctx),
             Some(Action::Go) => self.go(ctx),
+            Some(Action::Pause) => self.turn_call(ctx, "went", Method::POST, "/pause"),
+            Some(Action::Part(text)) => {
+                self.input = text;
+                self.focus_composer = true;
+            }
             Some(Action::AlwaysGo) => self.get(ctx, "autostart", "config"),
             None => {}
         }
@@ -970,6 +1036,9 @@ fn progress(ui: &mut egui::Ui, view: &Value, seconds: u64) -> Option<Action> {
         }
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
+            if !waiting && ui.button("Pause after this part").on_hover_text("Lets the current part finish, then starts nothing more").clicked() {
+                action = Some(Action::Pause);
+            }
             if waiting {
                 if ui.add(primary("Go")).clicked() { action = Some(Action::Go); }
                 if ui.button("Cancel").clicked() { action = Some(Action::Stop); }
@@ -1150,6 +1219,27 @@ mod tests {
         screen.app.send_message(&screen.ctx);
         assert!(screen.app.page == Page::Advanced);
         assert!(screen.app.turn.is_none() && screen.app.history.is_empty());
+    }
+
+    #[test]
+    fn a_follow_up_typed_during_a_reply_waits_when_that_reply_fails() {
+        let mut screen = Screen::new();
+        screen.typed("first");
+        screen.key(egui::Key::Enter, egui::Modifiers::NONE);
+        screen.typed("then the tests");
+        screen.key(egui::Key::Enter, egui::Modifiers::NONE);
+        assert_eq!(screen.app.queued.as_ref().map(|(_, text)| text.as_str()), Some("then the tests"));
+        assert_eq!((screen.app.input.as_str(), screen.app.history.len()), ("", 1));
+        for _ in 0..200 {
+            std::thread::sleep(Duration::from_millis(100));
+            screen.app.poll(&screen.ctx);
+            if screen.app.turn.is_none() { break; }
+        }
+        assert!(screen.app.queued.is_some() && screen.app.turn.is_none(), "a failed reply sends nothing by itself");
+        screen.app.input = "a draft".into();
+        screen.app.send_queued(&screen.ctx);
+        assert_eq!(screen.app.history.last().unwrap().1, "then the tests");
+        assert_eq!((screen.app.input.as_str(), screen.app.queued.is_none()), ("a draft", true));
     }
 
     #[test]

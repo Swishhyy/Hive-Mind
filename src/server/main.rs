@@ -842,6 +842,8 @@ pub async fn main()->Result<()>{
         .route("/v1/projects/{id}/turns/{turn}",get(turns::show))
         .route("/v1/projects/{id}/turns/{turn}/stop",post(turns::stop))
         .route("/v1/projects/{id}/turns/{turn}/go",post(turns::go))
+        .route("/v1/projects/{id}/turns/{turn}/pause",post(turns::pause))
+        .route("/v1/projects/{id}/summary",get(handoff::summary))
         .route("/v1/projects/{id}/sections",get(get_sections).put(put_sections))
         .route("/v1/projects/{id}/library/{kind}",get(list_library))
         .route("/v1/projects/{id}/library/{kind}/{name}",axum::routing::put(put_library))
