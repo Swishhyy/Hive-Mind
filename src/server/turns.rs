@@ -270,6 +270,9 @@ fn launch(app: &App, user: &Identity, project: &Project, id: String, mut request
                 // A new stage starts with a clean list, so nothing old looks current.
                 if turn.view.phase != progress.phase { turn.view.activity.clear(); }
                 turn.view.phase = progress.phase.clone();
+                if !progress.coordinator.is_empty() {
+                    turn.view.coordinator.clone_from(&progress.coordinator);
+                }
                 turn.view.track(&progress.steps, std::time::Instant::now());
             })
         };

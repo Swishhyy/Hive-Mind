@@ -2,9 +2,9 @@
 
 ## Follow a chat
 
-On a wide chat pane (880 points or more), a team turn opens a resizable panel on the right. The panel shows the configured orchestrator, current phase, running and queued assignments, and the eight most recent handoffs. For a narrower window, check the inline task list. Expand a report there to see the result.
+On a wide chat pane (880 points or more), a team turn opens a resizable panel on the right. The panel shows the current orchestrator, current phase, running and queued assignments, and the eight most recent handoffs. For a narrower window, check the inline task list. Expand a report there to see the result.
 
-Each timer counts wall time since that specialist started its attempt. Waiting for approval or capacity does not count. A replacement starts at zero. A handoff records dispatch or return through the team engine. It does not imply a separate model call or a direct conversation between agents. Tool activity depends on provider support. The panel uses existing status polls and closes when the turn ends.
+Each timer counts wall time since that specialist started its attempt. Waiting for approval or capacity does not count. A replacement starts at zero. A handoff records dispatch or return through the team engine. It does not imply a separate model call or a direct conversation between agents. Tool activity depends on provider support. The panel uses existing status polls and closes when the turn ends. Expand **Team activity** below the latest reply to see durations and handoffs for a turn that finished while you were watching. This compact recap is kept in desktop memory only.
 
 ## Set up a team
 

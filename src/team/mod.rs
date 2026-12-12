@@ -39,6 +39,8 @@ pub struct Step {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Progress {
     pub phase: String,
+    #[serde(default)]
+    pub coordinator: String,
     pub steps: Vec<Step>,
     /// AIs that failed during this reply, so it does not wait on them again.
     #[serde(skip)]
@@ -407,10 +409,18 @@ async fn ask_any<'a, P: Fn(&str) -> Result<String> + Sync>(request: &Request<'a>
         return Err(over_limit(request, agent, job));
     }
     for (index, id) in candidates.iter().enumerate() {
+        if job == Job::Lead {
+            progress.coordinator = (*id).to_owned();
+        } else if job == Job::Advise {
+            if let Some(step) = progress.steps.last_mut() {
+                step.who = (*id).to_owned();
+                step.status = "working".into();
+            }
+        }
         if index > 0 {
             progress.phase = format!("{id} is taking over from {}", candidates[index - 1]);
-            report(progress);
         }
+        report(progress);
         match async { ask(request, id, prompt(id)?, may_edit, tools).await }.await {
             Ok(output) => {
                 if index > 0 { progress.took_over(candidates[0], id, &reason); }
@@ -500,6 +510,7 @@ pub async fn plan(request: &Request<'_>, report: Report<'_>) -> Result<(Plan, Pr
     let advisor = advisor_id(config, head).filter(|id| !candidates(request, id, Job::Advise, &[]).is_empty());
     let members = members(request, head);
     let mut progress = Progress::doing(format!("{} is thinking", lead_now(request, head, &[])));
+    progress.coordinator = lead_now(request, head, &[]).to_owned();
     report(&progress);
     // With nobody to hand changes to, the orchestrator makes them itself.
     let allowed = request.folder.is_some_and(|(_, edits)| edits);
@@ -519,7 +530,7 @@ pub async fn plan(request: &Request<'_>, report: Report<'_>) -> Result<(Plan, Pr
         let question = question.unwrap_or_else(|| "Plan how to handle the user's message.".into());
         progress.phase = format!("{head} is consulting {advisor}");
         let at = progress.steps.len();
-        progress.steps.push(Step { who: advisor.into(), task: question.clone(), status: "working".into(), output: String::new() });
+        progress.steps.push(Step { who: advisor.into(), task: question.clone(), status: "waiting".into(), output: String::new() });
         report(&progress);
         let advice = ask_any(request, advisor, Job::Advise, &mut progress, report, false, false, |id| {
             Ok(format!("{}You advise the head of a team. Be specific and brief.\nUser:\n{}\nThe head asks:\n{question}",

@@ -616,6 +616,19 @@ impl App {
             "done" | "partial" => {
                 let answer = turn.view["answer"].as_str().unwrap_or_default().to_owned();
                 if turn.chat == self.current() {
+                    if let Some(routes) = turn.view["routes"].as_array().filter(|r| !r.is_empty()) {
+                        // Keep a compact receipt for the latest reply, without retaining prompts or reports.
+                        let mut lines = Vec::new();
+                        for (i, step) in turn.view["steps"].as_array().into_iter().flatten().enumerate() {
+                            lines.push(format!("{} · {} · {}", step["who"].as_str().unwrap_or("Agent"),
+                                step["status"].as_str().unwrap_or_default(), duration_label(&turn.view, i)));
+                        }
+                        lines.extend(routes.iter().filter_map(|r| r.as_str().map(str::to_string)));
+                        ctx.data_mut(|data| data.insert_temp(egui::Id::new("last-team-receipt"),
+                            (self.project.clone(), chat_key(&turn.chat), self.history.len(), lines)));
+                    } else {
+                        ctx.data_mut(|data| data.remove::<(String, String, usize, Vec<String>)>(egui::Id::new("last-team-receipt")));
+                    }
                     self.history.push((REPLY.into(), answer));
                 }
                 self.turn = None;
@@ -698,6 +711,19 @@ impl App {
                         own_message(ui, message, width);
                     } else {
                         reply(ui, &label, message);
+                        if index + 1 == self.history.len() {
+                            let receipt = ctx.data(|data| data.get_temp::<(String, String, usize, Vec<String>)>(
+                                egui::Id::new("last-team-receipt")));
+                            if let Some((project, chat, at, lines)) = receipt {
+                                if at == index && project == self.project && chat == chat_key(&current) {
+                                    ui.collapsing("Team activity", |ui| {
+                                        for line in lines {
+                                            ui.label(egui::RichText::new(line).small().color(MUTED));
+                                        }
+                                    });
+                                }
+                            }
+                        }
                     });
                 }
                 if let Some(turn) = self.turn.as_ref().filter(|turn| turn.chat == current) {
