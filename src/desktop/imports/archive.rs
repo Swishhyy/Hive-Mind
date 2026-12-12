@@ -129,7 +129,7 @@ mod tests {
             writer.start_file(file, zip::write::SimpleFileOptions::default()).unwrap();
             writer.write_all(text).unwrap();
         }
-        writer.set_comment("0123456789012345678901234567890123456789");
+        writer.set_comment("0123456789012345678901234567890123456789").unwrap();
         let found = unpack(writer.finish().unwrap().into_inner()).unwrap();
         assert_eq!((found.license.as_str(), found.revision.len()), ("MIT License", 40));
         let names: Vec<_> = found.items.iter().map(|item| item["name"].as_str().unwrap()).collect();
