@@ -139,12 +139,15 @@ fn members(config: &Value, accounts: &Value) -> Vec<Member> {
 /// would do what, in words. Permissions are left as they are.
 fn suggest(config: &Value, accounts: &Value, local_leads: bool) -> Option<(Value, Vec<String>)> {
     let members = members(config, accounts);
+    // Stages go to sign-ins, or to local models when there is nothing else. Never to a paid key.
+    let mut able: Vec<&Member> = members.iter().filter(|member| member.rank() > 0).collect();
+    if able.is_empty() { able = members.iter().filter(|member| member.tool == Tool::Ollama).collect(); }
     // The first name wins a tie, so the same setup is always suggested the same way.
-    let best = |score: &dyn Fn(&Member) -> (bool, bool, u8)| members.iter().rev().max_by_key(|member| score(member));
-    let builder = best(&|m| (m.edits(), m.rank() > 0, m.rank()))?;
-    let planner = best(&|m| (m.rank() > 0, m.edits(), m.rank()))?;
+    let best = |score: &dyn Fn(&Member) -> (bool, bool, u8)| able.iter().copied().rev().max_by_key(|member| score(member));
+    let builder = best(&|m| (m.edits(), true, m.rank()))?;
+    let planner = best(&|m| (true, m.edits(), m.rank()))?;
     let other = |m: &Member| m.name != builder.name;
-    let reviewer = best(&|m| (other(m) && m.rank() > 0, other(m) && m.tool != builder.tool, m.rank()))?;
+    let reviewer = best(&|m| (other(m), other(m) && m.tool != builder.tool, m.rank()))?;
     let mut config = config.clone();
     for (member, role) in [(planner, "planner"), (builder, "coder"), (reviewer, "reviewer")] {
         add_role(&mut config, &member.name, role);
@@ -356,7 +359,7 @@ impl App {
             intro(ui, "Plan, build, check, review. Bigger plans do more of the work:");
             for line in lines { ui.add(egui::Label::new(format!("•  {line}")).wrap()); }
         } else {
-            intro(ui, "Add an AI first.");
+            intro(ui, "This needs a Claude, ChatGPT, Gemini or Grok sign-in, or a local model. Paid API keys are not picked for you.");
         }
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
@@ -598,6 +601,18 @@ mod tests {
         let (made, _) = suggest(&config, &json!({}), false).unwrap();
         assert_eq!([holder(&made, "coder"), holder(&made, "reviewer")], ["claude", "codex"]);
         assert!(suggest(&json!({"agents": {}}), &json!({}), false).is_none());
+        // A paid key gets no stage, even as the only other AI to review.
+        let paid = config["agents"]["paid"].clone();
+        config["agents"].as_object_mut().unwrap().remove("codex");
+        let (made, _) = suggest(&config, &json!({}), false).unwrap();
+        assert_eq!([holder(&made, "planner"), holder(&made, "coder"), holder(&made, "reviewer")], ["claude", "claude", "claude"]);
+        assert!(suggest(&json!({"agents": {"paid": paid}}), &json!({}), false).is_none());
+        // Ticked, a local model takes over from the orchestrator already chosen; unticked, it does not.
+        config["agents"]["claude"]["role"] = json!(ORCHESTRATOR);
+        config["agents"]["local"] = json!({"role": "general", "provider": {"kind": "ollama", "endpoint": "http://127.0.0.1:11434", "model": "m"}});
+        for (ticked, head) in [(true, "local"), (false, "claude")] {
+            assert_eq!(holder(&suggest(&config, &json!({}), ticked).unwrap().0, ORCHESTRATOR), head);
+        }
     }
 
     #[test]
