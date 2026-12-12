@@ -26,7 +26,7 @@ impl Phase {
     }
 }
 
-fn classify<'a>(roles: impl Iterator<Item = &'a str>) -> Phase {
+pub(super) fn classify<'a>(roles: impl Iterator<Item = &'a str>) -> Phase {
     let mut roles = roles.filter(|role| !super::is_lead_role(role));
     match (roles.next(), roles.next()) {
         (Some(role), None) if role.eq_ignore_ascii_case("planner") => Phase::Design,
@@ -35,8 +35,12 @@ fn classify<'a>(roles: impl Iterator<Item = &'a str>) -> Phase {
     }
 }
 
+/// Also when the marker is written as bold, a heading, a quote or code.
 pub(super) fn blocked(output: &str) -> bool {
-    output.trim_start().get(..8).is_some_and(|prefix| prefix.eq_ignore_ascii_case("BLOCKED:"))
+    let mark = |c: char| matches!(c, '*' | '_' | '`' | '#' | '>');
+    let start = output.trim_start_matches(|c: char| c.is_whitespace() || mark(c));
+    start.get(..7).is_some_and(|word| word.eq_ignore_ascii_case("BLOCKED"))
+        && start[7..].trim_start_matches(mark).starts_with(':')
 }
 
 pub(super) fn handoff(progress: &Progress, budget: usize) -> String {
@@ -151,6 +155,10 @@ mod tests {
     #[test]
     fn blockers_are_explicit() {
         assert!(blocked("  blocked: missing dependency"));
+        for marked in ["**BLOCKED:** no key", "**Blocked**: no key", "> BLOCKED: x", "## `BLOCKED:` x"] {
+            assert!(blocked(marked), "{marked}");
+        }
         assert!(!blocked("No tasks blocked: tests passed"));
+        assert!(!blocked("Blocked users are filtered out"));
     }
 }

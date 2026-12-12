@@ -48,12 +48,16 @@ async fn main()->Result<()> {
         println!("{}",serde_json::to_string_pretty(&discovery::discover())?);
         return Ok(());
     }
-    let config:Config=serde_json::from_slice(&fs::read(&cli.config)?)?;
+    let mut config:Config=serde_json::from_slice(&fs::read(&cli.config)?)?;
     if config.max_parallel==0 || config.max_tasks==0 || config.timeout_secs==0 || config.agents.values().any(|a|a.concurrency==0){bail!("Limits must be positive");}
     fs::create_dir_all(&config.vault)?;
     fs::create_dir_all(".hive/runs")?;
     let cwd=std::env::current_dir()?;
     let execute_requested = matches!(&cli.command, Commands::Run{..});
+    // Run from a project, the tool works in that project unless the settings name another folder.
+    if matches!(&cli.command, Commands::Plan{..}|Commands::Run{..}|Commands::Resume{..}) {
+        config.work_folder.get_or_insert_with(|| WorkFolder{path:cwd.display().to_string(),edits:true});
+    }
     match cli.command {
         Commands::Init|Commands::Tools=>unreachable!(),
         Commands::Permissions=>println!("{}",serde_json::to_string_pretty(&config.autonomy)?),
