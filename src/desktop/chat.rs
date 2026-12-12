@@ -340,6 +340,9 @@ impl App {
             if collecting {
                 ui.label(egui::RichText::new("Lessons are being collected. You can send when that finishes.").small().color(MUTED));
             }
+            let current = chat_key(&self.current());
+            let enabled = self.workspace["ponytail"].as_bool().unwrap_or(true);
+            self.bands.entry(current).or_default().show(ui, enabled, &mut self.input);
             self.voice_bar(ui, ctx);
             egui::Frame::new().fill(FIELD)
                 .stroke(Stroke::new(1.0_f32, if focused { HONEY } else { EDGE }))
@@ -562,6 +565,8 @@ impl App {
         }
         let body = json!({
             "with": chat.0, "message": message, "thread": chat.1,
+            "intensity": self.bands.get(&key).and_then(|b| b.level),
+            "compact": self.bands.get(&key).is_some_and(|b| b.compact),
             "skill": self.skill_of(&message), "section": self.section,
             "vaults": self.chat_vaults(&chat_key(&chat), self.section.as_deref()), "any_ai": any_ai,
             "files": files,
@@ -657,6 +662,7 @@ impl App {
         let Some(turn) = self.turn.as_ref() else { return };
         match turn.view["state"].as_str().unwrap_or_default() {
             "done" | "partial" => {
+                self.bands.entry(chat_key(&turn.chat)).or_default().record(&turn.view["totals"]);
                 let answer = turn.view["answer"].as_str().unwrap_or_default().to_owned();
                 if turn.chat == self.current() {
                     if let Some(routes) = turn.view["routes"].as_array().filter(|r| !r.is_empty()) {

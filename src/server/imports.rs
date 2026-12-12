@@ -25,8 +25,7 @@ fn install(root: &FsPath, item: Item) -> Result<String> {
             let path = root.join("hive.json");
             let mut raw: Value = serde_json::from_slice(&fs::read(&path)?)?;
             let config: Config = serde_json::from_value(raw.clone())?;
-            if config.mcp_servers.contains_key(&name) || config.agents.values().any(|a| a.mcp.contains(&name)
-                || matches!(&a.provider, Provider::McpTool { server, .. } if server == &name)) {
+            if config.mcp_servers.contains_key(&name) || config.agents.values().any(|a| a.mcp.contains(&name)) {
                 bail!("MCP name already used or assigned. Choose another name.");
             }
             if let Some(address) = &url {

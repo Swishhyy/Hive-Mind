@@ -2,6 +2,7 @@
 use super::{App, Page, theme::*};
 use anyhow::{bail, Context, Result};
 use eframe::egui;
+use reqwest::Method;
 use serde_json::{Value, json};
 use std::{fs, path::Path};
 
@@ -162,7 +163,7 @@ impl App {
             ui.label(&form.notice);
             if !form.items.is_empty() {
                 ui.label(egui::RichText::new("Check text and arguments for secrets. Only install trusted items. MCP commands can run when connected.").color(HONEY));
-                ui.label(format!("Destination: {}", self.project));
+                ui.label(format!("Destination: {} on {}", self.project, if self.client_only { "connected server" } else { "this workspace" }));
             }
             for (index, raw) in form.items.iter_mut().enumerate() {
                 let name = serde_json::from_str::<Value>(raw).unwrap_or_default();

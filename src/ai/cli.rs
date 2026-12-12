@@ -480,6 +480,7 @@ pub fn read_claude_stream(output: &str, asked: &str) -> Option<ClaudeReply> {
             }
             Some("system") if event["subtype"] == "init" => started = event["model"].as_str().map(str::to_owned),
             Some("result") => {
+                crate::activity::usage(&event);
                 finished = true;
                 reply.text = event["result"].as_str().unwrap_or_default().to_owned();
                 reply.failed = event["is_error"] == true;

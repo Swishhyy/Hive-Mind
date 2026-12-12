@@ -292,7 +292,11 @@ make a sensible choice and say what you assumed. Still ask before deleting or pu
 
 fn optimization(config: &Config, profile: &crate::model::Agent) -> &'static str {
     if config.team.ponytail && ["coder", "planner", "reviewer"].iter().any(|role| profile.has(role)) {
-        include_str!("../../third-party/ponytail/prompt.md")
+        match config.team.intensity.as_str() {
+            "lite" => "Solve the entire request. Reuse existing code and name any simpler alternative briefly. Keep checks and validation.\n",
+            "ultra" => concat!("Before implementing, question unnecessary complexity and identify what can be omitted safely. Preserve every requirement.\n", include_str!("../../third-party/ponytail/prompt.md")),
+            _ => include_str!("../../third-party/ponytail/prompt.md"),
+        }
     } else {
         ""
     }
@@ -653,12 +657,13 @@ async fn work(request: &Request<'_>, tasks: &[Assignment], progress: &mut Progre
     let sink = activity::sink();
     let start = |running: &mut JoinSet<(usize, Result<String>)>, index: usize, (id, provider, prompt, tools): Attempt| {
         let sink = sink.clone();
+        let meter = activity::meter();
         let (root, seconds) = (request.root.to_owned(), config.timeout_secs);
         let folder = request.folder.map(|(path, edits)| (dirs.map_or_else(|| path.to_owned(), |d| d[index].clone()), edits && may_edit));
         let attached = request.attached.to_vec();
         running.spawn(async move {
             let folder = folder.as_ref().map(|(path, edits)| (path.as_path(), *edits));
-            let result = activity::watched(sink, &id, provider::invoke_with(&provider, &prompt, &root, seconds, folder, &tools, &attached)).await.and_then(|output| {
+            let result = activity::measured(meter, activity::watched(sink, &id, provider::invoke_with(&provider, &prompt, &root, seconds, folder, &tools, &attached))).await.and_then(|output| {
                 if output.trim().is_empty() { anyhow::bail!("returned an empty reply"); }
                 Ok(output)
             });

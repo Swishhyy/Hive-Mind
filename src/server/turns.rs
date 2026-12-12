@@ -30,6 +30,7 @@ pub(super) struct View {
     /// What the AIs are doing right now, oldest first. Only some tools report it.
     activity: Vec<Doing>,
     coordinator: String,
+    totals: activity::Totals,
     routes: Vec<String>,
     elapsed: Vec<u64>,
     #[serde(skip)]
@@ -92,6 +93,10 @@ pub(super) struct Request {
     message: String,
     thread: Option<uuid::Uuid>,
     skill: Option<String>,
+    #[serde(default)]
+    intensity: Option<String>,
+    #[serde(default)]
+    compact: bool,
     section: Option<String>,
     /// The imported vaults this chat reads, by folder name.
     #[serde(default)]
@@ -207,6 +212,13 @@ fn launch(app: &App, user: &Identity, project: &Project, id: String, mut request
     let slot = app.slots.clone().try_acquire_owned()
         .map_err(|_| err(StatusCode::CONFLICT, Code::Task, "Server capacity reached"))?;
     let mut config = config(project).map_err(task_error)?;
+    if let Some(level) = &request.intensity {
+        if !matches!(level.as_str(), "off" | "lite" | "full" | "ultra") {
+            return Err(err(StatusCode::BAD_REQUEST, Code::Configuration, "Unknown optimization level"));
+        }
+        config.team.ponytail = level != "off";
+        config.team.intensity.clone_from(level);
+    }
     restrict(user, &config)?;
     // Only a vault that is really there counts.
     config.chat_vaults = Some(memory::vaults(&config.vault).into_iter().map(|(folder, _)| folder)
@@ -241,7 +253,7 @@ fn launch(app: &App, user: &Identity, project: &Project, id: String, mut request
     let rules = config.assistants.get(&request.with).map(|assistant| assistant.rules.clone()).unwrap_or_default();
     let background = format!("{rules}\n{previous}\n{}\nPrevious conversation:\n{}",
         skill.map(|text| format!("Skill the user chose (follow it):\n{text}")).unwrap_or_default(),
-        memory::recent_transcript(&history, config.context_chars / 2));
+        memory::recent_transcript(&history, config.context_chars / if request.compact { 8 } else { 2 }));
     if let Lead::Team { head, .. } = &lead {
         config.team.leader = Some(head.clone());
     }
@@ -313,7 +325,8 @@ fn launch(app: &App, user: &Identity, project: &Project, id: String, mut request
             Arc::new(move |who: &str, what: &str| change(&turns, &id, |turn| turn.view.noted(who, what)))
         };
         // Ok(None) means the plan is waiting for the user.
-        let outcome: Result<Option<String>> = activity::watched(Some(sink), "", async {
+        let meter = activity::Meter::default();
+        let outcome: Result<Option<String>> = activity::measured(Some(meter.clone()), activity::watched(Some(sink), "", async {
             match (&lead, approved) {
                 (Lead::Direct(agent), _) => {
                     report(&Progress::doing(format!("{agent} is writing")));
@@ -337,7 +350,8 @@ fn launch(app: &App, user: &Identity, project: &Project, id: String, mut request
                     }
                 },
             }
-        }).await;
+        })).await;
+        change(&turns, &turn_id, |turn| turn.view.totals = meter.lock().unwrap_or_else(|e| e.into_inner()).clone());
         // A plan waiting for Go keeps its files.
         if matches!(outcome, Ok(None)) { copies.0 = None; }
         // The user is told which files changed, whatever the reply says.

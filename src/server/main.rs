@@ -141,7 +141,7 @@ async fn assistants(State(a):State<App>,h:HeaderMap,Path(id):Path<String>)->Repl
         None=>None,
     };
     let vaults:Vec<Value>=memory::vaults(&c.vault).into_iter().map(|(id,name)|json!({"id":id,"name":name})).collect();
-    Ok(Json(json!({"defaults":defaults,"vaults":vaults,"repository":repository,"assistants":c.assistants,"agents":agents,"head":head,"advisor":advisor,"preferred":c.team.preferred,"head_reviews":c.team.head_reviews,
+    Ok(Json(json!({"ponytail":c.team.ponytail,"defaults":defaults,"vaults":vaults,"repository":repository,"assistants":c.assistants,"agents":agents,"head":head,"advisor":advisor,"preferred":c.team.preferred,"head_reviews":c.team.head_reviews,
         "admin":user.admin,"folder":c.work_folder.filter(|_|user.admin)})))
 }
 async fn get_config(State(a):State<App>,h:HeaderMap,Path(id):Path<String>)->Reply{

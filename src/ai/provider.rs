@@ -47,7 +47,10 @@ pub async fn invoke_in(provider: &Provider, prompt: &str, cwd: &Path, seconds: u
 /// Like `invoke_in`, also handing a command-line AI the MCP servers it may use.
 pub async fn invoke_with(provider: &Provider, prompt: &str, cwd: &Path, seconds: u64, folder: Option<(&Path, bool)>,
     tools: &[(String, crate::mcp::Server)], attached: &[Attached]) -> Result<String> {
-    Ok(run(provider, prompt, cwd, seconds, folder, tools, Some(attached)).await?.0)
+    let start = std::time::Instant::now();
+    let result = run(provider, prompt, cwd, seconds, folder, tools, Some(attached)).await;
+    activity::duration(start.elapsed());
+    Ok(result?.0)
 }
 
 /// How an AI gets at attached pictures. Only the two whose way of doing it is known are
@@ -153,6 +156,7 @@ async fn run(provider: &Provider, prompt: &str, cwd: &Path, seconds: u64, folder
                     request = request.bearer_auth(api_key(name)?);
                 }
                 let response: Value = answered(request.send().await?).await?;
+        activity::usage(&response);
                 response["choices"][0]["message"]["content"].as_str().map(str::to_owned)
                     .context("Missing compatible API message content")
             }
@@ -241,6 +245,7 @@ async fn ollama(endpoint: &str, model: &str, prompt: &str) -> Result<String> {
             }
         }
         let response: Value = reply.error_for_status()?.json().await?;
+        activity::usage(&response);
         let content = response["message"]["content"].as_str().context("Missing Ollama message content")?;
         let thought = response["message"]["thinking"].as_str().is_some_and(|text| !text.is_empty());
         if content.trim().is_empty() && thought && body["think"].is_null() {

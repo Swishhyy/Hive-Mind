@@ -6,6 +6,7 @@ use anyhow::{bail, Context, Result};
 mod server;
 mod chat;
 mod imports;
+mod band;
 mod folder_picker;
 mod lessons;
 mod library_pages;
@@ -107,6 +108,7 @@ struct Call {
 #[derive(Default)]
 struct App {
     importer: imports::Import,
+    bands: std::collections::BTreeMap<String, band::Band>,
     // Connection
     local_server_lifetime: Option<std::process::ChildStdin>,
     client_only: bool,
@@ -440,6 +442,7 @@ impl App {
     /// Forgets everything that belongs to one project and loads the current one.
     fn open_project(&mut self, ctx: &egui::Context) {
         self.importer = Default::default();
+        self.bands.clear();
         self.workspace = Value::Null;
         self.config = None;
         self.config_text.clear();

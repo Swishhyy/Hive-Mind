@@ -140,6 +140,8 @@ fn default_depth()->usize{3}
 pub struct Team {
     /// Use Ponytail for implementation, planning and review.
     pub ponytail: bool,
+    #[serde(skip)]
+    pub intensity: String,
     pub head: Option<String>,
     /// A stronger model the head may consult.
     pub advisor: Option<String>,
@@ -155,7 +157,7 @@ pub struct Team {
 }
 impl Default for Team {
     fn default() -> Self {
-        Self { ponytail: true, head: None, advisor: None, head_reviews: true, follow_ups: 2, preferred: BTreeMap::new(), leader: None }
+        Self { ponytail: true, intensity: String::new(), head: None, advisor: None, head_reviews: true, follow_ups: 2, preferred: BTreeMap::new(), leader: None }
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
