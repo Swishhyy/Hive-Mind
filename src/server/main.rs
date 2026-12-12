@@ -376,6 +376,39 @@ async fn put_skill(State(a): State<App>, h: HeaderMap, Path((id, name)): Path<(S
     Ok(Json(json!({"id": name, "saved": true})))
 }
 
+/// Worker checkouts live under the folder the AIs work in.
+fn worker_root(project: &Project) -> Result<Option<PathBuf>> {
+    Ok(config(project)?.work_folder.map(|work| PathBuf::from(work.path)))
+}
+
+async fn worktrees(State(a): State<App>, h: HeaderMap, Path(id): Path<String>) -> Reply {
+    let (user, project) = access(&a, &h, &id, false, false)?;
+    if !user.admin { return Err(err(StatusCode::FORBIDDEN, Code::Configuration, "Administrator required")); }
+    let checkouts = match worker_root(&project).map_err(task_error)? {
+        Some(root) => tokio::task::spawn_blocking(move || hive_mind::workspace::list(&root)).await
+            .map_err(|e| task_error(e.into()))?.map_err(task_error)?,
+        None => Vec::new(),
+    };
+    Ok(Json(json!({"worktrees": checkouts})))
+}
+
+#[derive(Deserialize)]
+struct RemoveWorktree { run: String, task: String, #[serde(default)] discard: bool }
+
+async fn remove_worktree(State(a): State<App>, h: HeaderMap, Path(id): Path<String>,
+    Json(req): Json<RemoveWorktree>) -> Reply {
+    let (user, project) = access(&a, &h, &id, true, true)?;
+    if !user.admin { return Err(err(StatusCode::FORBIDDEN, Code::Configuration, "Administrator required")); }
+    let _guard = project.gate.try_lock().map_err(|_|err(StatusCode::CONFLICT,Code::Task,"Project busy"))?;
+    let root = worker_root(&project).map_err(task_error)?
+        .ok_or_else(|| err(StatusCode::BAD_REQUEST, Code::Configuration, "No folder chosen"))?;
+    let said = format!("Removed the checkout of {}.", req.task);
+    audit(&project, &user, &format!("worktree_removed {} {} discard={}", req.run, req.task, req.discard));
+    tokio::task::spawn_blocking(move || hive_mind::workspace::remove(&root, &req.run, &req.task, req.discard)).await
+        .map_err(|e| task_error(e.into()))?.map_err(task_error)?;
+    Ok(Json(json!({"said": said})))
+}
+
 async fn project_instructions(State(a): State<App>, h: HeaderMap, Path(id): Path<String>) -> Reply {
     let (_, project) = access(&a, &h, &id, false, false)?;
     let body = hive_mind::instructions::head(&project.root).map_err(task_error)?;
@@ -825,6 +858,7 @@ pub async fn main()->Result<()>{
         .route("/v1/projects/{id}/detect",get(detect))
         .route("/v1/projects/{id}/github/repos",get(github_repos))
         .route("/v1/projects/{id}/usage",get(usage))
+        .route("/v1/projects/{id}/worktrees",get(worktrees).post(remove_worktree))
         .route("/v1/projects/{id}/accounts",get(accounts))
         .route("/v1/projects/{id}/github/clone",post(github_clone))
         .route("/v1/projects/{id}/memory/search",post(search))

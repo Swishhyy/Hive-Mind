@@ -81,6 +81,7 @@ impl App {
                 self.set_folder(ctx, Some((path, edits)));
             }
         }
+        self.worker_checkouts(ui, ctx);
         let Some(config) = self.config.clone() else { return };
         let mut auto = config["git"]["auto_commit"].as_bool().unwrap_or(false);
         let mut co_author = config["git"]["co_author"].as_bool().unwrap_or(false);
@@ -97,6 +98,48 @@ impl App {
             self.start(ctx, "config_saved", Method::PUT, path, Some(config));
         }
         if !self.notice.is_empty() { ui.label(egui::RichText::new(&self.notice).color(GOOD)); }
+    }
+
+    fn worker_checkouts(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        if self.worktrees.is_empty() { return; }
+        let busy = self.replying();
+        let mut wanted = None;
+        ui.add_space(10.0);
+        card(ui, |ui| {
+            ui.strong("Worker checkouts");
+            ui.label(egui::RichText::new("Separate copies that AIs working side by side left behind. Changes already combined into your folder still show here.")
+                .color(MUTED).small());
+            for checkout in &self.worktrees {
+                let text = |key: &str| checkout[key].as_str().unwrap_or_default();
+                let files: Vec<&str> = checkout["files"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                let commits = checkout["commits"].as_u64().unwrap_or(0);
+                ui.separator();
+                ui.label(format!("{} · run {}", text("task"), text("run").chars().take(8).collect::<String>()));
+                let mut about = match files.len() {
+                    0 => "No uncommitted changes".to_owned(),
+                    count => format!("{count} uncommitted: {}{}", files[..count.min(5)].join(", "), if count > 5 { ", …" } else { "" }),
+                };
+                if commits > 0 { about.push_str(&format!(" · {commits} commits not in your branch")); }
+                ui.label(egui::RichText::new(about).color(MUTED).small());
+                ui.add_enabled_ui(!busy, |ui| ui.horizontal(|ui| {
+                    if ui.button("Copy path").clicked() { ctx.copy_text(text("path").to_owned()); }
+                    let remove = |discard: bool| json!({"run": text("run"), "task": text("task"), "discard": discard});
+                    if files.is_empty() && commits == 0 {
+                        if ui.button("Remove").clicked() { wanted = Some(remove(false)); }
+                    } else {
+                        ui.menu_button("Delete…", |ui| {
+                            if ui.button("Delete this work for good").clicked() {
+                                wanted = Some(remove(true));
+                                ui.close_menu();
+                            }
+                        });
+                    }
+                }));
+            }
+        });
+        if let Some(body) = wanted {
+            self.start(ctx, "worktree_removed", Method::POST, self.path("worktrees"), Some(body));
+        }
     }
 
     fn pick_folder(&mut self, ctx: &egui::Context) {

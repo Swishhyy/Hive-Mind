@@ -53,6 +53,11 @@ pub(super) fn handoff(progress: &Progress, budget: usize) -> String {
         body.push_str(&memory::truncate(&format!("{}: {}\n", step.who, step.output), each));
         body.push('\n');
     }
+    if !progress.combined.is_empty() {
+        body.push_str("Combined changes the workers made, as a diff (cut off if long):\n");
+        body.push_str(&memory::truncate(&progress.combined, budget));
+        body.push('\n');
+    }
     body
 }
 
@@ -106,8 +111,9 @@ pub(super) async fn execute(request: &Request<'_>, tasks: &[Assignment],
             progress.phase = "Checking and combining worker changes".into();
             report(progress);
             let root = request.folder.expect("isolated folder").0;
-            if let Err(error) = crate::git::integrate(root, base, dirs).await {
-                return Err(incomplete(progress, &format!("Integration stopped: {error:#}\n{note}")));
+            match crate::git::integrate(root, base, dirs).await {
+                Ok(patch) => progress.combined = patch,
+                Err(error) => return Err(incomplete(progress, &format!("Integration stopped: {error:#}\n{note}"))),
             }
             progress.notes.push(note);
         }
@@ -147,6 +153,8 @@ mod tests {
         }
         let brief = handoff(&p, 64);
         assert!(brief.contains("use v2") && !brief.contains("offline"));
+        p.combined = "+let answer = 42;".into();
+        assert!(handoff(&p, 64).contains("+let answer = 42;"));
         let error = incomplete(&p, "Missing work");
         assert!(error.is::<Incomplete>());
         assert!(error.to_string().contains("offline") && error.to_string().contains("use v2"));

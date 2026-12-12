@@ -48,6 +48,9 @@ pub struct Progress {
     /// Who stood in for whom, added to the answer.
     #[serde(skip)]
     notes: Vec<String>,
+    /// The workers' combined changes, for whoever reviews them.
+    #[serde(skip)]
+    combined: String,
 }
 
 impl Progress {

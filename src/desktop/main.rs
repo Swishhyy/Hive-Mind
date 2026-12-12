@@ -141,6 +141,8 @@ struct App {
     skills: Vec<Value>,
     /// Imported skills and MCP servers, as the server recorded them.
     plugins: Vec<Value>,
+    /// Checkouts that parallel workers left behind.
+    worktrees: Vec<Value>,
     roles: Vec<Value>,
     rules: Vec<Value>,
     detected: Value,
@@ -466,6 +468,7 @@ impl App {
         self.failed.clear();
         self.skills.clear();
         self.plugins.clear();
+        self.worktrees.clear();
         self.roles.clear();
         self.rules.clear();
         self.detected = Value::Null;
@@ -560,6 +563,7 @@ impl App {
                 self.get(ctx, "config", "config");
                 // The folder may have gained or lost a repository since it was chosen.
                 self.refresh_workspace(ctx);
+                self.get(ctx, "worktrees", "worktrees");
             }
             Page::Roles => {
                 self.get(ctx, "roles", "library/roles");
@@ -620,7 +624,7 @@ impl App {
                     github.status = report;
                     github.working = false;
                     self.advance(ctx);
-                } else if matches!(self.pending_tag.as_str(), "config" | "detect" | "accounts" | "plugins") {
+                } else if matches!(self.pending_tag.as_str(), "config" | "detect" | "accounts" | "plugins" | "worktrees") {
                     if self.pending_tag == "config" { self.notice = report; }
                     if self.pending_tag == "accounts" { self.accounts = serde_json::json!({}); }
                     self.advance(ctx);
@@ -699,6 +703,11 @@ impl App {
                 self.get(ctx, "plugins", "plugins");
             }
             "plugins" => self.plugins = list(&value, "plugins"),
+            "worktrees" => self.worktrees = list(&value, "worktrees"),
+            "worktree_removed" => {
+                self.notice = value["said"].as_str().unwrap_or_default().to_owned();
+                self.get(ctx, "worktrees", "worktrees");
+            }
             "plugin_changed" => {
                 self.notice = value["said"].as_str().unwrap_or_default().to_owned();
                 self.get(ctx, "plugins", "plugins");

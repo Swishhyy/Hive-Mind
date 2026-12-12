@@ -25,6 +25,63 @@ pub fn prepare(root:&Path,run:&str,task:&str)->Result<PathBuf>{
     git(root,&["worktree","add","-b",&branch,path,"HEAD"])?;
     Ok(plain(directory.canonicalize()?))
 }
+/// A worker's checkout and what would be lost with it.
+#[derive(serde::Serialize)]
+pub struct Checkout {
+    pub run: String,
+    pub task: String,
+    pub path: String,
+    /// Files with changes that are not committed there.
+    pub files: Vec<String>,
+    /// Commits on its branch that the project's branch does not have.
+    pub commits: usize,
+}
+
+fn inspect(root:&Path,run:&str,task:&str)->Result<Checkout>{
+    uuid::Uuid::parse_str(run).context("Invalid run ID")?;
+    if task.is_empty()||!task.chars().all(|c|c.is_ascii_alphanumeric()||c=='-'||c=='_'){bail!("Invalid task ID");}
+    let directory=root.join(".hive/worktrees").join(run).join(task);
+    let branch=format!("hive/{run}/{task}");
+    // A folder without its own `.git` would answer for the project instead.
+    if !directory.join(".git").is_file()||git(&directory,&["branch","--show-current"])?!=branch{
+        bail!("That is not one of Hive Mind's checkouts");
+    }
+    let files=git(&directory,&["status","--porcelain","--untracked-files=all"])?.lines()
+        .filter_map(|line|line.split_once(' ').map(|(_,name)|name.trim().to_owned())).collect();
+    let commits=git(root,&["rev-list","--count",&format!("HEAD..{branch}")])?.parse()?;
+    Ok(Checkout{run:run.into(),task:task.into(),path:plain(directory).display().to_string(),files,commits})
+}
+
+/// Every checkout Hive Mind left under this project.
+pub fn list(root:&Path)->Result<Vec<Checkout>>{
+    let mut found=Vec::new();
+    let Ok(runs)=fs::read_dir(root.join(".hive/worktrees")) else{return Ok(found)};
+    for run in runs.flatten(){
+        for task in fs::read_dir(run.path()).into_iter().flatten().flatten(){
+            let (run,task)=(run.file_name(),task.file_name());
+            let (Some(run),Some(task))=(run.to_str(),task.to_str()) else{continue};
+            if let Ok(checkout)=inspect(root,run,task){found.push(checkout);}
+        }
+    }
+    found.sort_by(|a,b|(&a.run,&a.task).cmp(&(&b.run,&b.task)));
+    Ok(found)
+}
+
+/// Removes a checkout and its branch. Work that exists only there needs `discard`.
+pub fn remove(root:&Path,run:&str,task:&str,discard:bool)->Result<()>{
+    let checkout=inspect(root,run,task)?;
+    if !discard&&(!checkout.files.is_empty()||checkout.commits>0){
+        bail!("That checkout holds work found nowhere else, so it was kept");
+    }
+    let mut args=vec!["worktree","remove"];
+    if discard{args.push("--force");}
+    args.push(&checkout.path);
+    git(root,&args)?;
+    git(root,&["branch","-D",&format!("hive/{run}/{task}")])?;
+    let _=fs::remove_dir(root.join(".hive/worktrees").join(run));
+    Ok(())
+}
+
 /// Windows' `\\?\` form of a path, which `cmd.exe` cannot start in, written the ordinary way.
 fn plain(path:PathBuf)->PathBuf{
     match path.to_str().and_then(|text|text.strip_prefix(r"\\?\")){
@@ -50,6 +107,14 @@ mod tests{
         assert!(!b.join("one.txt").exists());assert!(!root.join("one.txt").exists());
         assert_eq!(prepare(&root,&run,"worker-a").unwrap(),a);
         assert!(!a.to_str().unwrap().starts_with(r"\\?\"));
+        let kept=list(&root).unwrap();
+        assert_eq!(kept.iter().map(|c|(c.task.as_str(),c.files.len())).collect::<Vec<_>>(),[("worker-a",1),("worker-b",0)]);
+        assert!(remove(&root,&run,"worker-a",false).is_err()&&a.join("one.txt").exists(),"unsaved work stays");
+        assert!(remove(&root,&run,"..",true).is_err()&&remove(&root,"../x","worker-a",true).is_err());
+        remove(&root,&run,"worker-b",false).unwrap();
+        remove(&root,&run,"worker-a",true).unwrap();
+        assert!(!a.exists()&&!b.exists()&&list(&root).unwrap().is_empty());
+        assert!(git(&root,&["branch","--list","hive/*"]).unwrap().is_empty());
         fs::remove_dir_all(root).unwrap();
     }
 }

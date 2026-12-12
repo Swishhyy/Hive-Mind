@@ -133,7 +133,8 @@ pub async fn clean_base(root: &Path) -> Result<String> {
 
 /// Collect tracked changes and new files from isolated checkouts. Never stage
 /// the user's index. Git applies the entire patch or rejects it as a unit.
-pub async fn integrate(root: &Path, base: &str, dirs: &[std::path::PathBuf]) -> Result<()> {
+/// Returns that patch, so a reviewer can be shown what changed.
+pub async fn integrate(root: &Path, base: &str, dirs: &[std::path::PathBuf]) -> Result<String> {
     let mut paths = BTreeSet::new();
     let mut patch = String::new();
     for dir in dirs {
@@ -153,11 +154,11 @@ pub async fn integrate(root: &Path, base: &str, dirs: &[std::path::PathBuf]) -> 
         patch.push_str(&diff);
     }
     if clean_base(root).await? != base { bail!("Project changed during development"); }
-    if patch.is_empty() { return Ok(()); }
+    if patch.is_empty() { return Ok(patch); }
     // Trailing spaces are the worker's style, not a reason to throw its work away.
     run(root, &["apply", "--check", "--whitespace=nowarn", "-"], Some(patch.as_bytes().to_vec())).await?;
-    run(root, &["apply", "--whitespace=nowarn", "-"], Some(patch.into_bytes())).await?;
-    Ok(())
+    run(root, &["apply", "--whitespace=nowarn", "-"], Some(patch.clone().into_bytes())).await?;
+    Ok(patch)
 }
 
 #[tokio::test]
