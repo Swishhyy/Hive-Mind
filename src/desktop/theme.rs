@@ -167,6 +167,12 @@ pub fn header(ui: &mut egui::Ui, title: &str, actions: impl FnOnce(&mut egui::Ui
     });
 }
 
+/// The one plain line under a page or section heading saying what it is for.
+pub fn intro(ui: &mut egui::Ui, text: &str) {
+    ui.add(egui::Label::new(egui::RichText::new(text).color(MUTED)).wrap());
+    ui.add_space(6.0);
+}
+
 /// A full-width panel holding one item of a list.
 pub fn card(ui: &mut egui::Ui, contents: impl FnOnce(&mut egui::Ui)) {
     edged_card(ui, EDGE, contents);

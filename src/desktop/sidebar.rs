@@ -175,9 +175,9 @@ impl App {
         ui.add_space(10.0);
         egui::ScrollArea::vertical().show(ui, |ui| {
             for (group, pages) in [
-                ("AI", &[Page::Providers, Page::Team, Page::Roles, Page::Skills, Page::Plugins, Page::Connectors, Page::Tools][..]),
+                ("AI", &[Page::Providers, Page::Team, Page::Roles, Page::Skills, Page::Plugins, Page::Tools][..]),
                 ("Workspace", &[Page::Git, Page::Instructions, Page::Memory, Page::Connection][..]),
-                ("App", &[Page::Accessibility, Page::Advanced, Page::Support][..]),
+                ("Hive Mind", &[Page::App, Page::Advanced, Page::Support][..]),
             ] {
                 ui.label(egui::RichText::new(group).color(MUTED).small());
                 for &page in pages {

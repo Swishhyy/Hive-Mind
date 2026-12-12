@@ -362,13 +362,13 @@ impl App {
         self.importer.open = true;
         self.importer.draft = std::mem::take(&mut self.input);
         self.importer.paste();
-        self.open_page(ctx, Page::Advanced);
+        self.open_page(ctx, Page::Plugins);
         true
     }
 
     pub(super) fn plugins_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.heading("Plugins");
-        ui.label("Install portable components in this workspace. Provider apps and their settings stay unchanged.");
+        intro(ui, "Bring in skills and tool servers from other AI apps. Those apps and their settings stay unchanged.");
         card(ui, |ui| self.import_panel(ui, ctx));
         card(ui, |ui| {
             ui.strong("Workspace components");

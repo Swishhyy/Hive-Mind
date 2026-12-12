@@ -16,7 +16,7 @@ const QUESTIONS: &[(&str, &[&str])] = &[
         "\"Allow command-line AIs\" has to be on in Settings, Advanced. For an API provider it is \"Allow API providers\".",
     ]),
     ("It says an AI is past my usage limit", &[
-        "That is the limit you set in Settings, Advanced, or the one on your plan.",
+        "That is the limit you set in Settings, AIs, or the one on your plan.",
         "Raise your limit, pick another AI, or use \"Go past the limit once\" under the message.",
     ]),
     ("Why won't the AI change my files?", &[
@@ -43,13 +43,14 @@ const QUESTIONS: &[(&str, &[&str])] = &[
         "You sign in to Claude, ChatGPT, Gemini and Grok plans inside each company's own tool. Hive Mind is not given the password.",
     ]),
     ("How do I update?", &[
-        "On Windows the app checks when it starts. You can also use Settings, Advanced, Check for updates.",
+        "On Windows the app checks when it starts. You can also use Settings, App, Check for updates.",
     ]),
 ];
 
 impl App {
     pub(super) fn support_page(&mut self, ui: &mut egui::Ui) {
         ui.heading("Support");
+        intro(ui, "Get help, and read what common errors mean.");
         card(ui, |ui| {
             ui.strong("Get help");
             ui.horizontal_wrapped(|ui| {

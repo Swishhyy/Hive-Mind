@@ -1,8 +1,9 @@
-//! Connection, connectors, tools, project instructions, memory and advanced settings.
+//! Sign-ins, project instructions, memory, connection, app and advanced settings, and the
+//! settings cards other pages show.
 
 use super::providers::{usage_windows, Kind};
 use super::theme::*;
-use super::{App, Page};
+use super::App;
 use anyhow::{bail, Context, Result};
 use eframe::egui;
 use reqwest::Method;
@@ -44,35 +45,29 @@ fn signed_in(entry: &Value) -> (String, egui::Color32) {
 }
 
 impl App {
-    pub(super) fn connectors_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let mut refresh = false;
-        header(ui, "AI Connectors", |ui| refresh = ui.button("Refresh").on_hover_text("Check the sign-ins again").clicked());
-        if refresh {
-            self.accounts = Value::Null;
-            self.get(ctx, "accounts", "accounts");
-        }
+    /// Who each company's tool is signed in as, on the AIs page.
+    pub(super) fn sign_ins(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let here = self.can_open_terminal();
-        ui.label(egui::RichText::new("Each company's own tool signs you in and keeps the sign-in. Hive Mind only sends it prompts.").color(MUTED));
+        ui.add_space(12.0);
+        ui.strong("Sign-ins");
+        intro(ui, "Each company's own tool signs you in and keeps the sign-in. Hive Mind only sends it prompts.");
         if !here {
             ui.label("Install and sign in as the OS user running Hive Mind's server. For a remote workspace, do this on the server.");
         }
 
         let connectors = [
-            ("Claude Code", Some(Kind::Claude), "claude auth login", "claude auth status",
+            ("Claude Code", Kind::Claude, "claude auth login", "claude auth status",
              "https://code.claude.com/docs/en/overview",
-             "Use your own Claude account. Check the authentication method before testing if an API key is also configured."),
-            ("ChatGPT via Codex", Some(Kind::Codex), "codex login", "codex login status",
+             "Your own Claude account. If an API key is also configured, check which one is used before testing."),
+            ("ChatGPT via Codex", Kind::Codex, "codex login", "codex login status",
              "https://developers.openai.com/codex/cli",
-             "Sign in with your own ChatGPT account through the Codex CLI."),
-            ("Grok Build", Some(Kind::Grok), "grok login", "",
+             "Your own ChatGPT account, through the Codex CLI."),
+            ("Grok Build", Kind::Grok, "grok login", "",
              "https://docs.grok.com/build/overview",
              "On a remote host, you can also use grok login --device-auth."),
-            ("Gemini via Antigravity", Some(Kind::Gemini), "agy", "",
+            ("Gemini via Antigravity", Kind::Gemini, "agy", "",
              "https://antigravity.google/docs/cli/headless/",
              "Google replaced Gemini CLI with Antigravity CLI. Run agy once and sign in with your Google account."),
-            ("API keys", Some(Kind::Api), "", "",
-             "https://platform.openai.com/api-keys",
-             "Pay per use with a key from OpenAI, Anthropic, xAI or Google, or any OpenAI-compatible service."),
         ];
 
         let mut set_up = None;
@@ -80,32 +75,32 @@ impl App {
             card(ui, |ui| {
                 ui.strong(name);
                 ui.label(egui::RichText::new(description).color(MUTED));
-                let missing = !self.detected["tools"].is_null() && kind.is_some_and(|kind| !kind.installed(&self.detected));
-                if let Some(tool) = kind.and_then(tool_key).filter(|_| !missing) { self.account_lines(ui, tool); }
-                ui.horizontal(|ui| {
-                    if let Some(kind) = kind { self.connector_buttons(ui, kind); }
-                    if ui.button("Set up in Hive Mind").clicked() {
-                        set_up = Some(kind);
+                let missing = !self.detected["tools"].is_null() && !kind.installed(&self.detected);
+                if let Some(tool) = tool_key(kind).filter(|_| !missing) { self.account_lines(ui, tool); }
+                ui.horizontal_wrapped(|ui| {
+                    self.connector_buttons(ui, kind);
+                    if ui.button("Add as an AI").clicked() { set_up = Some((kind, false)); }
+                    if matches!(kind, Kind::Claude | Kind::Codex) && ui.button("Add another account")
+                        .on_hover_text("A second sign-in of the same tool, used as its own AI").clicked()
+                    {
+                        set_up = Some((kind, true));
                     }
                 });
-                if !login.is_empty() {
-                    egui::CollapsingHeader::new("Do it by hand").id_salt(name).default_open(!here).show(ui, |ui| {
-                        ui.hyperlink_to("Official setup guide", docs);
-                        for command in [login, status].into_iter().filter(|command| !command.is_empty()) {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.monospace(command);
-                                if ui.button("Copy command").clicked() {
-                                    ctx.copy_text(command.to_owned());
-                                }
-                            });
-                        }
-                    });
-                }
+                egui::CollapsingHeader::new("Do it by hand").id_salt(name).default_open(!here).show(ui, |ui| {
+                    ui.hyperlink_to("Official setup guide", docs);
+                    for command in [login, status].into_iter().filter(|command| !command.is_empty()) {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.monospace(command);
+                            if ui.button("Copy command").clicked() {
+                                ctx.copy_text(command.to_owned());
+                            }
+                        });
+                    }
+                });
             });
         }
-        if let Some(Some(kind)) = set_up {
-            self.open_page(ctx, Page::Providers);
-            self.provider_form = Some(self.new_form(kind));
+        if let Some((kind, second_account)) = set_up {
+            self.provider_form = Some(self.add_form(kind, second_account));
         }
     }
 
@@ -138,6 +133,7 @@ impl App {
 
     pub(super) fn instructions_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.heading("Project instructions");
+        intro(ui, "Rules every AI reads in this project.");
         ui.label("Edit hive-mind.md at the project root to set shared rules. Import a Markdown file to add it to that file's sub-agent index.");
         ui.label("Match the filename to an AI's name. For example, reviewer.md supplies instructions for the AI called reviewer.");
         ui.horizontal_wrapped(|ui| {
@@ -177,7 +173,7 @@ impl App {
         use hive_mind::vault_import::Import;
 
         ui.heading("Memory");
-        ui.label(egui::RichText::new("A chat reads a vault only when you tick it.").color(MUTED));
+        intro(ui, "Notes your AIs can read. A chat reads a vault only when you tick it.");
         self.vault_list(ui, ctx);
         self.learn_card(ui, ctx);
         ui.add_space(8.0);
@@ -218,6 +214,7 @@ impl App {
 
     pub(super) fn connection_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.heading("Connection");
+        intro(ui, "Where your chats and settings live.");
         let local = self.local_server_lifetime.is_some() || self.url.starts_with("http://127.0.0.1");
         card(ui, |ui| {
             if self.project.is_empty() {
@@ -267,8 +264,9 @@ impl App {
         }
     }
 
-    pub(super) fn accessibility_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.heading("Accessibility");
+    pub(super) fn app_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.heading("App");
+        intro(ui, "How Hive Mind behaves on this computer.");
         card(ui, |ui| {
             ui.strong("On quit");
             if cfg!(windows) {
@@ -287,18 +285,6 @@ impl App {
         });
         ui.add_space(8.0);
         self.voice_choice(ui, ctx);
-    }
-
-    pub(super) fn advanced_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        if self.share.is_some() {
-            self.share_screen(ui, ctx);
-            return;
-        }
-        ui.heading("Advanced");
-        card(ui, |ui| self.import_panel(ui, ctx));
-        if !self.project.is_empty() {
-            card(ui, |ui| self.share_buttons(ui, ctx));
-        }
         #[cfg(windows)]
         card(ui, |ui| {
             ui.strong("App updates");
@@ -316,99 +302,125 @@ impl App {
             });
             if !self.update_status.is_empty() { ui.label(&self.update_status); }
         });
-        if let Some(draft) = &mut self.config {
-            card(ui, |ui| {
-                ui.strong("Permissions");
-                let mut changed = false;
-                for (key, label) in [("allow_command_agents", "Allow command-line AIs"), ("allow_external_api", "Allow API providers"),
-                    ("allow_mcp_servers", "Allow MCP servers"), ("allow_mcp_calls", "Allow MCP calls")] {
-                    let mut on = draft["autonomy"][key].as_bool().unwrap_or(false);
-                    if ui.checkbox(&mut on, label).changed() {
-                        draft["autonomy"][key] = json!(on);
-                        changed = true;
-                    }
-                }
-                if changed {
-                    self.config_text = serde_json::to_string_pretty(draft).unwrap_or_default();
-                    ui.label(egui::RichText::new("Press Save below to keep these.").color(MUTED));
-                }
-            });
-        }
+    }
+
+    /// Keeps a changed copy of the settings at once.
+    pub(super) fn save_config(&mut self, ctx: &egui::Context, config: Value) {
+        self.config_text = serde_json::to_string_pretty(&config).unwrap_or_default();
+        self.config = Some(config.clone());
+        let path = self.path("config");
+        self.start(ctx, "config_saved", Method::PUT, path, Some(config));
+    }
+
+    pub(super) fn ponytail_card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let replying = self.replying();
-        let mut save_advanced = None;
-        if let Some(draft) = &mut self.config {
-            card(ui, |ui| {
-                ui.strong("Model optimization");
-                ui.horizontal(|ui| {
-                    ui.hyperlink_to("PonyTail V5", "https://github.com/dietrichgebert/ponytail");
-                    let mut on = draft["team"]["ponytail"].as_bool().unwrap_or(true);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let label = if on { "On" } else { "Off" };
-                        if ui.add_enabled(!replying, egui::Button::new(label).selected(on)
-                            .corner_radius(14).min_size(egui::vec2(58.0, 26.0))).clicked() {
-                            on = !on;
-                            if !draft["team"].is_object() { draft["team"] = json!({}); }
-                            draft["team"]["ponytail"] = json!(on);
-                            self.config_text = serde_json::to_string_pretty(draft).unwrap_or_default();
-                            save_advanced = Some(draft.clone());
-                        }
-                    });
-                });
-                ui.label(egui::RichText::new("Keep changes small and reuse existing code. Applies to coders, planners and reviewers.").small().color(MUTED));
-                ui.collapsing("Ponytail license", |ui| {
-                    ui.label(include_str!("../../third-party/ponytail/LICENSE"));
+        let Some(mut config) = self.config.clone() else { return };
+        let was = config["team"]["ponytail"].as_bool().unwrap_or(true);
+        let mut on = was;
+        card(ui, |ui| {
+            ui.strong("Model optimization");
+            ui.horizontal(|ui| {
+                ui.hyperlink_to("PonyTail V5", "https://github.com/dietrichgebert/ponytail");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let label = if on { "On" } else { "Off" };
+                    if ui.add_enabled(!replying, egui::Button::new(label).selected(on)
+                        .corner_radius(14).min_size(egui::vec2(58.0, 26.0))).clicked() { on = !on; }
                 });
             });
-            card(ui, |ui| {
-                ui.strong("Parallel development");
-                let mut isolate = draft["git_worktrees"].as_bool().unwrap_or(false);
-                if ui.add_enabled(!replying, egui::Checkbox::new(&mut isolate, "Isolate CLI developers in Git worktrees")).changed() {
-                    draft["git_worktrees"] = json!(isolate);
-                    self.config_text = serde_json::to_string_pretty(draft).unwrap_or_default();
-                    save_advanced = Some(draft.clone());
-                }
-                ui.label(egui::RichText::new("Requires a clean repository. Worker checkouts stay in .hive/worktrees for inspection.").small().color(MUTED));
+            ui.label(egui::RichText::new("Keep changes small and reuse existing code. Applies to coders, planners and reviewers.").small().color(MUTED));
+            ui.collapsing("Ponytail license", |ui| {
+                ui.label(include_str!("../../third-party/ponytail/LICENSE"));
             });
-            card(ui, |ui| {
-                ui.strong("Usage limits");
-                ui.label(egui::RichText::new("Stop using an AI once its account has used this much.").color(MUTED));
-                let mut changed = false;
+        });
+        if on != was {
+            if !config["team"].is_object() { config["team"] = json!({}); }
+            config["team"]["ponytail"] = json!(on);
+            self.save_config(ctx, config);
+        }
+    }
+
+    pub(super) fn worktrees_card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let replying = self.replying();
+        let Some(mut config) = self.config.clone() else { return };
+        let mut changed = false;
+        card(ui, |ui| {
+            ui.strong("Parallel development");
+            let mut isolate = config["git_worktrees"].as_bool().unwrap_or(false);
+            if ui.add_enabled(!replying, egui::Checkbox::new(&mut isolate, "Isolate CLI developers in Git worktrees")).changed() {
+                config["git_worktrees"] = json!(isolate);
+                changed = true;
+            }
+            ui.label(egui::RichText::new("Requires a clean repository. Worker checkouts stay in .hive/worktrees for inspection.").small().color(MUTED));
+        });
+        if changed { self.save_config(ctx, config); }
+    }
+
+    pub(super) fn limits_card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let replying = self.replying();
+        let Some(draft) = &mut self.config else { return };
+        let mut save = false;
+        card(ui, |ui| {
+            ui.strong("Usage limits");
+            ui.label(egui::RichText::new("Stop using an AI once its account has used this much. The next AI with the same role takes over. If there is none, you are asked first.").color(MUTED));
+            ui.add_enabled_ui(!replying, |ui| {
                 for (key, label, usual) in [("weekly", "Weekly limit", 85), ("short", "5-hour limit", 90)] {
                     ui.horizontal(|ui| {
                         let mut on = draft["limits"][key].is_u64();
                         let mut percent = draft["limits"][key].as_u64().unwrap_or(usual);
                         let toggled = ui.checkbox(&mut on, label).changed();
-                        let moved = ui.add_enabled(on, egui::DragValue::new(&mut percent).range(1..=100).suffix("%")).changed();
-                        if toggled || moved {
+                        let number = ui.add_enabled(on, egui::DragValue::new(&mut percent)
+                            .range(1..=100).suffix("%").update_while_editing(false));
+                        if toggled || number.changed() {
                             if !draft["limits"].is_object() { draft["limits"] = json!({}); }
                             draft["limits"][key] = if on { json!(percent) } else { Value::Null };
-                            changed = true;
                         }
+                        // A drag is saved when let go, not at every step of it.
+                        save |= toggled || number.drag_stopped() || (number.changed() && !number.dragged());
                     });
                 }
-                ui.label(egui::RichText::new("The next AI with the same role takes over. If there is none, you are asked first.").color(MUTED).small());
-                if changed { self.config_text = serde_json::to_string_pretty(draft).unwrap_or_default(); }
-                if ui.add_enabled(!replying, egui::Button::new("Save limits")).clicked() { save_advanced = Some(draft.clone()); }
             });
+        });
+        if save {
+            let config = draft.clone();
+            self.save_config(ctx, config);
         }
-        if let Some(config) = save_advanced {
-            let path = self.path("config");
-            self.start(ctx, "config_saved", Method::PUT, path, Some(config));
+    }
+
+    pub(super) fn advanced_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.heading("Advanced");
+        intro(ui, "What AIs are allowed to use, and the settings file itself.");
+        let replying = self.replying();
+        if let Some(mut config) = self.config.clone() {
+            let mut changed = false;
+            card(ui, |ui| {
+                ui.strong("Permissions");
+                ui.add_enabled_ui(!replying, |ui| {
+                    for (key, label) in [("allow_command_agents", "Allow command-line AIs"), ("allow_external_api", "Allow API providers"),
+                        ("allow_mcp_servers", "Allow MCP servers"), ("allow_mcp_calls", "Allow MCP calls")] {
+                        let mut on = config["autonomy"][key].as_bool().unwrap_or(false);
+                        if ui.checkbox(&mut on, label).changed() {
+                            config["autonomy"][key] = json!(on);
+                            changed = true;
+                        }
+                    }
+                });
+            });
+            if changed { self.save_config(ctx, config); }
         }
         egui::CollapsingHeader::new("Edit hive.json").show(ui, |ui| {
             ui.add(egui::TextEdit::multiline(&mut self.config_text).code_editor().desired_width(f32::INFINITY).desired_rows(18));
-        });
-        ui.horizontal(|ui| {
-            if ui.button("Reload").clicked() { self.get(ctx, "config", "config"); }
-            if ui.add_enabled(!replying, primary("Save")).clicked() {
-                match serde_json::from_str::<Value>(&self.config_text) {
-                    Ok(value) => {
-                        let path = self.path("config");
-                        self.start(ctx, "config_saved", Method::PUT, path, Some(value));
+            ui.horizontal(|ui| {
+                if ui.button("Reload").clicked() { self.get(ctx, "config", "config"); }
+                if ui.add_enabled(!replying, primary("Save")).clicked() {
+                    match serde_json::from_str::<Value>(&self.config_text) {
+                        Ok(value) => {
+                            let path = self.path("config");
+                            self.start(ctx, "config_saved", Method::PUT, path, Some(value));
+                        }
+                        Err(error) => self.report(error),
                     }
-                    Err(error) => self.report(error),
                 }
-            }
+            });
         });
         if !self.notice.is_empty() { ui.label(egui::RichText::new(&self.notice).color(GOOD)); }
     }

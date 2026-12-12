@@ -1,7 +1,7 @@
 //! Roles, rules and skills: each a list with a button to add to it.
 
 use super::theme::*;
-use super::App;
+use super::{providers::roles_of, App};
 use anyhow::{bail, Result};
 use eframe::egui;
 use reqwest::Method;
@@ -35,6 +35,17 @@ fn slug(title: &str) -> String {
         if out.len() >= 48 { break; }
     }
     out.trim_end_matches('-').to_owned()
+}
+
+/// The AIs that have a role, or that follow a rule themselves or through one of their roles.
+fn used_by(config: &Value, roles: &[Value], kind: &str, id: &Value) -> Vec<String> {
+    let listed = |list: &Value| list.as_array().is_some_and(|list| list.contains(id));
+    config["agents"].as_object().into_iter().flatten().filter(|(_, agent)| {
+        let held = roles_of(agent);
+        if kind == "roles" { return held.iter().any(|role| id == role.as_str()); }
+        listed(&agent["rule_files"]) || roles.iter()
+            .any(|role| listed(&role["rules"]) && held.iter().any(|name| role["id"] == name.as_str()))
+    }).map(|(name, _)| name.clone()).collect()
 }
 
 fn from_entry(kind: &'static str, entry: &Value) -> EntryForm {
@@ -86,8 +97,9 @@ impl App {
             for entry in list {
                 let title = entry["title"].as_str().unwrap_or_default();
                 let body = entry["body"].as_str().unwrap_or_default().lines().next().unwrap_or_default();
-                let attached = entry["rules"].as_array().map_or(0, Vec::len);
-                let tag = match attached { 0 => String::new(), 1 => "1 rule".into(), n => format!("{n} rules") };
+                let used = self.config.as_ref().map(|config| used_by(config, &self.roles, kind, &entry["id"]));
+                let tag = match used { None => String::new(), Some(used) if used.is_empty() => "Not used".into(),
+                    Some(used) => format!("Used by {}", used.join(", ")) };
                 if list_row(ui, title, body, &tag, accent).clicked() {
                     open = Some(from_entry(kind, entry));
                 }
@@ -234,6 +246,15 @@ mod tests {
     fn saving_over_your_own_skill_is_noticed() {
         let skills = [json!({"id": "review", "built_in": true}), json!({"id": "deploy"})];
         assert!(replaces_own(&skills, "Deploy") && !replaces_own(&skills, "review") && !replaces_own(&skills, "new"));
+    }
+
+    #[test]
+    fn a_rule_is_used_by_who_follows_it_directly_or_through_a_role() {
+        let config = json!({"agents": {"a": {"role": "coder"}, "b": {"role": "writer", "rule_files": ["short"]}, "c": {}}});
+        let roles = [json!({"id": "coder", "rules": ["short"]})];
+        assert_eq!(used_by(&config, &roles, "rules", &json!("short")), ["a", "b"]);
+        assert_eq!(used_by(&config, &roles, "roles", &json!("writer")), ["b"]);
+        assert!(used_by(&config, &roles, "rules", &json!("evidence")).is_empty());
     }
 
     #[test]

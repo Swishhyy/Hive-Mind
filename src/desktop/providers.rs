@@ -357,6 +357,7 @@ pub(super) enum Test {
     Failed(String),
 }
 
+#[derive(Clone, PartialEq)]
 pub(super) struct TeamForm {
     head: String,
     advisor: String,
@@ -372,7 +373,7 @@ fn is_lead(role: &str) -> bool {
 }
 
 /// Every role an AI holds, from its settings.
-fn roles_of(agent: &Value) -> Vec<String> {
+pub(super) fn roles_of(agent: &Value) -> Vec<String> {
     std::iter::once(&agent["role"]).chain(agent["more_roles"].as_array().into_iter().flatten())
         .filter_map(|role| role.as_str().filter(|role| !role.is_empty()).map(str::to_owned)).collect()
 }
@@ -643,6 +644,13 @@ impl App {
         }
     }
 
+    /// A new AI's form, optionally for a second sign-in of the same tool.
+    pub(super) fn add_form(&self, kind: Kind, second_account: bool) -> Form {
+        let mut form = self.new_form(kind);
+        form.separate_account = second_account;
+        form
+    }
+
     fn edit_form(&self, name: &str, agent: &Value) -> Form {
         let provider = &agent["provider"];
         let kind = Kind::of(provider);
@@ -715,13 +723,15 @@ impl App {
             return;
         }
         let (mut add, mut refresh) = (false, false);
-        header(ui, "AI Providers", |ui| {
+        header(ui, "AIs", |ui| {
             add = ui.add(primary("+  Add AI")).clicked();
-            refresh = ui.button("Refresh usage").clicked();
+            refresh = ui.button("Refresh").on_hover_text("Check usage and sign-ins again").clicked();
         });
+        intro(ui, "The AIs Hive Mind can use, how much of them it may use, and who they are signed in as.");
         if refresh {
             self.usage = Value::Null;
             self.check_usage(ctx);
+            self.check_accounts(ctx);
         }
         if add {
             self.provider_form = Some(self.new_form(Kind::Codex));
@@ -735,6 +745,7 @@ impl App {
         let agents = config["agents"].as_object().cloned().unwrap_or_default();
         if agents.is_empty() {
             ui.label("No AI yet. Press Add AI.");
+            self.sign_ins(ui, ctx);
             return;
         }
         let head = self.workspace["head"].as_str().unwrap_or_default().to_owned();
@@ -791,33 +802,32 @@ impl App {
                 _ => (EDGE, ""),
             };
             edged_card(ui, edge, |ui| {
-                ui.horizontal(|ui| {
+                // Wrapped, so a long name or many badges never push the buttons off a small window.
+                ui.horizontal_wrapped(|ui| {
                     ui.label(egui::RichText::new(name).strong().size(16.0));
                     if !word.is_empty() { ui.label(egui::RichText::new(word).color(edge).strong()); }
                     if *name == head { badge(ui, "Orchestrator"); }
                     if *name == advisor { badge(ui, "Advisor"); }
                     for role in &first { badge(ui, &format!("Primary {role}")); }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        edit = ui.button("Edit").clicked();
-                        let running = matches!(self.tests.get(name), Some(Test::Running));
-                        test = ui.add_enabled(!running && !self.replying(), egui::Button::new("Test"))
-                            .on_disabled_hover_text("Wait for the current reply to finish").clicked();
-                        if !behind.is_empty() {
-                            ui.add_enabled_ui(!self.replying(), |ui| ui.menu_button("Make primary", |ui| {
-                                for role in &behind {
-                                    if ui.button(format!("as {}", self.role_title(role))).clicked() {
-                                        promote = Some((name.clone(), role.clone()));
-                                        ui.close_menu();
-                                    }
+                    edit = ui.button("Edit").clicked();
+                    let running = matches!(self.tests.get(name), Some(Test::Running));
+                    test = ui.add_enabled(!running && !self.replying(), egui::Button::new("Test"))
+                        .on_disabled_hover_text("Wait for the current reply to finish").clicked();
+                    if !behind.is_empty() {
+                        ui.add_enabled_ui(!self.replying(), |ui| ui.menu_button("Make primary", |ui| {
+                            for role in &behind {
+                                if ui.button(format!("as {}", self.role_title(role))).clicked() {
+                                    promote = Some((name.clone(), role.clone()));
+                                    ui.close_menu();
                                 }
-                            }));
-                        }
-                        if needs_orchestrator(&config, &head)
-                            && ui.add_enabled(!self.replying(), egui::Button::new("Make orchestrator")).clicked()
-                        {
-                            promote = Some((name.clone(), ORCHESTRATOR.to_owned()));
-                        }
-                    });
+                            }
+                        }));
+                    }
+                    if needs_orchestrator(&config, &head)
+                        && ui.add_enabled(!self.replying(), egui::Button::new("Make orchestrator")).clicked()
+                    {
+                        promote = Some((name.clone(), ORCHESTRATOR.to_owned()));
+                    }
                 });
                 ui.label(egui::RichText::new(detail).color(MUTED));
                 ui.label(egui::RichText::new(format!("Roles: {}", titles.join(", "))).color(MUTED));
@@ -863,6 +873,10 @@ impl App {
             if edit { self.provider_form = Some(self.edit_form(name, agent)); }
         }
         ui.label(egui::RichText::new("Testing sends one short prompt, which can count against your plan.").color(MUTED).small());
+        ui.add_space(8.0);
+        self.limits_card(ui, ctx);
+        if !self.notice.is_empty() { ui.label(egui::RichText::new(&self.notice).color(GOOD)); }
+        self.sign_ins(ui, ctx);
         if let Some((name, role)) = promote {
             self.prefer(ctx, &name, &role);
         }
@@ -940,7 +954,7 @@ impl App {
                 }
             }
             Kind::Custom => {
-                ui.label("How this adapter runs is set in Advanced. Its roles and rules can be changed here.");
+                ui.label("How this adapter runs is set in hive.json, under Advanced. Its roles and rules can be changed here.");
             }
             Kind::Grok => {}
             Kind::Gemini => {
@@ -1172,19 +1186,34 @@ impl App {
     }
 
     pub(super) fn team_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.heading("Team");
-        ui.label("The orchestrator is the AI you talk to. It answers small things itself and hands bigger jobs to the others.");
-        let Some(config) = self.config.clone() else {
-            ui.label(egui::RichText::new("Loading…").color(MUTED));
-            return;
-        };
-        let agents = self.agents();
-        if agents.len() < 2 {
-            ui.add_space(8.0);
-            ui.label("Add at least two AIs to make a team.");
-            if ui.add(primary("Add AI")).clicked() { self.open_page(ctx, Page::Providers); }
+        if self.share.is_some() {
+            self.share_screen(ui, ctx);
             return;
         }
+        ui.heading("Team");
+        intro(ui, "The orchestrator is the AI you talk to. It answers small things itself and hands bigger jobs to the others.");
+        if self.config.is_none() {
+            ui.label(egui::RichText::new("Loading…").color(MUTED));
+            return;
+        }
+        if self.agents().len() < 2 {
+            ui.label("Add at least two AIs to make a team.");
+            if ui.add(primary("Add AI")).clicked() {
+                self.open_page(ctx, Page::Providers);
+                return;
+            }
+        } else {
+            self.team_choices(ui, ctx);
+        }
+        ui.add_space(12.0);
+        self.ponytail_card(ui, ctx);
+        card(ui, |ui| self.share_buttons(ui, ctx));
+    }
+
+    fn team_choices(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let Some(config) = self.config.clone() else { return };
+        let agents = self.agents();
+        let replying = self.replying();
         let workspace = self.workspace.clone();
         let form = self.team_form.get_or_insert_with(|| TeamForm {
             head: workspace["head"].as_str().unwrap_or_default().into(),
@@ -1192,23 +1221,27 @@ impl App {
             reviews: config["team"]["head_reviews"].as_bool().unwrap_or(true),
             autostart: config["autonomy"]["mode"].as_str().is_some_and(|mode| mode != "cautious"),
         });
-        field(ui, "Orchestrator");
-        let chosen_head = if form.head.is_empty() { "Choose one" } else { &form.head };
-        egui::ComboBox::from_id_salt("head").width(300.0).selected_text(chosen_head).show_ui(ui, |ui| {
-            for (id, via) in &agents { ui.selectable_value(&mut form.head, id.clone(), format!("{id}  ·  {via}")); }
+        let before = form.clone();
+        ui.add_enabled_ui(!replying, |ui| {
+            field(ui, "Orchestrator");
+            let chosen_head = if form.head.is_empty() { "Choose one" } else { &form.head };
+            egui::ComboBox::from_id_salt("head").width(300.0).selected_text(chosen_head).show_ui(ui, |ui| {
+                for (id, via) in &agents { ui.selectable_value(&mut form.head, id.clone(), format!("{id}  ·  {via}")); }
+            });
+            field(ui, "Advisor, a stronger AI the orchestrator asks when it is stuck (optional)");
+            let selected = if form.advisor.is_empty() { "None" } else { &form.advisor };
+            egui::ComboBox::from_id_salt("advisor").width(300.0).selected_text(selected).show_ui(ui, |ui| {
+                ui.selectable_value(&mut form.advisor, String::new(), "None");
+                for (id, via) in agents.iter().filter(|(id, _)| *id != form.head) {
+                    ui.selectable_value(&mut form.advisor, id.clone(), format!("{id}  ·  {via}"));
+                }
+            });
+            ui.add_space(8.0);
+            ui.checkbox(&mut form.reviews, "The orchestrator checks the work before answering");
+            ui.label(egui::RichText::new("It can send work back up to twice. Turn this off if the orchestrator is a small local model.").color(MUTED).small());
+            ui.checkbox(&mut form.autostart, "Start delegated work without asking me");
         });
-        field(ui, "Advisor, a stronger AI the orchestrator asks when it is stuck (optional)");
-        let selected = if form.advisor.is_empty() { "None" } else { &form.advisor };
-        egui::ComboBox::from_id_salt("advisor").width(300.0).selected_text(selected).show_ui(ui, |ui| {
-            ui.selectable_value(&mut form.advisor, String::new(), "None");
-            for (id, via) in agents.iter().filter(|(id, _)| *id != form.head) {
-                ui.selectable_value(&mut form.advisor, id.clone(), format!("{id}  ·  {via}"));
-            }
-        });
-        ui.add_space(8.0);
-        ui.checkbox(&mut form.reviews, "The orchestrator checks the work before answering");
-        ui.label(egui::RichText::new("It can send work back up to twice. Turn this off if the orchestrator is a small local model.").color(MUTED).small());
-        ui.checkbox(&mut form.autostart, "Start delegated work without asking me");
+        let form = form.clone();
         ui.add_space(8.0);
         let works = |id: &str| roles_of(&config["agents"][id]).iter().any(|role| !is_lead(role));
         let specialists: Vec<&str> = agents.iter().map(|(id, _)| id.as_str()).filter(|id| works(id)).collect();
@@ -1218,37 +1251,51 @@ impl App {
         if !waiting.is_empty() {
             ui.label(egui::RichText::new(format!("Backups, used if the primary cannot answer: {}", waiting.join(", "))).color(MUTED));
         }
-        ui.add_space(8.0);
-        let replying = self.turn.as_ref().is_some_and(|turn| turn.view["state"] == "working");
-        let save = ui.add_enabled(!replying && !form.head.is_empty(), primary("Save team"))
-            .on_disabled_hover_text("Wait for the current reply to finish").clicked();
-        if !self.notice.is_empty() { ui.label(egui::RichText::new(&self.notice).color(GOOD)); }
-        if save {
-            let mut config = config.clone();
-            if !config["team"].is_object() { config["team"] = json!({}); }
-            add_role(&mut config, &form.head, ORCHESTRATOR);
-            if !form.advisor.is_empty() && form.advisor != form.head {
-                add_role(&mut config, &form.advisor, ADVISOR);
-            } else if self.workspace["advisor"].is_string() {
-                no_advisor(&mut config);
-            }
-            config["team"]["head_reviews"] = json!(form.reviews);
-            let current = config["autonomy"]["mode"].as_str().unwrap_or("cautious");
-            let mode = match (form.autostart, current) {
-                (true, "cautious") => "balanced",
-                (true, other) => other,
-                (false, _) => "cautious",
-            }.to_owned();
-            config["autonomy"]["mode"] = json!(mode);
-            let path = self.path("config");
-            self.start(ctx, "config_saved", Method::PUT, path, Some(config));
-        }
+        // Without an orchestrator there is nothing to keep yet.
+        if form == before || form.head.is_empty() { return; }
+        self.save_config(ctx, team_change(config, &before, &form));
     }
+}
+
+/// The settings with what was just changed on the Team page, and nothing else.
+fn team_change(mut config: Value, before: &TeamForm, after: &TeamForm) -> Value {
+    if !config["team"].is_object() { config["team"] = json!({}); }
+    if after.head != before.head { add_role(&mut config, &after.head, ORCHESTRATOR); }
+    if !after.advisor.is_empty() && after.advisor != after.head {
+        if after.advisor != before.advisor { add_role(&mut config, &after.advisor, ADVISOR); }
+    } else if !before.advisor.is_empty() {
+        no_advisor(&mut config);
+    }
+    if after.reviews != before.reviews { config["team"]["head_reviews"] = json!(after.reviews); }
+    if after.autostart != before.autostart {
+        let current = config["autonomy"]["mode"].as_str().unwrap_or("cautious");
+        let mode = match (after.autostart, current) {
+            (true, "cautious") => "balanced",
+            (true, other) => other,
+            (false, _) => "cautious",
+        }.to_owned();
+        config["autonomy"]["mode"] = json!(mode);
+    }
+    config
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_team_choice_changes_only_what_was_picked() {
+        let config = json!({"agents": {"a": {"role": "orchestrator"}, "b": {"role": "advisor", "more_roles": ["coder"]}},
+            "autonomy": {"mode": "unattended"}});
+        let before = TeamForm { head: "a".into(), advisor: "b".into(), reviews: true, autostart: true };
+        let dropped = team_change(config.clone(), &before, &TeamForm { advisor: String::new(), ..before.clone() });
+        assert_eq!(roles_of(&dropped["agents"]["b"]), ["coder"]);
+        assert_eq!(dropped["autonomy"]["mode"], "unattended");
+        let asks = team_change(config, &before, &TeamForm { autostart: false, ..before.clone() });
+        assert_eq!(asks["autonomy"]["mode"], "cautious");
+        assert!(asks["team"]["head_reviews"].is_null());
+        assert_eq!(roles_of(&asks["agents"]["b"]), ["advisor", "coder"]);
+    }
 
     #[test]
     fn every_built_in_role_has_a_suggested_model() {

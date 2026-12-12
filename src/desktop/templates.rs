@@ -310,7 +310,7 @@ impl App {
         self.answered_template();
     }
 
-    /// The buttons on the Advanced page.
+    /// The buttons on the Team page.
     pub(super) fn share_buttons(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         field(ui, "Your setup");
         ui.label(egui::RichText::new("Your AIs, their roles and your skills, as a file you can keep or hand to someone.").color(MUTED));

@@ -889,7 +889,7 @@ impl App {
         match action {
             Some(Action::Retry) => self.send_again(ctx, false),
             Some(Action::Allow) => self.send_again(ctx, true),
-            Some(Action::Limits) => self.open_page(ctx, Page::Advanced),
+            Some(Action::Limits) => self.open_page(ctx, Page::Providers),
             Some(Action::Edit) => self.take_back_failed_message(),
             Some(Action::Settings) => {
                 self.take_back_failed_message();
@@ -1218,13 +1218,13 @@ mod tests {
         let mut screen = Screen::new();
         screen.app.input = r#"/hive-import {"skills":[{"name":"handbook","body":"Hello"}]}"#.into();
         screen.app.send_message(&screen.ctx);
-        assert!(screen.app.page == Page::Advanced);
+        assert!(screen.app.page == Page::Plugins);
         assert!(screen.app.turn.is_none() && screen.app.history.is_empty());
         assert!(screen.app.input.is_empty());
         screen.app.page = Page::Chat;
         screen.app.input = "Here is the handoff:\n```text\n/hive-import {\"skills\":[]}\n```".into();
         screen.app.send_message(&screen.ctx);
-        assert!(screen.app.page == Page::Advanced);
+        assert!(screen.app.page == Page::Plugins);
         assert!(screen.app.turn.is_none() && screen.app.history.is_empty());
     }
 

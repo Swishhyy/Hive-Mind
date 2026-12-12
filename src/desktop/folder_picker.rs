@@ -56,6 +56,7 @@ impl App {
 
     pub(super) fn git_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.heading("Folder & Git");
+        intro(ui, "The folder your AIs work in, and how their changes are checked.");
         let folder = self.folder();
         card(ui, |ui| {
             match &folder {
@@ -84,6 +85,7 @@ impl App {
         self.worker_checkouts(ui, ctx);
         let Some(config) = self.config.clone() else { return };
         self.checks_card(ui, ctx, &config);
+        self.worktrees_card(ui, ctx);
         let mut auto = config["git"]["auto_commit"].as_bool().unwrap_or(false);
         let mut co_author = config["git"]["co_author"].as_bool().unwrap_or(false);
         ui.add_space(10.0);

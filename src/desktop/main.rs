@@ -48,13 +48,12 @@ enum Page {
     Roles,
     Skills,
     Plugins,
-    Connectors,
     Git,
     Tools,
     Instructions,
     Memory,
     Connection,
-    Accessibility,
+    App,
     Advanced,
     Support,
 }
@@ -63,18 +62,17 @@ impl Page {
     fn title(self) -> &'static str {
         match self {
             Page::Chat => "Chat",
-            Page::Providers => "AI Providers",
+            Page::Providers => "AIs",
             Page::Team => "Team",
             Page::Roles => "Roles & rules",
             Page::Skills => "Skills",
             Page::Plugins => "Plugins",
-            Page::Connectors => "AI Connectors",
             Page::Git => "Folder & Git",
             Page::Tools => "Tools & MCP",
             Page::Instructions => "Project instructions",
             Page::Memory => "Memory",
             Page::Connection => "Connection",
-            Page::Accessibility => "Accessibility",
+            Page::App => "App",
             Page::Advanced => "Advanced",
             Page::Support => "Support",
         }
@@ -88,13 +86,12 @@ impl Page {
             Page::Roles => icons::IDENTIFICATION_BADGE,
             Page::Skills => icons::LIGHTNING,
             Page::Plugins => icons::PACKAGE,
-            Page::Connectors => icons::PLUGS,
             Page::Git => icons::GIT_BRANCH,
             Page::Tools => icons::PUZZLE_PIECE,
             Page::Instructions => icons::FILE_TEXT,
             Page::Memory => icons::BRAIN,
             Page::Connection => icons::GLOBE,
-            Page::Accessibility => icons::PERSON,
+            Page::App => icons::GEAR,
             Page::Advanced => icons::SLIDERS_HORIZONTAL,
             Page::Support => icons::LIFEBUOY,
         }
@@ -150,8 +147,10 @@ struct App {
     usage: Value,
     /// Asked beside the queue, so nothing waits while the tools are questioned.
     usage_pending: Option<Receiver<Result<(String, Value)>>>,
-    /// Who each tool is signed in as, for AI Connectors. Null while it is being asked.
+    /// Who each tool is signed in as, for the AIs page. Null while it is being asked.
     accounts: Value,
+    /// Asked beside the queue, because the tools can take a while to say.
+    accounts_pending: Option<Receiver<Result<(String, Value)>>>,
     /// Whether each MCP server answers, by name. Null until it has been asked.
     mcp_status: Value,
     mcp_pending: Option<Receiver<Result<(String, Value)>>>,
@@ -480,6 +479,7 @@ impl App {
         self.detected = Value::Null;
         self.usage = Value::Null;
         self.usage_pending = None;
+        self.accounts_pending = None;
         self.mcp_status = Value::Null;
         self.mcp_pending = None;
         self.deleting = None;
@@ -525,6 +525,14 @@ impl App {
         self.usage_pending = Some(Self::send(client, ctx, call));
     }
 
+    fn check_accounts(&mut self, ctx: &egui::Context) {
+        let Some(client) = self.client.clone() else { return };
+        if self.project.is_empty() { return; }
+        self.accounts = Value::Null;
+        let call = Call { tag: "accounts".into(), method: Method::GET, path: self.path("accounts"), body: None };
+        self.accounts_pending = Some(Self::send(client, ctx, call));
+    }
+
     fn export_handoff(&mut self, ctx: &egui::Context, chat: &chat::Chat) {
         let path = self.path(&format!("chats/{}/handoff", chat::chat_key(chat)));
         self.start(ctx, "handoff", Method::GET, path, None);
@@ -566,17 +574,15 @@ impl App {
                 // Last, because asking the tools for their models takes a moment.
                 self.get(ctx, "detect", "detect");
                 self.check_usage(ctx);
+                self.check_accounts(ctx);
             }
-            Page::Team | Page::Tools | Page::Memory => self.get(ctx, "config", "config"),
-            // The import panel lives here and needs to know what is already installed.
-            Page::Advanced => {
+            Page::Tools | Page::Memory | Page::Advanced => self.get(ctx, "config", "config"),
+            Page::Team => {
                 self.get(ctx, "config", "config");
-                self.get(ctx, "plugins", "plugins");
-            }
-            Page::Connectors => {
-                self.get(ctx, "detect", "detect");
-                self.accounts = Value::Null;
-                self.get(ctx, "accounts", "accounts");
+                // A setup file carries the user's own roles, rules and skills.
+                self.get(ctx, "roles", "library/roles");
+                self.get(ctx, "rules", "library/rules");
+                self.get(ctx, "skills", "skills");
             }
             Page::Git => {
                 self.get(ctx, "config", "config");
@@ -585,6 +591,8 @@ impl App {
                 self.get(ctx, "worktrees", "worktrees");
             }
             Page::Roles => {
+                // Says which AIs use each one.
+                self.get(ctx, "config", "config");
                 self.get(ctx, "roles", "library/roles");
                 self.get(ctx, "rules", "library/rules");
             }
@@ -609,6 +617,11 @@ impl App {
             // An empty object, so a refusal is not asked again and again.
             self.mcp_status = result.ok().and_then(|(_, value)| value.get("servers").cloned())
                 .unwrap_or_else(|| serde_json::json!({}));
+        }
+        if let Some(result) = self.accounts_pending.as_ref().and_then(|receiver| receiver.try_recv().ok()) {
+            self.accounts_pending = None;
+            // An empty object, so a refusal stops saying it is checking.
+            self.accounts = result.ok().map_or_else(|| serde_json::json!({}), |(_, value)| value);
         }
         if let Some(result) = self.usage_pending.as_ref().and_then(|receiver| receiver.try_recv().ok()) {
             self.usage_pending = None;
@@ -643,9 +656,8 @@ impl App {
                     github.status = report;
                     github.working = false;
                     self.advance(ctx);
-                } else if matches!(self.pending_tag.as_str(), "config" | "detect" | "accounts" | "plugins" | "worktrees") {
+                } else if matches!(self.pending_tag.as_str(), "config" | "detect" | "plugins" | "worktrees") {
                     if self.pending_tag == "config" { self.notice = report; }
-                    if self.pending_tag == "accounts" { self.accounts = serde_json::json!({}); }
                     self.advance(ctx);
                 } else if self.pending_tag == "mcp_check" {
                     if let Some(form) = &mut self.mcp_form { form.check_failed(report); }
@@ -666,6 +678,11 @@ impl App {
                         self.tests.retain(|_, test| !matches!(test, providers::Test::Running));
                     }
                     self.error = Some(report);
+                    // Switches show what was asked for, so put back what is really saved.
+                    if self.pending_tag == "config_saved" {
+                        self.team_form = None;
+                        self.get(ctx, "config", "config");
+                    }
                     self.advance(ctx);
                 }
             }
@@ -703,7 +720,6 @@ impl App {
             "roles" => self.roles = list(&value, "entries"),
             "rules" => self.rules = list(&value, "entries"),
             "detect" => self.detected = value,
-            "accounts" => self.accounts = value,
             "api_models" => {
                 if let Some(form) = &mut self.provider_form {
                     form.list_models(&value);
@@ -997,7 +1013,7 @@ impl App {
                     if limited { change = ui.button("Change limit").clicked(); }
                 });
             });
-        if change { self.open_page(ctx, Page::Advanced); }
+        if change { self.open_page(ctx, Page::Providers); }
     }
 
     /// Above the chat when an account is nearly used up, while a handoff is still worth writing.
@@ -1028,7 +1044,7 @@ impl App {
                 }
                 egui::ScrollArea::vertical().id_salt(self.page.title()).auto_shrink([false, false]).show(ui, |ui| {
                     ui.set_max_width(ui.available_width().min(720.0));
-                    if !matches!(self.page, Page::Connection | Page::Accessibility | Page::Support) && self.project.is_empty() {
+                    if !matches!(self.page, Page::Connection | Page::App | Page::Support) && self.project.is_empty() {
                         ui.label("Connect a workspace first.");
                         return;
                     }
@@ -1039,13 +1055,12 @@ impl App {
                         Page::Roles => self.roles_page(ui, ctx),
                         Page::Skills => self.skills_page(ui, ctx),
                         Page::Plugins => self.plugins_page(ui, ctx),
-                        Page::Connectors => self.connectors_page(ui, ctx),
                         Page::Git => self.git_page(ui, ctx),
                         Page::Tools => self.tools_page(ui, ctx),
                         Page::Instructions => self.instructions_page(ui, ctx),
                         Page::Memory => self.memory_page(ui, ctx),
                         Page::Connection => self.connection_page(ui, ctx),
-                        Page::Accessibility => self.accessibility_page(ui, ctx),
+                        Page::App => self.app_page(ui, ctx),
                         Page::Support => self.support_page(ui),
                         Page::Advanced => self.advanced_page(ui, ctx),
                     }
@@ -1290,7 +1305,8 @@ fn pages_fit_a_narrow_window() {
     let long = "Senior-Backend-Specialist-With-A-Long-Name";
     app.workspace = serde_json::json!({"head": long, "agents": [{"id": long, "via": "Codex CLI"}, {"id": "claude", "via": "Claude Code"}]});
     app.with = "team".into();
-    app.config = Some(serde_json::json!({"checks":[{"program":"cargo","args":["test","--all-targets","--features","a-very-long-feature-name-indeed"]}], "agents": {}, "assistants": [], "team": {}}));
+    app.config = Some(serde_json::json!({"checks":[{"program":"cargo","args":["test","--all-targets","--features","a-very-long-feature-name-indeed"]}], "agents": {long: {"role": "coder", "provider": {"kind": "command", "program": "codex", "args": []}}}, "assistants": [], "team": {}, "limits": {"weekly": 85}}));
+    app.accounts = serde_json::json!({"accounts": [{"tool": "codex", "account": long, "state": "in", "email": "sa•••@e•••.org", "plan": "pro"}]});
     app.worktrees = vec![serde_json::json!({"run": "0123456789abcdef", "task": long, "path": "C:/x/".repeat(40), "files": vec!["a/very/long/path/to/some/file/that/does/not/end.rs"; 4], "commits": 3})];
     app.plugins = vec![serde_json::json!({"key": format!("skill/{long}"), "source": "https://github.com/some-owner/a-rather-long-repository-name", "revision": "0123456789abcdef", "license": "Apache License Version 2.0, January 2004", "status": "edited", "previous": true})];
     app.retry = Some((("team".into(), None), vec![(long.into(), "do it".into()), ("claude".into(), "check it".into())]));
@@ -1299,7 +1315,7 @@ fn pages_fit_a_narrow_window() {
     let ctx = egui::Context::default();
     theme::apply(&ctx);
     for size in [[640.0, 480.0], [800.0, 600.0]] {
-        for page in [Page::Chat, Page::Providers, Page::Team, Page::Roles, Page::Skills, Page::Plugins, Page::Connectors, Page::Git, Page::Tools, Page::Instructions, Page::Memory, Page::Connection, Page::Accessibility, Page::Advanced, Page::Support] {
+        for page in [Page::Chat, Page::Providers, Page::Team, Page::Roles, Page::Skills, Page::Plugins, Page::Git, Page::Tools, Page::Instructions, Page::Memory, Page::Connection, Page::App, Page::Advanced, Page::Support] {
             app.page = page;
             let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(size[0], size[1]));
             let mut out = None;
