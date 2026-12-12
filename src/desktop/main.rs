@@ -6,12 +6,15 @@ use anyhow::{bail, Context, Result};
 mod server;
 mod chat;
 mod folder_picker;
+mod lessons;
 mod library_pages;
 mod markdown;
 mod mcp_page;
 mod providers;
 mod settings;
 mod sidebar;
+mod support;
+mod talk;
 mod signin;
 mod templates;
 mod theme;
@@ -19,6 +22,7 @@ mod theme;
 mod tray;
 #[cfg(windows)]
 mod updater;
+mod voice;
 use eframe::egui;
 use egui_phosphor::regular as icons;
 use hive_mind::{api::Client, errors::{self, Code}};
@@ -49,6 +53,7 @@ enum Page {
     Connection,
     Accessibility,
     Advanced,
+    Support,
 }
 
 impl Page {
@@ -67,6 +72,7 @@ impl Page {
             Page::Connection => "Connection",
             Page::Accessibility => "Accessibility",
             Page::Advanced => "Advanced",
+            Page::Support => "Support",
         }
     }
 
@@ -85,6 +91,7 @@ impl Page {
             Page::Connection => icons::GLOBE,
             Page::Accessibility => icons::PERSON,
             Page::Advanced => icons::SLIDERS_HORIZONTAL,
+            Page::Support => icons::LIFEBUOY,
         }
     }
 }
@@ -133,6 +140,19 @@ struct App {
     /// Whether each MCP server answers, by name. Null until it has been asked.
     mcp_status: Value,
     mcp_pending: Option<Receiver<Result<(String, Value)>>>,
+    /// A chat waiting for you to confirm that it should be deleted.
+    deleting: Option<(chat::Chat, String)>,
+    learn_form: lessons::LearnForm,
+    learning: Option<lessons::Learning>,
+    voice: Option<talk::Voice>,
+    /// The voice replies are read in; empty is Windows' own choice.
+    speech_voice: String,
+    /// The installed voices, listed the first time they are needed.
+    voices: Option<Vec<(String, String)>>,
+    /// The "Try it" sentence while it plays.
+    sample: Option<voice::Speech>,
+    /// Why voice stopped, or that it is ready.
+    voice_note: String,
     // Chat
     page: Page,
     with: String,
@@ -208,6 +228,7 @@ impl App {
         let preferences = app.preferences();
         app.close_to_tray = preferences["close_to_tray"] == true;
         app.template_asked = preferences["template_asked"] == true;
+        app.speech_voice = preferences["speech_voice"].as_str().unwrap_or_default().to_owned();
         app
     }
 
@@ -254,6 +275,8 @@ impl App {
         }
         if self.tray.is_some() && ctx.input(|input| input.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            // Nothing records from a hidden window.
+            self.end_voice();
             tray::hide(window);
         }
     }
@@ -427,6 +450,10 @@ impl App {
         self.usage_pending = None;
         self.mcp_status = Value::Null;
         self.mcp_pending = None;
+        self.deleting = None;
+        self.learn_form = Default::default();
+        self.learning = None;
+        self.end_voice();
         self.accounts = Value::Null;
         self.with.clear();
         self.preferred = None;
@@ -470,6 +497,8 @@ impl App {
     /// Switches screens and loads what the new one shows.
     fn open_page(&mut self, ctx: &egui::Context, page: Page) {
         self.page = page;
+        // A sample voice stops when you move on.
+        self.sample = None;
         // Editors open and close, so ask again each visit.
         if page == Page::Tools {
             self.mcp_status = Value::Null;
@@ -498,7 +527,7 @@ impl App {
                 self.get(ctx, "detect", "detect");
                 self.check_usage(ctx);
             }
-            Page::Team | Page::Advanced | Page::Tools => self.get(ctx, "config", "config"),
+            Page::Team | Page::Advanced | Page::Tools | Page::Memory => self.get(ctx, "config", "config"),
             Page::Connectors => {
                 self.get(ctx, "detect", "detect");
                 self.accounts = Value::Null;
@@ -521,6 +550,8 @@ impl App {
 
     fn poll(&mut self, ctx: &egui::Context) {
         self.poll_turn(ctx);
+        self.poll_learning(ctx);
+        self.poll_voice(ctx);
         if let Some(result) = self.mcp_pending.as_ref().and_then(|receiver| receiver.try_recv().ok()) {
             self.mcp_pending = None;
             // An empty object, so a refusal is not asked again and again.
@@ -642,8 +673,9 @@ impl App {
             }
             "github_clone" => {
                 // Closing the window means the user no longer wants to switch to it.
-                if let (Some(_), Some(path)) = (self.github.take(), value["path"].as_str()) {
-                    self.set_folder(ctx, Some((path.to_owned(), false)));
+                if let (Some(github), Some(path)) = (self.github.take(), value["path"].as_str()) {
+                    if github.for_lessons { self.learn_form.folder = path.to_owned(); }
+                    else { self.set_folder(ctx, Some((path.to_owned(), false))); }
                 }
             }
             "autostarted" => self.go(ctx),
@@ -884,7 +916,7 @@ impl App {
                 }
                 egui::ScrollArea::vertical().id_salt(self.page.title()).auto_shrink([false, false]).show(ui, |ui| {
                     ui.set_max_width(ui.available_width().min(720.0));
-                    if !matches!(self.page, Page::Connection | Page::Accessibility) && self.project.is_empty() {
+                    if !matches!(self.page, Page::Connection | Page::Accessibility | Page::Support) && self.project.is_empty() {
                         ui.label("Connect a workspace first.");
                         return;
                     }
@@ -900,12 +932,14 @@ impl App {
                         Page::Instructions => self.instructions_page(ui, ctx),
                         Page::Memory => self.memory_page(ui, ctx),
                         Page::Connection => self.connection_page(ui, ctx),
-                        Page::Accessibility => self.accessibility_page(ui),
+                        Page::Accessibility => self.accessibility_page(ui, ctx),
+                        Page::Support => self.support_page(ui),
                         Page::Advanced => self.advanced_page(ui, ctx),
                     }
                 });
             });
         self.folder_windows(ctx);
+        self.delete_window(ctx);
         if let Some(error) = self.error.clone() {
             egui::Window::new("Hive Mind error").collapsible(false).resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO).show(ctx, |ui| {

@@ -28,6 +28,11 @@ pub struct Import {
 }
 
 impl Import {
+    /// Notes made by the app itself, each a relative path and its text.
+    pub(crate) fn new(label: &str, notes: Vec<(String, String)>) -> Self {
+        Self { label: label.to_owned(), notes: notes.into_iter().map(|(path, body)| Note { path, body }).collect() }
+    }
+
     #[cfg(feature = "desktop")]
     pub fn from_folder(folder: &Path) -> Result<Self> {
         fn walk(root: &Path, directory: &Path, depth: usize, import: &mut Import, bytes: &mut usize) -> Result<()> {

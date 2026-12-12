@@ -14,6 +14,8 @@ pub(super) struct GitHub {
     parent: String,
     pub(super) status: String,
     pub(super) working: bool,
+    /// Asked for from the Memory page, so the folder is learned from rather than worked in.
+    pub(super) for_lessons: bool,
 }
 
 impl GitHub {
@@ -71,7 +73,7 @@ impl App {
             }
             ui.horizontal(|ui| {
                 if ui.button("Choose a folder…").clicked() { self.pick_folder(ctx); }
-                if ui.button("Get a repo from GitHub…").clicked() { self.open_github(ctx); }
+                if ui.button("Get a repo from GitHub…").clicked() { self.open_github(ctx, false); }
             });
         });
         if let Some((path, mut edits)) = folder {
@@ -107,8 +109,8 @@ impl App {
         }
     }
 
-    fn open_github(&mut self, ctx: &egui::Context) {
-        self.github = Some(GitHub { working: true, status: "Asking GitHub…".into(), ..GitHub::default() });
+    pub(super) fn open_github(&mut self, ctx: &egui::Context, for_lessons: bool) {
+        self.github = Some(GitHub { working: true, status: "Asking GitHub…".into(), for_lessons, ..GitHub::default() });
         self.get(ctx, "github_repos", "github/repos");
     }
 
@@ -117,14 +119,17 @@ impl App {
         let folder = self.folder();
         let label = match &folder {
             Some((path, edits)) => {
-                // A GitHub folder is named for its repository.
+                // A GitHub folder is named for its repository; the full path shows on hover.
                 let name = self.workspace["repository"]["github"].as_str()
+                    .and_then(|repo| repo.rsplit('/').next())
                     .unwrap_or_else(|| path.trim_end_matches(['\\', '/']).rsplit(['\\', '/']).next().unwrap_or(path));
+                let name = hive_mind::memory::truncate(name, 24);
                 format!("{name}  ·  {}", if *edits { "can edit" } else { "read only" })
             }
             None => "No folder".into(),
         };
         let hover = folder.as_ref().map_or("The folder the AIs work in".to_owned(), |(path, _)| path.clone());
+        wrap_before(ui, &label);
         ui.add_enabled_ui(!self.replying(), |ui| {
             ui.menu_button(label, |ui| {
                 ui.set_min_width(300.0);
@@ -134,7 +139,7 @@ impl App {
                 }
                 if ui.button("Get a repo from GitHub…").clicked() {
                     ui.close_menu();
-                    self.open_github(ctx);
+                    self.open_github(ctx, false);
                 }
                 if let Some((path, mut edits)) = folder.clone() {
                     ui.separator();
@@ -221,7 +226,8 @@ impl App {
                 }
                 ui.add_space(6.0);
                 let ready = !github.working && github.chosen.contains('/') && !github.parent.trim().is_empty();
-                clone = ui.add_enabled(ready, primary("Download and use it")).clicked();
+                let label = if github.for_lessons { "Download it" } else { "Download and use it" };
+                clone = ui.add_enabled(ready, primary(label)).clicked();
                 ui.label(egui::RichText::new("Uses your own GitHub sign-in through GitHub's tool. A copy already there is left as it is.")
                     .color(MUTED).small());
             });

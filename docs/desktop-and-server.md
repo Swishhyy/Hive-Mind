@@ -40,3 +40,11 @@ The Windows installer includes a single application executable. Start menu launc
 ## Where the desktop app keeps your data
 
 Chats, settings and notes live in one folder per user, so updates and reinstalls keep them: `%LOCALAPPDATA%\Hive-Mind\Workspace` on Windows, `~/.local/share/hive-mind/workspace` on Linux (or under `XDG_DATA_HOME`), and `~/Library/Application Support/Hive-Mind/Workspace` on macOS. A folder that already contains `hive.json` is used instead when the app is started there, and `HIVE_WORKSPACE` overrides both. A message is saved as soon as it is sent, even if no reply arrives.
+
+## Lessons vaults
+
+Settings > Memory > Learn from a project asks one AI to read a project and its fix commits, and the server saves what it reports as `Preferences.md`, `Fixes/` and `Patterns/` notes in a vault. "Save lessons from this chat" under a reply does the same from that chat and ticks the vault for it. The AI is run read-only; the server writes the notes, marks new ones `status: proposed`, never overwrites a note, and drops lines that look like secrets. Check the notes before relying on them. A ticked vault's `Preferences.md` goes with every message.
+
+## Voice (Windows)
+
+Both buttons by the message box listen until you stop talking, then send. The microphone sends your words (with anything already typed) and leaves it there. Voice chat also reads the reply aloud and then listens again. Speech is turned into text on this computer by [whisper.cpp](https://github.com/ggml-org/whisper.cpp), downloaded with its English model (about 69 MB, checked against pinned checksums) to `%LOCALAPPDATA%\Hive-Mind\Voice` when you first agree to it. Recordings are deleted once read. Replies are read with the voice chosen in Settings > Accessibility, or Windows' own. The microphone closes when you leave the chat or minimize the window.

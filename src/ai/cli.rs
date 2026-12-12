@@ -325,7 +325,7 @@ pub fn access_args(connector: Connector, args: &[String], edits: bool) -> Vec<St
         (_, true) => &["--permission-mode", "acceptEdits", "--settings",
             r#"{"includeCoAuthoredBy":false,"attribution":{"commit":"","pr":""}}"#],
         // Kept last, because this option accepts a list.
-        (_, false) => &["--disallowedTools", "Edit,Write,NotebookEdit,Bash"],
+        (_, false) => &["--disallowedTools", "Edit,Write,NotebookEdit,Bash,PowerShell"],
     };
     add_options(connector, &mut kept, options);
     kept
@@ -1315,7 +1315,7 @@ mod tests {
         let claude = args(&["-p", "--effort=max", "--dangerously-skip-permissions"]);
         let claude = effort_args(Some(Connector::Claude), &claude, None).unwrap();
         assert_eq!(access_args(Connector::Claude, &claude, false),
-            args(&["-p", "--effort", "medium", "--disallowedTools", "Edit,Write,NotebookEdit,Bash"]));
+            args(&["-p", "--effort", "medium", "--disallowedTools", "Edit,Write,NotebookEdit,Bash,PowerShell"]));
         assert_eq!(access_args(Connector::Claude, &claude, true),
             args(&["-p", "--effort", "medium", "--permission-mode", "acceptEdits", "--settings",
                 r#"{"includeCoAuthoredBy":false,"attribution":{"commit":"","pr":""}}"#]));

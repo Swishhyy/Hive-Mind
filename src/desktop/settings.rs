@@ -177,19 +177,9 @@ impl App {
         use hive_mind::vault_import::Import;
 
         ui.heading("Memory");
-        ui.label(egui::RichText::new("A chat reads an imported vault only when you tick it for that chat or its section.").color(MUTED));
-        let vaults = self.vaults();
-        if !vaults.is_empty() {
-            ui.add_space(8.0);
-            card(ui, |ui| {
-                ui.strong("Your vaults");
-                for (_, name) in &vaults {
-                    ui.label(format!("{}   {name}", egui_phosphor::regular::NOTEBOOK));
-                }
-                ui.label(egui::RichText::new("Tick one with the button under the message box, or right-click a chat or section.")
-                    .color(MUTED).small());
-            });
-        }
+        ui.label(egui::RichText::new("A chat reads a vault only when you tick it.").color(MUTED));
+        self.vault_list(ui, ctx);
+        self.learn_card(ui, ctx);
         ui.add_space(8.0);
         let mut import = None;
         card(ui, |ui| {
@@ -277,7 +267,7 @@ impl App {
         }
     }
 
-    pub(super) fn accessibility_page(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn accessibility_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.heading("Accessibility");
         card(ui, |ui| {
             ui.strong("On quit");
@@ -295,6 +285,8 @@ impl App {
                 ui.label(egui::RichText::new("Closing the window ends Hive Mind. The tray option is on Windows only for now.").color(MUTED));
             }
         });
+        ui.add_space(8.0);
+        self.voice_choice(ui, ctx);
     }
 
     pub(super) fn advanced_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {

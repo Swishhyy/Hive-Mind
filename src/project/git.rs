@@ -56,6 +56,13 @@ pub async fn detect(folder: &Path) -> Option<Repository> {
     Some(Repository { github, branch })
 }
 
+/// The commits that read like fixes, newest first, or nothing if the folder has no history.
+pub async fn fixes(folder: &Path, limit: usize) -> String {
+    let found = run(folder, &["log", "--no-merges", "-i", "-E", "--grep=fix|bug|revert|crash|leak|broke|regression",
+        "-n", "80", "--pretty=format:%h %ad %s%n%b", "--date=short"], None).await.unwrap_or_default();
+    found.chars().take(limit).collect()
+}
+
 /// Files under the folder with uncommitted changes, relative to the folder.
 pub async fn uncommitted(folder: &Path) -> Result<BTreeSet<String>> {
     let prefix = run(folder, &["rev-parse", "--show-prefix"], None).await?.trim().to_owned();

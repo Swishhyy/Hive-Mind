@@ -2,7 +2,9 @@
 
 use super::sidebar::vault_ticks;
 use super::theme::*;
-use super::{markdown, App, Page};
+use super::lessons::Learning;
+use super::talk::Mode;
+use super::{markdown, voice, App, Page};
 use eframe::egui::{self, vec2, Stroke};
 use hive_mind::attachments::{self, Pictures, Upload};
 use egui_phosphor::regular as icons;
@@ -11,7 +13,7 @@ use serde_json::{json, Value};
 use std::{sync::mpsc::Receiver, time::{Duration, Instant}};
 
 const OWN: &str = "You";
-const REPLY: &str = "Assistant";
+pub(super) const REPLY: &str = "Assistant";
 
 /// Which conversation something belongs to.
 pub(super) type Chat = (String, Option<uuid::Uuid>);
@@ -308,6 +310,8 @@ impl App {
                 || input.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter)));
         let here = self.turn.as_ref().is_some_and(|turn| turn.chat == self.current());
         let elsewhere = self.turn.is_some() && !here;
+        // The server runs one job at a time in a project.
+        let collecting = self.learning.as_ref().is_some_and(Learning::working);
         centered(ui, width, |ui| {
             if !matches.is_empty() {
                 egui::Frame::new().fill(FIELD).stroke(Stroke::new(1.0_f32, EDGE)).corner_radius(10).inner_margin(6)
@@ -321,6 +325,10 @@ impl App {
             if elsewhere {
                 ui.label(egui::RichText::new("A reply is still being written in another chat. You can send when it finishes.").small().color(MUTED));
             }
+            if collecting {
+                ui.label(egui::RichText::new("Lessons are being collected. You can send when that finishes.").small().color(MUTED));
+            }
+            self.voice_bar(ui, ctx);
             egui::Frame::new().fill(FIELD)
                 .stroke(Stroke::new(1.0_f32, if focused { HONEY } else { EDGE }))
                 .corner_radius(16).inner_margin(12).show(ui, |ui| {
@@ -340,31 +348,57 @@ impl App {
                             state.store(ctx, editor_id);
                         }
                     }
-                    let can_send = self.turn.is_none() && !self.with.is_empty()
+                    let can_send = self.turn.is_none() && !collecting && !self.with.is_empty()
                         && (!self.input.trim().is_empty() || !self.files.is_empty());
                     let mut send = can_send && enter;
+                    // The buttons on the right are placed first, so the choices on the left wrap
+                    // onto another line instead of running underneath them.
                     ui.horizontal(|ui| {
-                        if ui.button(icons::PAPERCLIP).on_hover_text("Attach pictures or text files, or drop them here").clicked() {
-                            if let Some(paths) = rfd::FileDialog::new().pick_files() { self.attach(paths); }
-                        }
-                        self.ai_menu(ui);
-                        self.folder_menu(ui, ctx);
-                        self.vault_menu(ui, ctx);
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                             if here {
                                 if ui.button("Stop").on_hover_text("Stop this reply").clicked() { self.stop(ctx); }
                             } else if send_button(ui, can_send).on_hover_text("Send (Enter)").clicked() {
                                 send = true;
                             }
-                            // The vault button takes the room this hint needs.
-                            if width > 700.0 && self.vaults().is_empty() {
-                                ui.label(egui::RichText::new("Shift+Enter for a new line").small().color(MUTED));
-                            }
+                            if voice::AVAILABLE { self.voice_buttons(ui, ctx); }
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Min).with_main_wrap(true), |ui| {
+                                // A button that does not fit moves down whole, with its label unbroken.
+                                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                                if ui.button(icons::PAPERCLIP).on_hover_text("Attach pictures or text files, or drop them here").clicked() {
+                                    if let Some(paths) = rfd::FileDialog::new().pick_files() { self.attach(paths); }
+                                }
+                                self.ai_menu(ui, if width < 640.0 { 160.0 } else { 220.0 });
+                                self.folder_menu(ui, ctx);
+                                self.vault_menu(ui, ctx);
+                            });
                         });
                     });
                     if send { self.send_message(ctx); }
                 });
         });
+    }
+
+    fn voice_buttons(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let mode = self.voice_mode();
+        let talking = mode == Some(Mode::Converse);
+        let busy = self.turn.is_some() || self.learning.as_ref().is_some_and(Learning::working);
+        let free = talking || (!self.with.is_empty() && !busy);
+        let round = |icon: &str, on: bool| {
+            let icon = egui::RichText::new(icon).size(19.0).color(if on { CANVAS } else { TEXT });
+            egui::Button::new(icon).min_size(vec2(34.0, 34.0)).corner_radius(17)
+                .fill(if on { HONEY } else { egui::Color32::TRANSPARENT }).stroke(Stroke::NONE)
+        };
+        if ui.add_enabled(free, round(icons::WAVEFORM, talking))
+            .on_hover_text("Voice chat: speak, and hear the reply").clicked()
+        {
+            self.press_voice(ctx, Mode::Converse);
+        }
+        let dictating = mode == Some(Mode::Dictate);
+        if ui.add_enabled(dictating || free, round(icons::MICROPHONE, dictating))
+            .on_hover_text("Voice to text: speak, and it is sent when you stop").clicked()
+        {
+            self.press_voice(ctx, Mode::Dictate);
+        }
     }
 
     /// Adds files to the next message, saying why any was left out.
@@ -433,10 +467,10 @@ impl App {
         }
     }
 
-    fn ai_menu(&mut self, ui: &mut egui::Ui) {
+    fn ai_menu(&mut self, ui: &mut egui::Ui, width: f32) {
         let agents = self.agents();
         let selected = self.ai_label(&self.with);
-        egui::ComboBox::from_id_salt("chat_ai").selected_text(selected).width(240.0).show_ui(ui, |ui| {
+        egui::ComboBox::from_id_salt("chat_ai").selected_text(selected).width(width).truncate().show_ui(ui, |ui| {
             if self.has_team() {
                 let label = self.ai_label("team");
                 ui.selectable_value(&mut self.with, "team".into(), label);
@@ -462,7 +496,9 @@ impl App {
         };
         let hover = if names.is_empty() { "This chat reads no imported notes".to_owned() }
             else { format!("This chat reads: {}", names.join(", ")) };
-        ui.menu_button(format!("{}  {label}", icons::NOTEBOOK), |ui| {
+        let label = format!("{}  {label}", icons::NOTEBOOK);
+        wrap_before(ui, &label);
+        ui.menu_button(label, |ui| {
             menu(ui);
             menu_note(ui, "Notes this chat may read");
             if let Some(list) = vault_ticks(ui, &vaults, &on) {
@@ -477,7 +513,7 @@ impl App {
     }
 
     pub(super) fn send_message(&mut self, ctx: &egui::Context) {
-        if self.turn.is_some() { return; }
+        if self.turn.is_some() || self.learning.as_ref().is_some_and(Learning::working) { return; }
         let mut message = std::mem::take(&mut self.input);
         let files = std::mem::take(&mut self.files);
         self.file_note.clear();
@@ -505,6 +541,12 @@ impl App {
         self.chat_error = None;
         let Some(client) = self.client.clone() else { return };
         let chat = self.current();
+        // Writing in an archived chat brings it back.
+        let key = chat_key(&chat);
+        if self.sections.archived.contains(&key) {
+            self.sections.archived.retain(|other| *other != key);
+            self.save_sections(ctx);
+        }
         let body = json!({
             "with": chat.0, "message": message, "thread": chat.1,
             "skill": self.skill_of(&message), "section": self.section,
@@ -663,6 +705,10 @@ impl App {
             _ => self.with.clone(),
         };
         let mut action = None;
+        let (reading, mut read) = (self.reading(), None);
+        // Saving lessons is offered under the latest reply only.
+        let (savable, mut save) = (self.can_save_lessons(), false);
+        let last = self.history.len().saturating_sub(1);
         egui::ScrollArea::vertical().id_salt(("transcript", self.thread, self.with.as_str()))
             .stick_to_bottom(true).auto_shrink([false, false]).max_height(height)
             .show(ui, |ui| centered(ui, width, |ui| {
@@ -685,9 +731,15 @@ impl App {
                     ui.push_id(index, |ui| if speaker == OWN {
                         own_message(ui, message, width);
                     } else {
-                        reply(ui, &label, message);
+                        let offer = savable.filter(|_| index == last);
+                        match reply(ui, &label, message, reading == Some(index), offer) {
+                            Some(Under::Read) => read = Some(index),
+                            Some(Under::Save) => save = true,
+                            None => {}
+                        }
                     });
                 }
+                self.lessons_under_reply(ui, ctx);
                 if let Some(turn) = self.turn.as_ref().filter(|turn| turn.chat == current) {
                     ui.add_space(14.0);
                     action = progress(ui, &turn.view, turn.since.elapsed().as_secs());
@@ -698,6 +750,8 @@ impl App {
                 }
                 ui.add_space(12.0);
             }));
+        if let Some(index) = read { self.read_aloud(ctx, index); }
+        if save { self.learn_from_chat(ctx); }
         match action {
             Some(Action::Retry) => self.send_again(ctx, false),
             Some(Action::Allow) => self.send_again(ctx, true),
@@ -847,12 +901,37 @@ fn own_message(ui: &mut egui::Ui, message: &str, width: f32) {
     });
 }
 
-fn reply(ui: &mut egui::Ui, speaker: &str, message: &str) {
+/// What was pressed under a reply.
+enum Under {
+    Read,
+    Save,
+}
+
+/// `save` offers to keep lessons from the chat, and says whether that can be pressed now.
+fn reply(ui: &mut egui::Ui, speaker: &str, message: &str, reading: bool, save: Option<bool>) -> Option<Under> {
     ui.label(egui::RichText::new(speaker).small().strong().color(HONEY));
     markdown::show(ui, message);
-    if ui.add(egui::Button::new(egui::RichText::new("Copy reply").small().color(MUTED)).frame(false)).clicked() {
-        ui.ctx().copy_text(message.to_owned());
-    }
+    let quiet = |icon: &str, label: &str| {
+        egui::Button::new(egui::RichText::new(format!("{icon}  {label}")).small().color(MUTED)).frame(false)
+    };
+    let mut pressed = None;
+    ui.add_space(2.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 14.0;
+        if ui.add(quiet(icons::COPY, "Copy")).on_hover_text("Copy this reply").clicked() {
+            ui.ctx().copy_text(message.to_owned());
+        }
+        if voice::AVAILABLE {
+            let (icon, label) = if reading { (icons::STOP, "Stop reading") } else { (icons::SPEAKER_HIGH, "Read aloud") };
+            if ui.add(quiet(icon, label)).clicked() { pressed = Some(Under::Read); }
+        }
+        if let Some(enabled) = save {
+            let button = ui.add_enabled(enabled, quiet(icons::NOTEBOOK, "Save lessons"));
+            if button.on_hover_text("Keeps your preferences and solved problems from this chat in a vault. Uses this AI's plan.")
+                .clicked() { pressed = Some(Under::Save); }
+        }
+    });
+    pressed
 }
 
 fn failed(ui: &mut egui::Ui, failure: &Failure) -> Option<Action> {

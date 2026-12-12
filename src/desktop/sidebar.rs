@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeMap;
 
-const ISSUES: &str = "https://github.com/Swishhyy/Hive-Mind/issues";
+pub(super) const ISSUES: &str = "https://github.com/Swishhyy/Hive-Mind/issues";
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(super) struct Section {
@@ -34,6 +34,12 @@ pub(super) struct Sections {
     /// Chat key to the vaults picked for that chat, in place of its section's.
     #[serde(default)]
     pub(super) vaults: BTreeMap<String, Vec<String>>,
+    /// Vaults every chat reads, unless the chat has its own choice.
+    #[serde(default)]
+    pub(super) always: Vec<String>,
+    /// Chats put away out of the list.
+    #[serde(default)]
+    pub(super) archived: Vec<String>,
 }
 
 /// A tick box for each vault. Returns the new list when one is ticked or unticked.
@@ -60,10 +66,12 @@ enum Do {
     Toggle(String, String),
     ChatVaults(String, Option<Vec<String>>),
     SectionVaults(String, Vec<String>),
+    Archive(String, bool),
+    AskDelete(Chat, String),
 }
 
 impl App {
-    fn save_sections(&mut self, ctx: &egui::Context) {
+    pub(super) fn save_sections(&mut self, ctx: &egui::Context) {
         let path = self.path("sections");
         self.start(ctx, "saved_sections", Method::PUT, path, Some(json!(self.sections)));
     }
@@ -75,11 +83,14 @@ impl App {
             .collect()
     }
 
-    /// What a chat reads: its own choice, otherwise its section's, otherwise nothing imported.
+    /// What a chat reads: its own choice, otherwise its section's and those read everywhere.
     pub(super) fn chat_vaults(&self, key: &str, section: Option<&str>) -> Vec<String> {
         self.sections.vaults.get(key).cloned().unwrap_or_else(|| {
-            section.and_then(|id| self.sections.sections.iter().find(|s| s.id == id))
-                .map(|s| s.vaults.clone()).unwrap_or_default()
+            let mut list = section.and_then(|id| self.sections.sections.iter().find(|s| s.id == id))
+                .map(|s| s.vaults.clone()).unwrap_or_default();
+            let new: Vec<String> = self.sections.always.iter().filter(|id| !list.contains(id)).cloned().collect();
+            list.extend(new);
+            list
         })
     }
 
@@ -159,7 +170,7 @@ impl App {
             for (group, pages) in [
                 ("AI", &[Page::Providers, Page::Team, Page::Roles, Page::Skills, Page::Connectors, Page::Tools][..]),
                 ("Workspace", &[Page::Git, Page::Instructions, Page::Memory, Page::Connection][..]),
-                ("App", &[Page::Accessibility, Page::Advanced][..]),
+                ("App", &[Page::Accessibility, Page::Advanced, Page::Support][..]),
             ] {
                 ui.label(egui::RichText::new(group).color(MUTED).small());
                 for &page in pages {
@@ -204,7 +215,8 @@ impl App {
         }
         ui.add_space(10.0);
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            let rows = self.rows();
+            let (rows, away): (Vec<Row>, Vec<Row>) = self.rows().into_iter()
+                .partition(|row| !self.sections.archived.contains(&chat_key(&row.chat)));
             let sections = self.sections.sections.clone();
             for section in &sections {
                 self.section_block(ui, section, &rows, &mut action);
@@ -217,6 +229,15 @@ impl App {
             ui.label(egui::RichText::new("Recent chats").color(MUTED).small());
             for row in loose {
                 self.chat_row(ui, row, &sections, &mut action);
+            }
+            if !away.is_empty() {
+                ui.add_space(6.0);
+                let title = egui::RichText::new(format!("Archived ({})", away.len())).color(MUTED).small();
+                egui::CollapsingHeader::new(title).id_salt("archived-chats").show(ui, |ui| {
+                    for row in &away {
+                        self.chat_row(ui, row, &sections, &mut action);
+                    }
+                });
             }
             // Right-clicking the empty space below also offers the two basics.
             let rest = ui.available_size().max(egui::vec2(0.0, 40.0));
@@ -289,6 +310,14 @@ impl App {
             }
             if section.is_some() && menu_item(ui, icons::MINUS_CIRCLE, "Remove from section", TEXT) {
                 *action = Some(Do::File(key.clone(), None));
+            }
+            ui.separator();
+            let archived = self.sections.archived.contains(&key);
+            let (icon, label) = if archived { (icons::TRAY_ARROW_UP, "Unarchive") } else { (icons::ARCHIVE, "Archive") };
+            if menu_item(ui, icon, label, TEXT) { *action = Some(Do::Archive(key.clone(), !archived)); }
+            // A reply still being written would only save the chat again.
+            if !working && menu_item(ui, icons::TRASH, "Delete chat", DANGER) {
+                *action = Some(Do::AskDelete(row.chat.clone(), row.title.clone()));
             }
             ui.separator();
             if menu_item(ui, icons::PLUS, "New chat", TEXT) { *action = Some(Do::NewChat(None)); }
@@ -397,6 +426,16 @@ impl App {
                 }
                 self.save_sections(ctx);
             }
+            Do::Archive(key, away) => {
+                self.sections.archived.retain(|other| *other != key);
+                if away {
+                    // Putting away the chat on screen leaves a fresh one in its place.
+                    if key == chat_key(&(self.with.clone(), self.thread)) { self.new_chat(None); }
+                    self.sections.archived.push(key);
+                }
+                self.save_sections(ctx);
+            }
+            Do::AskDelete(chat, title) => self.deleting = Some((chat, title)),
             Do::ChatVaults(key, vaults) => self.set_chat_vaults(ctx, key, vaults),
             Do::SectionVaults(id, vaults) => {
                 if let Some(section) = self.sections.sections.iter_mut().find(|s| s.id == id) {
@@ -405,6 +444,45 @@ impl App {
                 self.save_sections(ctx);
             }
         }
+    }
+}
+
+impl App {
+    /// Deleting cannot be undone, so it is asked about first.
+    pub(super) fn delete_window(&mut self, ctx: &egui::Context) {
+        let Some((chat, title)) = self.deleting.clone() else { return };
+        let (mut delete, mut keep) = (false, false);
+        let shown = egui::Modal::new(egui::Id::new("delete-chat")).show(ctx, |ui| {
+            ui.set_width(340.0);
+            ui.label(egui::RichText::new("Delete this chat?").strong().size(17.0));
+            ui.add(egui::Label::new(egui::RichText::new(&title).color(MUTED)).truncate());
+            ui.label("This cannot be undone. Archive it instead to just put it away.");
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                delete = ui.add(egui::Button::new(egui::RichText::new("Delete").color(DANGER))).clicked();
+                keep = ui.button("Cancel").clicked();
+            });
+        });
+        if delete { self.delete_chat(ctx, chat); }
+        if delete || keep || shown.should_close() { self.deleting = None; }
+    }
+
+    fn delete_chat(&mut self, ctx: &egui::Context, chat: Chat) {
+        let key = chat_key(&chat);
+        let path = self.path(&format!("chats/{key}"));
+        self.start(ctx, "chat_deleted", Method::DELETE, path, None);
+        self.chats.retain(|saved| saved["assistant"].as_str() != Some(chat.0.as_str())
+            || saved["thread"].as_str().and_then(|id| uuid::Uuid::parse_str(id).ok()) != chat.1);
+        if (self.with.clone(), self.thread) == chat {
+            self.chat_error = None;
+            self.new_chat(None);
+        }
+        self.sections.chats.remove(&key);
+        self.sections.vaults.remove(&key);
+        self.sections.archived.retain(|other| *other != key);
+        self.save_sections(ctx);
+        // In case the server refused, the list shows what is really there.
+        self.get(ctx, "chat_list", "chats");
     }
 }
 

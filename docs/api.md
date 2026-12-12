@@ -12,7 +12,9 @@ All endpoints except GET /health require a bearer token. GET /v1/projects lists 
 - GET runs; POST runs: assistant, objective
 - GET runs/{run}
 - POST runs/{run}/execute: explicit approval, background execution
+- DELETE chats/{key}: removes one of your saved chats for good. PUT sections also keeps `archived` (chats put away) and `always` (vaults every chat reads)
 - POST memory/search: query
+- POST memory/learn: agent, and either folder (a project on the server, read only; Claude or Codex AIs) or chat ({with, thread}); optional vault to add to. Returns a turn to poll with GET turns/{turn}, which names the vault when done (administrator)
 - GET tools (owner)
 - POST mcp: server, optional tool, arguments, approved (administrator)
 - POST mcp/status: approved; whether each added server answers: connected, disconnected, error, or unknown for a kind that cannot be checked (administrator)

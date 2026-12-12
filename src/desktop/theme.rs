@@ -280,6 +280,13 @@ pub fn logo(ui: &mut egui::Ui, size: f32) {
 }
 
 /// A round send button with a painted arrow, for the same reason as the logo.
+/// Starts a new line when a menu button with this label would not fit on this one.
+pub fn wrap_before(ui: &mut egui::Ui, label: &str) {
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let width = ui.painter().layout_no_wrap(label.to_owned(), font, TEXT).size().x + 2.0 * ui.spacing().button_padding.x;
+    if width > ui.available_size_before_wrap().x { ui.end_row(); }
+}
+
 pub fn send_button(ui: &mut egui::Ui, enabled: bool) -> egui::Response {
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let (rect, response) = ui.allocate_exact_size(vec2(34.0, 34.0), sense);

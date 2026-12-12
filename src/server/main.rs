@@ -224,6 +224,25 @@ async fn chat_history(State(a):State<App>,h:HeaderMap,Path((id,key)):Path<(Strin
     Ok(Json(json!({"assistant":assistant,"thread":thread,"turns":turns})))
 }
 
+/// Removes one of your saved chats for good.
+async fn delete_chat(State(a):State<App>,h:HeaderMap,Path((id,key)):Path<(String,String)>)->Reply {
+    let (user,project)=access(&a,&h,&id,true,false)?;
+    let (assistant,thread)=match key.split_once('.') {
+        Some((assistant,id)) => (assistant,Some(uuid::Uuid::parse_str(id).map_err(|e|
+            err(StatusCode::BAD_REQUEST,Code::Configuration,e))?)),
+        None => (key.as_str(),None),
+    };
+    if !valid_id(assistant) { return Err(err(StatusCode::BAD_REQUEST,Code::Configuration,"Invalid assistant ID")); }
+    match fs::remove_file(history_path(&project.root,&user.name,assistant,thread)) {
+        Ok(())=>{}
+        // Already gone is what was asked for.
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{}
+        Err(e)=>return Err(err(StatusCode::INTERNAL_SERVER_ERROR,Code::Storage,e)),
+    }
+    audit(&project,&user,"delete_chat");
+    Ok(Json(json!({"deleted":true})))
+}
+
 const STARTER_SKILLS: &[(&str, &str, &str)] = &[
     ("feature-planning", "Feature planning", "Turn the request into acceptance criteria. Identify dependencies and unknowns. Propose a small sequence of deliverable steps and a verification plan."),
     ("code-review", "Code review", "Review for correctness, regressions, and missing tests. Prioritize findings by impact and cite the relevant file and line when available. Distinguish observed bugs from hypotheses."),
@@ -678,7 +697,11 @@ struct Section{id:String,name:String,#[serde(default)] members:Vec<String>,#[ser
 #[derive(Serialize,Deserialize,Default)]
 struct Sections{#[serde(default)] sections:Vec<Section>,#[serde(default)] chats:BTreeMap<String,String>,
     /// Chat key to the vaults picked for that chat, in place of its section's.
-    #[serde(default)] vaults:BTreeMap<String,Vec<String>>}
+    #[serde(default)] vaults:BTreeMap<String,Vec<String>>,
+    /// Vaults every chat reads, unless the chat has its own choice.
+    #[serde(default)] always:Vec<String>,
+    /// Chats put away out of the list.
+    #[serde(default)] archived:Vec<String>}
 fn sections_path(p:&Project,user:&str)->PathBuf{p.root.join(".hive/sections").join(format!("{user}.json"))}
 fn read_sections(p:&Project,user:&str)->Sections{
     fs::read(sections_path(p,user)).ok().and_then(|bytes|serde_json::from_slice(&bytes).ok()).unwrap_or_default()
@@ -691,7 +714,7 @@ async fn put_sections(State(a):State<App>,h:HeaderMap,Path(id):Path<String>,Json
     let(u,p)=access(&a,&h,&id,true,false)?;
     if req.sections.len()>100||req.chats.len()>2000||req.vaults.len()>2000
         ||req.sections.iter().any(|s|!valid_id(&s.id)||s.name.trim().is_empty()||s.name.len()>80||s.members.len()>64||s.vaults.len()>32)
-        ||req.vaults.values().any(|v|v.len()>32){
+        ||req.vaults.values().any(|v|v.len()>32)||req.always.len()>32||req.archived.len()>2000{
         return Err(err(StatusCode::BAD_REQUEST,Code::Configuration,"Invalid sections"));
     }
     let path=sections_path(&p,&u.name);
@@ -756,7 +779,7 @@ pub async fn main()->Result<()>{
         .route("/v1/projects/{id}/chats",get(chats))
         .route("/v1/projects/{id}/skills",get(list_skills))
         .route("/v1/projects/{id}/skills/{name}",get(get_skill).put(put_skill))
-        .route("/v1/projects/{id}/chats/{key}",get(chat_history))
+        .route("/v1/projects/{id}/chats/{key}",get(chat_history).delete(delete_chat))
         .route("/v1/projects/{id}/providers/test",post(provider_test))
         .route("/v1/projects/{id}/providers/models",post(provider_models))
         .route("/v1/projects/{id}/runs",get(runs).post(plan))
@@ -769,6 +792,7 @@ pub async fn main()->Result<()>{
         .route("/v1/projects/{id}/accounts",get(accounts))
         .route("/v1/projects/{id}/github/clone",post(github_clone))
         .route("/v1/projects/{id}/memory/search",post(search))
+        .route("/v1/projects/{id}/memory/learn",post(turns::learn))
         .route("/v1/projects/{id}/memory/import",post(import_memory)
             .layer(axum::extract::DefaultBodyLimit::max(hive_mind::vault_import::MAX_REQUEST_BYTES)))
         .route("/v1/projects/{id}/mcp",post(mcp))

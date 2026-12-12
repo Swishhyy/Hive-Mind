@@ -80,12 +80,15 @@ pub fn retrieve_picked(root: &Path, query: &str, budget: usize, picked: Option<&
         let Ok(body) = fs::read_to_string(&path) else { continue };
         let name = path.strip_prefix(root)?.display().to_string();
         let hay = format!("{name} {body}").to_lowercase();
-        let score = terms.iter().filter(|t| hay.contains(t.as_str())).count();
+        // A ticked vault's preferences apply whatever the question is about.
+        let always = picked.is_some() && path.file_name().is_some_and(|file| file == "Preferences.md")
+            && path.starts_with(root.join(IMPORTS));
+        let score = if always { usize::MAX } else { terms.iter().filter(|t| hay.contains(t.as_str())).count() };
         if score > 0 { notes.push((score, name, body)); }
     }
     notes.sort_by(|a,b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
     let mut result = String::new();
-    for (_, name, body) in notes {
+    for (score, name, body) in notes {
         let remaining = budget.saturating_sub(result.chars().count());
         if remaining == 0 { break; }
         let header = format!("\n--- Source: {name} ---\n");
@@ -98,6 +101,7 @@ pub fn retrieve_picked(root: &Path, query: &str, budget: usize, picked: Option<&
             let lower = line.to_lowercase();
             (terms.iter().filter(|term| lower.contains(term.as_str())).count(), std::cmp::Reverse(*index))
         }).map(|(i, _)| i).unwrap_or(0);
+        let best = if score == usize::MAX { 0 } else { best };
         let passage = lines.iter().skip(best).copied().collect::<Vec<_>>().join("\n");
         result.push_str(&header);
         result.push_str(&truncate(&passage, available));

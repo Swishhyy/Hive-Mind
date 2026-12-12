@@ -33,6 +33,8 @@ pub(super) struct View {
     /// Set when a usage limit stopped the reply and the user may allow it once: "other" lets
     /// another AI do it, "anyway" goes past the limit.
     offer: String,
+    /// The vault that lessons were saved to.
+    vault: String,
 }
 
 impl View {
@@ -356,27 +358,156 @@ fn owner(project: &str, user: &Identity) -> String {
     format!("{project}/{}", user.name)
 }
 
+/// Starts tracking a piece of background work and returns its name.
+fn open(app: &App, id: &str, user: &Identity, project: &Project) -> String {
+    let turn_id = uuid::Uuid::new_v4().to_string();
+    let mut turns = app.turns.lock().unwrap_or_else(|e| e.into_inner());
+    while turns.len() >= KEPT {
+        let Some(oldest) = turns.iter().filter(|(_, turn)| turn.view.state != "working")
+            .min_by_key(|(_, turn)| turn.order).map(|(id, _)| id.clone()) else { break };
+        turns.remove(&oldest);
+        // A plan that was never started still has its files.
+        attachments::remove(&project.root, &oldest);
+    }
+    let order = turns.values().map(|turn| turn.order).max().unwrap_or(0) + 1;
+    turns.insert(turn_id.clone(), Turn {
+        owner: owner(id, user), order, task: None, pending: None,
+        view: View { state: "working".into(), ..View::default() },
+    });
+    turn_id
+}
+
+/// A saved conversation to learn from.
+#[derive(Deserialize)]
+struct Talk {
+    with: String,
+    thread: Option<uuid::Uuid>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct Learn {
+    agent: String,
+    /// A project folder on this computer to read, or else a chat.
+    #[serde(default)]
+    folder: Option<String>,
+    #[serde(default)]
+    chat: Option<Talk>,
+    /// The vault to add to; none makes a new one.
+    #[serde(default)]
+    vault: Option<String>,
+}
+
+/// Has an AI read a project or a chat and saves what it learned as notes. It runs like a
+/// reply, so it can be watched and stopped. The AI only reads; the server writes the notes.
+pub(super) async fn learn(State(app): State<App>, h: HeaderMap, Path(id): Path<String>, Json(request): Json<Learn>) -> Reply {
+    let (user, project) = access(&app, &h, &id, true, true)?;
+    if !user.admin {
+        return Err(err(StatusCode::FORBIDDEN, Code::Configuration, "Server administrator required to make notes"));
+    }
+    let guard = project.gate.clone().try_lock_owned()
+        .map_err(|_| err(StatusCode::CONFLICT, Code::Task, "Another reply is still being written in this project"))?;
+    let slot = app.slots.clone().try_acquire_owned()
+        .map_err(|_| err(StatusCode::CONFLICT, Code::Task, "Server capacity reached"))?;
+    let config = config(&project).map_err(task_error)?;
+    let provider = config.agents.get(&request.agent)
+        .ok_or_else(|| err(StatusCode::BAD_REQUEST, Code::Configuration, "That AI is no longer set up"))?.provider.clone();
+    config.autonomy.provider(&provider).map_err(task_error)?;
+    let folder = request.folder.as_deref().map(|path| hive_mind::folder::check(path, false))
+        .transpose().map_err(task_error)?;
+    let transcript = match (&folder, &request.chat) {
+        (Some(_), None) => {
+            let reads = matches!(&provider, Provider::Command { program, args, .. }
+                if matches!(cli::Connector::identify(program, args), Some(cli::Connector::Claude | cli::Connector::Codex)));
+            if !reads {
+                return Err(err(StatusCode::BAD_REQUEST, Code::Configuration, "Pick a Claude or ChatGPT AI to read a project"));
+            }
+            String::new()
+        }
+        (None, Some(talk)) if valid_id(&talk.with) => {
+            let history = read_history(&history_path(&project.root, &user.name, &talk.with, talk.thread)).map_err(task_error)?;
+            let answered: Vec<_> = history.into_iter().filter(|(_, answer)| !answer.is_empty()).collect();
+            if answered.is_empty() {
+                return Err(err(StatusCode::BAD_REQUEST, Code::Task, "That chat has no answered messages yet"));
+            }
+            memory::recent_transcript(&answered, 40_000)
+        }
+        _ => return Err(err(StatusCode::BAD_REQUEST, Code::Task, "Choose a project folder or a chat to learn from")),
+    };
+    let name = folder.as_ref().and_then(|path| path.file_name()).and_then(|name| name.to_str())
+        .unwrap_or("Lessons").to_owned();
+    let turn_id = open(&app, &id, &user, &project);
+    audit(&project, &user, "learn");
+
+    let (turns, root, work_id) = (app.turns.clone(), project.root.clone(), turn_id.clone());
+    let task = tokio::spawn(async move {
+        let _held = (guard, slot);
+        let phase = |text: String| change(&turns, &work_id, |turn| turn.view.phase = text);
+        let sink: activity::Sink = {
+            let (turns, id) = (turns.clone(), work_id.clone());
+            Arc::new(move |who: &str, what: &str| change(&turns, &id, |turn| turn.view.noted(who, what)))
+        };
+        let outcome: Result<(String, String)> = async {
+            if config.limits.short.is_some() || config.limits.weekly.is_some() {
+                phase("Checking your usage limits".into());
+                if let Some(why) = hive_mind::usage::past_limits(&config, &root).await.get(&request.agent) {
+                    anyhow::bail!("{} is past your usage limit: {why}. Pick another AI.", request.agent);
+                }
+            }
+            let known = request.vault.as_deref().map(|vault| hive_mind::lessons::known(&config.vault, vault)).unwrap_or_default();
+            let history = match &folder {
+                Some(path) => hive_mind::git::fixes(path, 12_000).await,
+                None => String::new(),
+            };
+            let source = match &folder {
+                Some(_) => hive_mind::lessons::Source::Project { name: &name, history: &history },
+                None => hive_mind::lessons::Source::Chat { transcript: &transcript },
+            };
+            let prompt = hive_mind::lessons::prompt(&source, &known);
+            phase(match &folder {
+                Some(_) => format!("{} is reading {name}", request.agent),
+                None => format!("{} is going over the chat", request.agent),
+            });
+            let reply = activity::watched(Some(sink), &request.agent, provider::invoke_with(&provider, &prompt, &root,
+                config.timeout_secs, folder.as_deref().map(|path| (path, false)), &[], &[])).await?;
+            let notes = hive_mind::lessons::parse(&reply);
+            if notes.is_empty() {
+                return Ok(("Nothing new worth saving was found.".to_owned(), String::new()));
+            }
+            let from = if folder.is_some() { format!("project {name}") } else { "a chat".to_owned() };
+            let (vault, count) = hive_mind::lessons::save(&config.vault, request.vault.as_deref(), &name, notes, &from)?;
+            Ok((match count {
+                0 => "Nothing new: those notes were already there.".to_owned(),
+                1 => "Saved 1 note.".to_owned(),
+                n => format!("Saved {n} notes."),
+            }, vault))
+        }.await;
+        match outcome {
+            Ok((answer, vault)) => change(&turns, &work_id, |turn| {
+                turn.view.state = "done".into();
+                turn.view.answer = answer;
+                turn.view.vault = vault;
+            }),
+            Err(error) => {
+                errors::record(&root, provider_code(&error), &format!("{error:#}"));
+                change(&turns, &work_id, |turn| {
+                    turn.view.state = "failed".into();
+                    turn.view.error = format!("{error:#}");
+                });
+            }
+        }
+    });
+    if let Some(turn) = app.turns.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&turn_id) {
+        turn.task = Some(task.abort_handle());
+    }
+    Ok(Json(json!({"turn": turn_id})))
+}
+
 pub(super) async fn start(State(app): State<App>, h: HeaderMap, Path(id): Path<String>, Json(request): Json<Request>) -> Reply {
     let (user, project) = access(&app, &h, &id, true, false)?;
     if request.message.trim().is_empty() {
         return Err(err(StatusCode::BAD_REQUEST, Code::Task, "Write a message first"));
     }
-    let turn_id = uuid::Uuid::new_v4().to_string();
-    {
-        let mut turns = app.turns.lock().unwrap_or_else(|e| e.into_inner());
-        while turns.len() >= KEPT {
-            let Some(oldest) = turns.iter().filter(|(_, turn)| turn.view.state != "working")
-                .min_by_key(|(_, turn)| turn.order).map(|(id, _)| id.clone()) else { break };
-            turns.remove(&oldest);
-            // A plan that was never started still has its files.
-            attachments::remove(&project.root, &oldest);
-        }
-        let order = turns.values().map(|turn| turn.order).max().unwrap_or(0) + 1;
-        turns.insert(turn_id.clone(), Turn {
-            owner: owner(&id, &user), order, task: None, pending: None,
-            view: View { state: "working".into(), ..View::default() },
-        });
-    }
+    let turn_id = open(&app, &id, &user, &project);
     if let Err(error) = launch(&app, &user, &project, turn_id.clone(), request, None) {
         app.turns.lock().unwrap_or_else(|e| e.into_inner()).remove(&turn_id);
         return Err(error);

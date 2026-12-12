@@ -233,7 +233,7 @@ async fn tools_run_in_the_users_folder_only_with_the_permission_given() {
     let provider = Provider::Command {
         program, args: vec!["-p".into()], account: None, model: None, effort: Some("high".into()),
     };
-    for (edits, flags) in [(false, "--disallowedTools Edit,Write,NotebookEdit,Bash"), (true, "--permission-mode acceptEdits")] {
+    for (edits, flags) in [(false, "--disallowedTools Edit,Write,NotebookEdit,Bash,PowerShell"), (true, "--permission-mode acceptEdits")] {
         let reply = provider::invoke_in(&provider, "hi", &workspace.0, 60, Some((&game.0, edits))).await.unwrap().replace('"', "");
         let mut lines = reply.lines();
         assert_eq!(lines.next().unwrap(), game.0.display().to_string());
