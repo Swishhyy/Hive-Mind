@@ -6,6 +6,7 @@
 //! The head may be a small local model, so anything it returns that is not a usable plan
 //! is treated as something to recover from, never as a failure to show the user.
 
+pub mod flow;
 pub mod library;
 pub mod policy;
 pub mod scheduler;

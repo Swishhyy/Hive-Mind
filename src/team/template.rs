@@ -60,6 +60,8 @@ pub struct Preferences {
     pub preferred: BTreeMap<String, String>,
     pub orchestrator_reviews: Option<bool>,
     pub follow_ups: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub flow: Option<crate::flow::Flow>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -155,6 +157,9 @@ fn check(template: &Template) -> Result<()> {
         || !team.preferred.iter().all(|(role, ai)| plain(role, 100) && library::valid_id(ai)) {
         bail!("The template's team settings cannot be used");
     }
+    if let Some(flow) = &team.flow {
+        flow.check().map_err(|why| anyhow::anyhow!("The template's flow cannot be used. {why}"))?;
+    }
     Ok(())
 }
 
@@ -236,7 +241,8 @@ pub fn export(config: &Config, roles: Vec<library::Entry>, rules: Vec<library::E
         hivemind_template: VERSION,
         name: String::new(),
         ais,
-        team: Preferences { preferred, orchestrator_reviews: Some(config.team.head_reviews), follow_ups: Some(config.team.follow_ups.min(5)) },
+        team: Preferences { preferred, orchestrator_reviews: Some(config.team.head_reviews), follow_ups: Some(config.team.follow_ups.min(5)),
+            flow: config.team.flow.clone() },
         roles: roles.into_iter().filter(|entry| !entry.built_in).collect(),
         rules: rules.into_iter().filter(|entry| !entry.built_in).collect(),
         skills,
@@ -273,6 +279,7 @@ pub fn apply(config: &mut Value, template: &Template, consented: bool) -> Result
     if fresh {
         if let Some(reviews) = template.team.orchestrator_reviews { config["team"]["head_reviews"] = json!(reviews); }
         if let Some(follow_ups) = template.team.follow_ups { config["team"]["follow_ups"] = json!(follow_ups); }
+        if let Some(flow) = &template.team.flow { config["team"]["flow"] = json!(flow); }
     }
     Ok(())
 }

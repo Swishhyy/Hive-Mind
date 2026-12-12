@@ -178,13 +178,16 @@ pub struct Team {
     pub follow_ups: usize,
     /// Role to the AI used first for it, when several share the role.
     pub preferred: BTreeMap<String, String>,
+    /// The user's own stages of work, drawn as a chart. Without one, the head decides.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub flow: Option<crate::team::flow::Flow>,
     /// Set for one request when an older assistant names its own coordinator.
     #[serde(skip)]
     pub leader: Option<String>,
 }
 impl Default for Team {
     fn default() -> Self {
-        Self { ponytail: true, intensity: String::new(), head: None, advisor: None, head_reviews: true, follow_ups: 2, preferred: BTreeMap::new(), leader: None }
+        Self { ponytail: true, intensity: String::new(), head: None, advisor: None, head_reviews: true, follow_ups: 2, preferred: BTreeMap::new(), flow: None, leader: None }
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]

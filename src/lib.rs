@@ -10,4 +10,4 @@ pub mod team;
 pub use ai::{activity, cli, discovery, mcp, mcp_catalog, provider, usage};
 pub use common::{api, errors, model};
 pub use project::{attachments, checks, folder, git, github, instructions, lessons, memory, vault_import, workspace};
-pub use team::{library, policy, scheduler, template};
+pub use team::{flow, library, policy, scheduler, template};

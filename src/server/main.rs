@@ -185,6 +185,7 @@ async fn put_config(State(a):State<App>,h:HeaderMap,Path(id):Path<String>,Json(r
     let c:Config=serde_json::from_value(raw.clone()).map_err(|e|err(StatusCode::BAD_REQUEST,Code::Configuration,e))?;
     if !c.limits_positive(){return Err(err(StatusCode::BAD_REQUEST,Code::Configuration,"Limits must be positive"));}
     if c.checks.iter().any(|check|check.program.trim().is_empty()){return Err(err(StatusCode::BAD_REQUEST,Code::Configuration,"A check needs a command"));}
+    if let Some(flow)=&c.team.flow{flow.check().map_err(|e|err(StatusCode::BAD_REQUEST,Code::Configuration,e))?;}
     check_vault(&p.root,&c.vault).map_err(|e|err(StatusCode::BAD_REQUEST,Code::Configuration,e))?;
     for (name,server) in &c.mcp_servers{
         if !valid_id(name){return Err(err(StatusCode::BAD_REQUEST,Code::Configuration,"Server names use letters, digits, - and _"));}
