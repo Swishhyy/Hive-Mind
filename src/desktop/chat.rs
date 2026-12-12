@@ -1117,6 +1117,16 @@ mod tests {
     }
 
     #[test]
+    fn import_envelope_opens_preview_without_a_model_call() {
+        let mut screen = Screen::new();
+        screen.app.input = r#"/hive-import {"skills":[{"name":"handbook","body":"Hello"}]}"#.into();
+        screen.app.send_message(&screen.ctx);
+        assert!(screen.app.page == Page::Advanced);
+        assert!(screen.app.turn.is_none() && screen.app.history.is_empty());
+        assert!(screen.app.input.is_empty());
+    }
+
+    #[test]
     fn enter_sends_shift_enter_adds_a_line_and_failures_are_recoverable() {
         let mut screen = Screen::new();
         screen.typed("hello");

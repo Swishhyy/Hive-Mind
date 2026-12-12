@@ -47,6 +47,7 @@ enum Page {
     Team,
     Roles,
     Skills,
+    Plugins,
     Connectors,
     Git,
     Tools,
@@ -66,6 +67,7 @@ impl Page {
             Page::Team => "Team",
             Page::Roles => "Roles & rules",
             Page::Skills => "Skills",
+            Page::Plugins => "Plugins",
             Page::Connectors => "AI Connectors",
             Page::Git => "Folder & Git",
             Page::Tools => "Tools & MCP",
@@ -85,6 +87,7 @@ impl Page {
             Page::Team => icons::USERS_THREE,
             Page::Roles => icons::IDENTIFICATION_BADGE,
             Page::Skills => icons::LIGHTNING,
+            Page::Plugins => icons::PACKAGE,
             Page::Connectors => icons::PLUGS,
             Page::Git => icons::GIT_BRANCH,
             Page::Tools => icons::PUZZLE_PIECE,
@@ -548,6 +551,11 @@ impl App {
                 self.get(ctx, "roles", "library/roles");
                 self.get(ctx, "rules", "library/rules");
             }
+            Page::Plugins => {
+                self.importer.open = true;
+                self.get(ctx, "config", "config");
+                self.get(ctx, "skills", "skills");
+            }
             Page::Skills => self.get(ctx, "skills", "skills"),
             Page::Instructions => self.get(ctx, "instructions", "instructions"),
             _ => {}
@@ -938,6 +946,7 @@ impl App {
                         Page::Team => self.team_page(ui, ctx),
                         Page::Roles => self.roles_page(ui, ctx),
                         Page::Skills => self.skills_page(ui, ctx),
+                        Page::Plugins => self.plugins_page(ui, ctx),
                         Page::Connectors => self.connectors_page(ui, ctx),
                         Page::Git => self.git_page(ui, ctx),
                         Page::Tools => self.tools_page(ui, ctx),

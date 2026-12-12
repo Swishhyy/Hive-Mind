@@ -28,6 +28,7 @@ Download and run `Hive-Mind-Setup.exe` from [GitHub Releases](https://github.com
 
 ## Documentation
 
+- [Import plugins and move project context](docs/imports.md)
 - [Team execution and live activity](docs/team-execution.md)
 - [Code layout](docs/code-layout.md)
 

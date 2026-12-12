@@ -45,8 +45,16 @@ Run `cargo test --all-targets`. With a disposable workspace, delegate a design, 
 
 ## Ponytail
 
-Open **Advanced → Code optimization** and click **PonyTail V5** to view the upstream project. The switch defaults to **On** for new and existing workspaces. Turn it off to omit the prompt from subsequent requests. The corresponding setting is `team.ponytail`.
+Open **Advanced → Model optimization** and click **PonyTail V5** to view the upstream project. The switch defaults to **On** for new and existing workspaces. Turn it off to omit the prompt from subsequent requests. The corresponding setting is `team.ponytail`.
 
 Hive-Mind includes the guidance for agents with the coder, planner or reviewer role in chat and scheduled work. Coordinating and advising do not add the prompt. It encourages reuse and small complete changes without dropping requested work or tests.
 
 Hive-Mind bundles an adaptation of the [compact Ponytail prompt](https://github.com/dietrichgebert/ponytail/blob/4b36f09c2754e7663f93afe1ee8b79b684e59356/AGENTS.md) by DietrichGebert under its [MIT license](../third-party/ponytail/LICENSE). The adaptation keeps structured team replies intact. No plugin install, background hooks, usage tracking or additional model calls are required. This integration uses the default coding approach only.
+
+## Chat toolbar
+
+The toolbar follows the workspace setting until you choose Off, Lite, Full or Ultra for that chat session. Reset restores the workspace default. Lite gives short reuse guidance. Full applies the bundled prompt. Ultra also asks the model to question unnecessary complexity. Only coding roles receive these instructions.
+
+Review and Audit insert editable requests into the composer. Neither sends the message automatically. Compact reduces the conversation history budget to one quarter of normal for subsequent turns, leaving saved history unchanged. Board shows the eight most recent measured replies. Copy puts the usage summary on the clipboard.
+
+The desktop tracks completed replies during the current session. Agent time adds up the time spent in model calls, including parallel calls. Hover over the figures for coverage. A dash means no figure was reported. Prices are provider-reported estimates where available, not subscription charges. Token totals can be partial and exclude separately reported cache counts.

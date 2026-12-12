@@ -1,5 +1,6 @@
 //! Local preview. Only the item explicitly approved is sent to the project server.
 use super::{App, Page, theme::*};
+mod archive;
 use anyhow::{bail, Context, Result};
 use eframe::egui;
 use reqwest::Method;
@@ -14,6 +15,8 @@ Include other reusable skills as name/body pairs only if I own or may share them
 pub(super) struct Import {
     pub(super) open: bool,
     draft: String,
+    repo: String,
+    pending: Option<std::sync::mpsc::Receiver<Result<Vec<Value>>>>,
     items: Vec<String>,
     notice: String,
 }
@@ -69,6 +72,7 @@ fn portable(value: &Value) -> Result<Vec<Value>> {
 
 fn scan(path: &Path) -> Result<Vec<Value>> {
     if path.is_file() {
+        if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip")) { return archive::local(path); }
         let raw = read(path)?;
         return match path.extension().and_then(|s| s.to_str()) {
             Some("toml") => portable(&from_toml(&raw)?),
@@ -80,7 +84,7 @@ fn scan(path: &Path) -> Result<Vec<Value>> {
         };
     }
     let mut found = Vec::new();
-    for name in ["SKILL.md", ".mcp.json", "mcp.json", "mcp_config.json", "settings.json", "config.toml"] {
+    for name in ["SKILL.md", ".mcp.json", "mcp.json", "mcp_config.json", "settings.json", "config.toml", "config.json"] {
         let file = path.join(name);
         if file.is_file() {
             if let Ok(items) = scan(&file) { found.extend(items); }
@@ -115,6 +119,7 @@ impl Import {
     }
 
     fn paste(&mut self) {
+        self.pending = None;
         let text = self.draft.trim().trim_start_matches("```json").trim_start_matches("```")
             .trim().trim_start_matches("/hive-import").trim().trim_end_matches("```").trim();
         let result = serde_json::from_str(text).context("Paste the JSON handoff from your AI").and_then(|v| portable(&v));
@@ -127,6 +132,7 @@ impl App {
     pub(super) fn review_import(&mut self, ctx: &egui::Context) -> bool {
         let text = self.input.trim_start().trim_start_matches("```json").trim_start_matches("```").trim_start();
         if !text.starts_with("/hive-import") { return false; }
+        self.importer.pending = None;
         self.importer.open = true;
         self.importer.draft = std::mem::take(&mut self.input);
         self.importer.paste();
@@ -134,21 +140,75 @@ impl App {
         true
     }
 
+    pub(super) fn plugins_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.heading("Plugins");
+        ui.label("Install portable components in this workspace. Provider apps and their settings stay unchanged.");
+        card(ui, |ui| self.import_panel(ui, ctx));
+        card(ui, |ui| {
+            ui.strong("Workspace components");
+            let skills: Vec<_> = self.skills.iter().filter(|s| s["built_in"] != true)
+                .filter_map(|s| s["id"].as_str()).collect();
+            ui.label(if skills.is_empty() { "No custom skills yet".into() } else { skills.join(" · ") });
+            if ui.button("Manage skills").clicked() { self.open_page(ctx, Page::Skills); }
+            if let Some(servers) = self.config.as_ref().and_then(|v| v["mcp_servers"].as_object()) {
+                for name in servers.keys() { ui.label(format!("MCP · {name}")); }
+            }
+            if ui.button("Manage MCP connections").clicked() { self.open_page(ctx, Page::Tools); }
+        });
+    }
+
     pub(super) fn import_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let ready = !self.replying() && self.pending.is_none() && !self.project.is_empty();
         let form = &mut self.importer;
         let mut selected = None;
+        if let Some(rx) = &form.pending {
+            match rx.try_recv() {
+                Ok(result) => { form.pending = None; form.preview(result); }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    form.pending = None;
+                    form.notice = "Download stopped".into();
+                }
+                Err(_) => ctx.request_repaint_after(std::time::Duration::from_millis(250)),
+            }
+        }
         let mut header = egui::CollapsingHeader::new("Import from AI platforms");
         if std::mem::take(&mut form.open) { header = header.open(Some(true)); }
         header.show(ui, |ui| {
             ui.label("Claude Code, Codex, Gemini / Antigravity and Grok Build");
+            if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
+                ui.horizontal_wrapped(|ui| {
+                    for (name, dir) in [("Claude", ".claude"), ("Codex", ".codex"), ("Gemini", ".gemini"), ("Grok", ".grok")] {
+                        let path = Path::new(&home).join(dir);
+                        if path.is_dir() && ui.small_button(format!("Scan {name}")).on_hover_text(path.display().to_string()).clicked() {
+                            form.pending = None;
+                            form.preview(scan(&path));
+                        }
+                    }
+                });
+            }
             ui.label("Choose a plugin folder, a skills folder, Markdown, JSON or Codex config.toml. Scripts, hooks, headers and environment settings are excluded.");
+            ui.horizontal(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut form.repo).hint_text("https://github.com/owner/plugin"));
+                if ui.add_enabled(form.pending.is_none(), egui::Button::new("Preview GitHub")).clicked() {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    form.pending = Some(rx);
+                    form.items.clear();
+                    form.notice = "Reading public repository…".into();
+                    let url = form.repo.clone();
+                    Self::runtime().spawn(async move {
+                        let result = archive::download(url).await.and_then(archive::unpack);
+                        let _ = tx.send(result);
+                    });
+                }
+            });
             ui.horizontal_wrapped(|ui| {
                 if ui.button("Choose folder").clicked() {
+                    form.pending = None;
                     if let Some(path) = rfd::FileDialog::new().pick_folder() { form.preview(scan(&path)); }
                 }
-                if ui.button("Choose file").clicked() {
-                    if let Some(path) = rfd::FileDialog::new().add_filter("Skills and MCP", &["md","json","toml"]).pick_file() { form.preview(scan(&path)); }
+                if ui.button("Choose file or ZIP").clicked() {
+                    form.pending = None;
+                    if let Some(path) = rfd::FileDialog::new().add_filter("Skills and MCP", &["md","json","toml","zip"]).pick_file() { form.preview(scan(&path)); }
                 }
                 if ui.button("Copy handoff prompt").clicked() {
                     ctx.copy_text(PROMPT.to_owned());
