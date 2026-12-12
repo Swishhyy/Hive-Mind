@@ -286,7 +286,10 @@ async fn a_stuck_head_consults_the_advisor() {
 async fn sending_work_back_is_bounded() {
     let redo = r#"{"redo":[{"to":"researcher","task":"again"}]}"#;
     let setup = Setup::new(&[PLAN, redo, redo, redo, redo], false, true).await;
-    let answer = setup.ask("keep going").await.unwrap();
+    // A final request for more work cannot certify the run for automatic commit.
+    let result = setup.ask("keep going").await.unwrap_err();
+    assert!(result.is::<team::Incomplete>());
+    let answer = result.to_string();
     assert!(answer.contains("report from researcher"), "{answer}");
     let prompts = setup.script.lock().unwrap().prompts.clone();
     assert!(prompts[3].contains("Your earlier report:\nreport from researcher"), "{}", prompts[3]);
@@ -466,4 +469,33 @@ async fn an_orchestrator_that_runs_out_is_said_to_be_unavailable() {
     setup.fail("manager");
     let error = format!("{:#}", setup.ask("hi").await.unwrap_err());
     assert!(error.contains("The orchestrator is unavailable, most likely due to usage"), "{error}");
+}
+
+#[tokio::test]
+async fn coding_guidance_is_optional_and_never_sent_to_the_head() {
+    let mut setup = Setup::new(&[PLAN, PLAN], false, false).await;
+    setup.config.agents.get_mut("researcher").unwrap().role = "coder".into();
+    setup.ask("fix it").await.unwrap();
+    setup.config.team.ponytail = false;
+    setup.ask("fix it").await.unwrap();
+    let prompts = setup.script.lock().unwrap().prompts.clone();
+    assert_eq!(prompts.len(), 4);
+    assert!(!prompts[0].contains("DietrichGebert"));
+    assert!(prompts[1].contains("DietrichGebert"));
+    assert!(!prompts[3].contains("DietrichGebert"));
+}
+
+#[tokio::test]
+async fn failed_implementation_stops_review_and_preserves_design() {
+    let plan = r#"{"tasks":[{"to":"reviewer","task":"verify"},{"to":"researcher","task":"build"},{"to":"designer","task":"design"}]}"#;
+    let mut setup = Setup::new(&[plan], false, true).await;
+    setup.double("designer", "researcher", "coder");
+    setup.config.agents.get_mut("designer").unwrap().role = "planner".into();
+    setup.config.agents.get_mut("reviewer").unwrap().role = "reviewer".into();
+    setup.fail("researcher");
+    let result = setup.ask("create it").await.unwrap_err();
+    assert!(result.is::<team::Incomplete>());
+    assert!(result.to_string().contains("report from designer"));
+    assert_eq!(setup.calls(), ["manager", "designer", "researcher"]);
+    assert!(setup.script.lock().unwrap().prompts[2].contains("report from designer"));
 }

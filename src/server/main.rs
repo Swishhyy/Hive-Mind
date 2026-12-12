@@ -225,7 +225,6 @@ async fn chat_history(State(a):State<App>,h:HeaderMap,Path((id,key)):Path<(Strin
 }
 
 const STARTER_SKILLS: &[(&str, &str, &str)] = &[
-    ("ponytail", "Ponytail · smallest complete change", library::PONYTAIL),
     ("feature-planning", "Feature planning", "Turn the request into acceptance criteria. Identify dependencies and unknowns. Propose a small sequence of deliverable steps and a verification plan."),
     ("code-review", "Code review", "Review for correctness, regressions, and missing tests. Prioritize findings by impact and cite the relevant file and line when available. Distinguish observed bugs from hypotheses."),
     ("debugging", "Debugging", "Summarize the symptoms and expected behavior. Trace the relevant code path, isolate the likely cause, and propose a minimal fix with a reproducible verification step. State what you verified."),

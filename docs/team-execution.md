@@ -10,7 +10,7 @@ Each timer counts wall time since that specialist started its attempt. Waiting f
 
 1. Choose an orchestrator to answer routine questions and assign work. The advisor is optional.
 2. For major changes, use a dedicated `planner` for architecture. Developers receive a bounded summary of earlier reports.
-3. Assign implementation to one or more developers. Shared-folder CLI assignments in chat still run one at a time.
+3. Assign implementation to one or more developers. Shared-folder CLI assignments run one at a time unless isolated.
 4. Add a dedicated `reviewer` for a final check. Ask it to identify what it could verify directly.
 
 Only assigned roles run. In each batch, dedicated planners go first, general workers follow and dedicated reviewers go last. An agent with multiple specialist roles stays in the general group. Planning and review request read-only folder access and omit extra editor tools. The orchestrator's optional report review is separate. Its follow-ups share the original task count budget.
@@ -20,6 +20,14 @@ Only assigned roles run. In each batch, dedicated planners go first, general wor
 A specialist can return `BLOCKED: reason` at the start of its report. A blocked or failed assignment stops later stages after the current batch settles. A failed head review also prevents automatic commits. The desktop stores the partial report in chat. Inspect the changes before retrying. Local edits are preserved. A successful report alone does not prove the project compiles.
 
 The turn API adds `coordinator`, `elapsed` (seconds indexed like `steps`) and `routes`. Handle `partial` as a terminal state with an answer. The last 24 handoffs are retained per turn.
+
+## Parallel development
+
+Enable **Advanced → Parallel development** to use separate Git checkouts for eligible chat assignments. Use a clean repository root with at least one commit, at least two independent file-capable CLI assignments, no attached editor tools and a parallel limit of two or higher. Other batches use the normal queue. Git worktrees also affect scheduled runs.
+
+Workers start from the same revision. Hive-Mind checks for overlapping paths, changed branch history and changes in the original folder, then checks and applies one combined patch. This leaves the original index alone. Automatic commits, if enabled, happen later. Keep automatic commits disabled if you need to run a build yourself first. Git patch checks do not run project tests.
+
+Inspect retained checkouts with `git worktree list`. They take disk space and may contain uncommitted files. Keep `.hive/` out of version control. Review changes before removing checkouts. Git worktrees are not a sandbox.
 
 ## Scheduled runs
 
@@ -31,6 +39,8 @@ Run `cargo test --all-targets`. With a disposable workspace, delegate a design, 
 
 ## Ponytail
 
-For one chat request, try `/ponytail Simplify the settings loader and test missing keys`. The selected skill travels with the request. For repeated use, attach the **Ponytail** rule to a developer or its role instead. Remove the rule to disable it. Choose one method to avoid repeating the prompt. Existing project overrides take precedence.
+Open **Advanced → Code optimization** and click **PonyTail V5** to view the upstream project. The switch defaults to **On** for new and existing workspaces. Turn it off to omit the prompt from subsequent requests. The corresponding setting is `team.ponytail`.
+
+Hive-Mind includes the guidance for agents with the coder, planner or reviewer role in chat and scheduled work. Coordinating and advising do not add the prompt. It encourages reuse and small complete changes without dropping requested work or tests.
 
 Hive-Mind bundles an adaptation of the [compact Ponytail prompt](https://github.com/dietrichgebert/ponytail/blob/4b36f09c2754e7663f93afe1ee8b79b684e59356/AGENTS.md) by DietrichGebert under its [MIT license](../third-party/ponytail/LICENSE). The adaptation keeps structured team replies intact. No plugin install, background hooks, usage tracking or additional model calls are required. This integration uses the default coding approach only.

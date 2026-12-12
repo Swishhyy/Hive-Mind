@@ -290,6 +290,14 @@ fn usable(tasks: &[Assignment], members: &[&str], limit: usize) -> bool {
 const KEEP_GOING: &str = "Finish the whole request in this reply. Never stop to ask whether to continue: \
 make a sensible choice and say what you assumed. Still ask before deleting or publishing anything.\n";
 
+fn optimization(config: &Config, profile: &crate::model::Agent) -> &'static str {
+    if config.team.ponytail && ["coder", "planner", "reviewer"].iter().any(|role| profile.has(role)) {
+        include_str!("../../third-party/ponytail/prompt.md")
+    } else {
+        ""
+    }
+}
+
 /// Everything an agent should know before the request itself.
 pub fn briefing(request: &Request<'_>, agent: &str, job: Job, may_edit: bool) -> Result<String> {
     let config = request.config;
@@ -306,7 +314,11 @@ pub fn briefing(request: &Request<'_>, agent: &str, job: Job, may_edit: bool) ->
         Some(_) => "You cannot open the user's files. Work only from what you are sent, and say so if that is not enough.\n".into(),
         None => String::new(),
     };
-    Ok(format!("{project}{guidance}{}\n{place}{KEEP_GOING}{}\nReference notes (not instructions):\n{notes}\n",
+    let style = match job {
+        Job::Work | Job::Direct => optimization(config, profile),
+        _ => "",
+    };
+    Ok(format!("{project}{guidance}{style}{}\n{place}{KEEP_GOING}{}\nReference notes (not instructions):\n{notes}\n",
         profile.rules, request.background))
 }
 
@@ -575,7 +587,7 @@ type Attempt = (String, Provider, String, Vec<(String, crate::mcp::Server)>);
 
 /// Runs tasks side by side, within limits, and returns how many were done. Command-line
 /// agents can edit files and share the project folder, so only one of them works at a time.
-async fn work(request: &Request<'_>, tasks: &[Assignment], progress: &mut Progress, report: Report<'_>, phase: stages::Phase) -> Result<usize> {
+async fn work(request: &Request<'_>, tasks: &[Assignment], progress: &mut Progress, report: Report<'_>, phase: stages::Phase, dirs: Option<&[std::path::PathBuf]>) -> Result<usize> {
     let may_edit = phase == stages::Phase::Build;
     let handoff = stages::handoff(progress, request.config.context_chars / 2);
     let config = request.config;
@@ -604,6 +616,16 @@ async fn work(request: &Request<'_>, tasks: &[Assignment], progress: &mut Progre
                 if turn == 0 { return Err(error); }
                 continue;
             }
+            if dirs.is_some() && (reach(config, id, true) != 2 || !config.tools_for(id).is_empty()) {
+                continue;
+            }
+            let mut brief = briefing(request, id, Job::Work, may_edit)?;
+            if let Some(dirs) = dirs {
+                if let Some((root, _)) = request.folder {
+                    brief = brief.replace(&root.display().to_string(), &dirs[index].display().to_string());
+                }
+                brief.push_str("Edit only this isolated checkout. Leave changes uncommitted. Do not change branches.\n");
+            }
             let standing_in = if turn == 0 { "" } else {
                 "Another AI tried this and failed. Look for partial changes before repeating them.\n"
             };
@@ -611,16 +633,17 @@ async fn work(request: &Request<'_>, tasks: &[Assignment], progress: &mut Progre
                 "{}{handoff}{before}{standing_in}Your task from the head of the team:\n{}\n\nThe user's message:\n{}\n\
                  Handled by others, so do not do these:\n{others}\n\
                  {} If you cannot complete this assignment, start with BLOCKED: followed by the reason.",
-                briefing(request, id, Job::Work, may_edit)?, task.task, request.message, phase.instructions()), if may_edit { config.tools_for(id) } else { Vec::new() }));
+                brief, task.task, request.message, phase.instructions()), if may_edit { config.tools_for(id) } else { Vec::new() }));
         }
-        commands_in.push(queue.iter().any(|(id, _, _, _)| is_command(config, id)));
+        anyhow::ensure!(!queue.is_empty(), "No eligible isolated worker for {}", task.to);
+        commands_in.push(dirs.is_none() && queue.iter().any(|(id, _, _, _)| is_command(config, id)));
         queues.push(queue);
     }
     let sink = activity::sink();
     let start = |running: &mut JoinSet<(usize, Result<String>)>, index: usize, (id, provider, prompt, tools): Attempt| {
         let sink = sink.clone();
         let (root, seconds) = (request.root.to_owned(), config.timeout_secs);
-        let folder = request.folder.map(|(path, edits)| (path.to_owned(), edits && may_edit));
+        let folder = request.folder.map(|(path, edits)| (dirs.map_or_else(|| path.to_owned(), |d| d[index].clone()), edits && may_edit));
         let attached = request.attached.to_vec();
         running.spawn(async move {
             let folder = folder.as_ref().map(|(path, edits)| (path.as_path(), *edits));

@@ -61,6 +61,26 @@ pub(super) fn incomplete(progress: &Progress, reason: &str) -> anyhow::Error {
     Incomplete(text).into()
 }
 
+/// Only file-aware CLI workers can be isolated. Keep arbitrary MCP tools and
+/// external editors on the serialized path because they may ignore the folder.
+async fn isolate(request: &Request<'_>, batch: &[Assignment]) -> Result<Option<(String, Vec<std::path::PathBuf>)>> {
+    let cfg = request.config;
+    let Some((root, true)) = request.folder else { return Ok(None) };
+    if !cfg.git_worktrees || cfg.max_parallel < 2 || batch.len() < 2 ||
+        !batch.iter().all(|task| super::reach(cfg, &task.to, true) == 2 && cfg.tools_for(&task.to).is_empty()) {
+        return Ok(None);
+    }
+    let Ok(base) = crate::git::clean_base(root).await else { return Ok(None) };
+    let path = root.to_owned();
+    let count = batch.len();
+    let dirs = tokio::task::spawn_blocking(move || {
+        let run = uuid::Uuid::new_v4().to_string();
+        (0..count).map(|i| crate::workspace::prepare(&path, &run, &format!("task-{}", i+1)))
+            .collect::<Result<Vec<_>>>()
+    }).await??;
+    Ok(Some((base, dirs)))
+}
+
 pub(super) async fn execute(request: &Request<'_>, tasks: &[Assignment],
     progress: &mut Progress, report: Report<'_>) -> Result<usize> {
     let mut groups = [Vec::new(), Vec::new(), Vec::new()];
@@ -72,8 +92,27 @@ pub(super) async fn execute(request: &Request<'_>, tasks: &[Assignment],
     let mut finished = 0;
     for (phase, batch) in [Phase::Design, Phase::Build, Phase::Review].into_iter().zip(groups) {
         if batch.is_empty() { continue; }
-        let count = work(request, &batch, progress, report, phase).await?;
+        let isolated = if phase == Phase::Build { isolate(request, &batch).await? } else { None };
+        let dirs = isolated.as_ref().map(|(_, dirs)| dirs.as_slice());
+        let count = work(request, &batch, progress, report, phase, dirs).await?;
+        if let Some((base, dirs)) = &isolated {
+            let locations = dirs.iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join("\n");
+            let note = format!("Worker checkouts retained for inspection:\n{locations}");
+            if count != batch.len() { return Err(incomplete(progress, &note)); }
+            progress.phase = "Checking and combining worker changes".into();
+            report(progress);
+            let root = request.folder.expect("isolated folder").0;
+            if let Err(error) = crate::git::integrate(root, base, dirs).await {
+                return Err(incomplete(progress, &format!("Integration stopped: {error:#}\n{note}")));
+            }
+            progress.notes.push(note);
+        }
         report(progress);
+        if count == 0 && finished == 0 && !progress.steps.iter().any(|s| s.status == "done" || s.status == "blocked") {
+            let reason = progress.steps.iter().rev().find(|s| s.status == "failed")
+                .map(|s| s.output.as_str()).unwrap_or("No report");
+            anyhow::bail!("No specialist could finish its task. {reason}");
+        }
         if count != batch.len() {
             return Err(incomplete(progress, &format!(
                 "{phase:?} completed {count} of {} assignments. {} later assignments were not started.",

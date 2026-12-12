@@ -85,7 +85,8 @@ pub async fn execute(config:&Config,run:&mut Run,path:&Path,cwd:&Path)->Result<(
             let budget = config.context_chars / 3;
             let project = crate::instructions::prompt(cwd, agent, budget)?;
             let guidance = super::library::guidance(cwd, &roles, &profile.rule_files, budget)?;
-            agent_rules.insert(agent.clone(), format!("{project}\n{guidance}\n"));
+            let style = super::optimization(config, profile);
+            agent_rules.insert(agent.clone(), format!("{project}\n{guidance}\n{style}"));
         }
     }
     for t in &mut run.tasks { if t.status==Status::Running { t.status=Status::Pending; } }
