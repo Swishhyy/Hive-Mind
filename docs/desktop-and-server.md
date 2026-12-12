@@ -8,17 +8,13 @@ One Rust core powers three binaries:
 
 Rust is required to build from source. Linux desktop builds may need system windowing and graphics development packages. Desktop startup failures use HM-1001. Runtime failures are recorded in .hive/errors.log. On Linux a popup requires zenity/kdialog or the desktop app's own dialog; headless machines log to stderr.
 
-Error categories: HM-1001 startup/build, HM-1002 configuration, HM-1003 storage, HM-2001 provider, HM-2002 task, HM-2003 provider executable unavailable, HM-2004 provider sign-in required, HM-3001 tool, HM-9001 panic.
+Error categories: HM-1001 startup/build, HM-1002 configuration, HM-1003 storage, HM-2001 provider, HM-2002 task, HM-2003 provider executable unavailable, HM-2004 provider sign-in required, HM-3001 tool.
 
 ## API
 
 Set HIVE_API_TOKEN to a strong random secret (at least 24 characters); HIVE_BIND defaults to 127.0.0.1:8787. The API is plain HTTP; use a TLS reverse proxy or private network for remote access. Never expose it unauthenticated. Do not run desktop, CLI and server against the same active workspace concurrently.
 
-- GET /health (public health check)
-- GET /v1/assistants
-- POST /v1/runs with {"assistant":"team","objective":"..."} (creates a plan)
-- GET /v1/runs/{id}
-- POST /v1/runs/{id}/execute (explicitly approves and starts background execution)
+The routes are listed in [api.md](api.md).
 
 Except health, supply Authorization: Bearer <token>. One active operation at a time per server prevents workspace collisions. Restarted tasks must be resumed explicitly.
 
@@ -27,11 +23,9 @@ Run: docker run --rm -p 127.0.0.1:8787:8787 -e HIVE_API_TOKEN -v hive-data:/data
 
 Configure inference endpoints in /data/hive.json. Container localhost is not the host; use an appropriate reachable Ollama endpoint or network service. Do not bake API credentials into images. The container intentionally ships no external agent binaries.
 
-The desktop currently supports chat, plans, execution and resume, assistant inspection, memory searches, tool discovery and approved MCP calls, and a JSON configuration editor. It is not yet a full production UI with live per-agent messaging, account setup, remote-server desktop client or automatic conflict resolution.
-
 ## Startup modes
 
-- Open Hive-Mind with no flags to select local, remote client, or server mode.
+- Open Hive-Mind with no flags to run the local app.
 - Use `--client` to open the remote client directly.
 - Use `--server` to run the API directly with a configured `HIVE_API_TOKEN` and optional `HIVE_BIND`.
 
