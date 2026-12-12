@@ -224,7 +224,8 @@ fn unfence(text: &str) -> &str {
 fn envelope(text: &str) -> Option<&str> {
     unfence(text).strip_prefix("/hive-import").or_else(|| text.match_indices("/hive-import")
         .map(|(at, marker)| &text[at + marker.len()..])
-        .find(|rest| unfence(rest).starts_with('{')))
+        // The marker may be written as code, bold or a label.
+        .find(|rest| unfence(rest.trim_start_matches(['`', '*', ':'])).starts_with('{')))
 }
 
 /// Skill names are folders, which Windows treats as the same in any case.
@@ -333,7 +334,8 @@ impl App {
                 ui.horizontal_wrapped(|ui| {
                     for (name, places) in PROFILES {
                         let paths: Vec<_> = places.iter().map(|place| home.join(place)).filter(|path| path.exists()).collect();
-                        if paths.is_empty() { continue; }
+                        // .agents is shared, so it alone does not show that this tool is installed.
+                        if !places.iter().any(|place| *place != ".agents" && home.join(place).exists()) { continue; }
                         let hover = paths.iter().map(|path| path.display().to_string()).collect::<Vec<_>>().join("\n");
                         if ui.small_button(format!("Scan {name}")).on_hover_text(hover).clicked() {
                             form.pending = None;
@@ -439,7 +441,9 @@ mod tests {
         let body = r#"{"skills":[{"name":"a","body":"Use /hive-import later"}]}"#;
         for text in [format!("/hive-import {body}"), format!("```json\n/hive-import\n{body}\n```"),
             format!("Here is your handoff:\n\n```text\n/hive-import {body}\n```\nAnything else?"),
-            format!("Sure.\n/hive-import\n```json\n{body}\n```"), "/hive-import oops".into()] {
+            format!("Sure.\n/hive-import\n```json\n{body}\n```"), "/hive-import oops".into(),
+            format!("Reply: `/hive-import`\n```json\n{body}\n```"), format!("**/hive-import**\n{body}"),
+            format!("Paste this /hive-import:\n{body}")] {
             assert!(envelope(&text).is_some(), "{text}");
         }
         for text in ["What does /hive-import do?", PROMPT, "hello"] {
