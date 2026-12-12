@@ -80,7 +80,12 @@ pub async fn execute(config:&Config,run:&mut Run,path:&Path,cwd:&Path)->Result<(
         let agent = &task.spec.agent;
         config.autonomy.provider(&config.agents[agent].provider)?;
         if !agent_rules.contains_key(agent) {
-            agent_rules.insert(agent.clone(), crate::instructions::prompt(cwd, agent, config.context_chars / 3)?);
+            let profile = &config.agents[agent];
+            let roles: Vec<_> = profile.roles().collect();
+            let budget = config.context_chars / 3;
+            let project = crate::instructions::prompt(cwd, agent, budget)?;
+            let guidance = super::library::guidance(cwd, &roles, &profile.rule_files, budget)?;
+            agent_rules.insert(agent.clone(), format!("{project}\n{guidance}\n"));
         }
     }
     for t in &mut run.tasks { if t.status==Status::Running { t.status=Status::Pending; } }

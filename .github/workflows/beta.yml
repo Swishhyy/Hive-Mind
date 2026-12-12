@@ -2,7 +2,7 @@ name: Beta build
 on:
   workflow_dispatch:
   push:
-    branches: [main]
+    branches: [main, team-activity-and-staged-execution]
     paths: ["src/**", "tests/**", "templates/**", "Cargo.toml", "hive-mind.md", "packaging/**", ".github/workflows/beta.yml"]
 permissions:
   contents: read

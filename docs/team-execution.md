@@ -28,3 +28,9 @@ Scheduled runs use explicit dependencies and can use isolated worktrees. Depende
 ## Check a build
 
 Run `cargo test --all-targets`. With a disposable workspace, delegate a design, a code change and a review. Confirm the developer receives the design and the reviewer sees the developer's report. Repeat with a worker returning `BLOCKED: missing input`. Check that the review never starts, the partial report survives reopening the chat, and Git HEAD is unchanged. Try a narrow window and a takeover to check the timers.
+
+## Ponytail
+
+For one chat request, try `/ponytail Simplify the settings loader and test missing keys`. The selected skill travels with the request. For repeated use, attach the **Ponytail** rule to a developer or its role instead. Remove the rule to disable it. Choose one method to avoid repeating the prompt. Existing project overrides take precedence.
+
+Hive-Mind bundles an adaptation of the [compact Ponytail prompt](https://github.com/dietrichgebert/ponytail/blob/4b36f09c2754e7663f93afe1ee8b79b684e59356/AGENTS.md) by DietrichGebert under its [MIT license](../third-party/ponytail/LICENSE). The adaptation keeps structured team replies intact. No plugin install, background hooks, usage tracking or additional model calls are required. This integration uses the default coding approach only.

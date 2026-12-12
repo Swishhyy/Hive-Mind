@@ -58,7 +58,10 @@ const ROLES: &[BuiltIn] = &[
     ("planner", "Planner", "short", "Breaks a large goal into ordered steps and names the risks."),
 ];
 
+pub const PONYTAIL: &str = include_str!("../../third-party/ponytail/prompt.md");
+
 const RULES: &[BuiltIn] = &[
+    ("ponytail", "Ponytail", "", PONYTAIL),
     ("short", "Keep it short", "", "Use as few words as the job needs. No preamble and no recap."),
     ("verify", "Say what you checked", "", "State what you ran or read to check your work, and what you did not check. Never claim a test passed without running it."),
     ("stay-in-scope", "Stay in scope", "", "Do only the task you were given. Mention other problems instead of fixing them."),
@@ -217,6 +220,10 @@ mod tests {
     fn project_files_extend_built_ins_and_reach_agents() {
         let root = std::env::temp_dir().join(format!("hive-library-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&root).unwrap();
+        let plain = guidance(&root, &["coder"], &[], 8000).unwrap();
+        assert!(!plain.contains("DietrichGebert"));
+        let chosen = guidance(&root, &["coder"], &["ponytail".into(), "ponytail".into()], 8000).unwrap();
+        assert_eq!(chosen.matches("DietrichGebert").count(), 1);
         let rule = Entry { id: "tabs".into(), title: "Tabs".into(), body: "Indent with tabs.".into(), ..Entry::default() };
         save(&root, Kind::Rules, &rule).unwrap();
         let role = Entry { id: "coder".into(), title: "Lua coder".into(), body: "Writes Lua.".into(),
