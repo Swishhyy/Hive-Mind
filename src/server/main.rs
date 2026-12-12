@@ -430,6 +430,7 @@ fn finish_history(path:&FsPath,message:&str,answer:&str)->Result<()>{
 }
 
 mod turns;
+mod imports;
 
 async fn plan(State(a):State<App>,h:HeaderMap,Path(id):Path<String>,Json(req):Json<Objective>)->Reply{
     let(u,p)=access(&a,&h,&id,true,false)?;
@@ -777,6 +778,7 @@ pub async fn main()->Result<()>{
         .route("/v1/projects/{id}/library/{kind}",get(list_library))
         .route("/v1/projects/{id}/library/{kind}/{name}",axum::routing::put(put_library))
         .route("/v1/projects/{id}/chats",get(chats))
+        .route("/v1/projects/{id}/imports",post(imports::add))
         .route("/v1/projects/{id}/skills",get(list_skills))
         .route("/v1/projects/{id}/skills/{name}",get(get_skill).put(put_skill))
         .route("/v1/projects/{id}/chats/{key}",get(chat_history).delete(delete_chat))

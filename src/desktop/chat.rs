@@ -526,6 +526,7 @@ impl App {
 
     pub(super) fn send_message(&mut self, ctx: &egui::Context) {
         if self.turn.is_some() || self.learning.as_ref().is_some_and(Learning::working) { return; }
+        if self.review_import(ctx) { return; }
         let mut message = std::mem::take(&mut self.input);
         let files = std::mem::take(&mut self.files);
         self.file_note.clear();
@@ -774,7 +775,6 @@ impl App {
                                     });
                                 }
                             }
-                        }
                         }
                     });
                 }

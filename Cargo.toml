@@ -7,6 +7,7 @@ license = "Apache-2.0"
 description = "Local-first AI workforce orchestration and memory"
 
 [dependencies]
+toml_edit = { version = "0.25", default-features = false, features = ["parse"], optional = true }
 anyhow = "1"
 base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
@@ -38,7 +39,7 @@ winresource = "0.1"
 
 [features]
 default = ["desktop"]
-desktop = ["dep:eframe", "dep:rfd", "dep:keyring", "dep:egui-phosphor", "dep:cpal", "dep:windows"]
+desktop = ["dep:toml_edit", "dep:eframe", "dep:rfd", "dep:keyring", "dep:egui-phosphor", "dep:cpal", "dep:windows"]
 
 [[bin]]
 name = "hive-mind"

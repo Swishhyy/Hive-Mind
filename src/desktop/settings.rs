@@ -295,6 +295,7 @@ impl App {
             return;
         }
         ui.heading("Advanced");
+        card(ui, |ui| self.import_panel(ui, ctx));
         if !self.project.is_empty() {
             card(ui, |ui| self.share_buttons(ui, ctx));
         }
@@ -337,7 +338,7 @@ impl App {
         let mut save_advanced = None;
         if let Some(draft) = &mut self.config {
             card(ui, |ui| {
-                ui.strong("Code optimization");
+                ui.strong("Model optimization");
                 ui.horizontal(|ui| {
                     ui.hyperlink_to("PonyTail V5", "https://github.com/dietrichgebert/ponytail");
                     let mut on = draft["team"]["ponytail"].as_bool().unwrap_or(true);

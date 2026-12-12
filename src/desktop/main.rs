@@ -5,6 +5,7 @@ use anyhow::{bail, Context, Result};
 #[path = "../server/main.rs"]
 mod server;
 mod chat;
+mod imports;
 mod folder_picker;
 mod lessons;
 mod library_pages;
@@ -105,6 +106,7 @@ struct Call {
 
 #[derive(Default)]
 struct App {
+    importer: imports::Import,
     // Connection
     local_server_lifetime: Option<std::process::ChildStdin>,
     client_only: bool,
@@ -437,6 +439,7 @@ impl App {
 
     /// Forgets everything that belongs to one project and loads the current one.
     fn open_project(&mut self, ctx: &egui::Context) {
+        self.importer = Default::default();
         self.workspace = Value::Null;
         self.config = None;
         self.config_text.clear();
@@ -651,6 +654,12 @@ impl App {
             "config" => {
                 self.config_text = serde_json::to_string_pretty(&value).unwrap_or_default();
                 self.config = Some(value);
+            }
+            "platform_import" => {
+                self.notice = format!("Installed {} in Hive-Mind.", value["saved"].as_str().unwrap_or("item"));
+                self.mcp_status = Value::Null;
+                self.get(ctx, "skills", "skills");
+                self.get(ctx, "config", "config");
             }
             "config_saved" => {
                 // New limits or AIs can change who is available, and servers may have changed.
