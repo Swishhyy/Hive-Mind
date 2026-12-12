@@ -32,8 +32,7 @@ fn name(workspace: &Path, client_only: bool) -> String {
     use sha2::{Digest, Sha256};
     let path = workspace.canonicalize().unwrap_or_else(|_| workspace.to_owned());
     let hash = Sha256::digest(path.to_string_lossy().to_lowercase().as_bytes());
-    let short: String = hash.iter().take(8).map(|byte| format!("{byte:02x}")).collect();
-    format!("Local\\HiveMind-{short}{}", if client_only { "-client" } else { "" })
+    format!("Local\\HiveMind-{}{}", &format!("{hash:x}")[..16], if client_only { "-client" } else { "" })
 }
 
 /// True if this is the first window for the workspace. Otherwise the one already open has

@@ -202,12 +202,16 @@ impl Executable {
     }
 }
 
+/// Whether a model name is safe to put on a command line.
+pub fn model_name_ok(model: &str) -> bool {
+    !model.is_empty() && !model.starts_with('-') && model.len() <= 100
+        && model.chars().all(|c| c.is_ascii_alphanumeric() || "-_.:/[]".contains(c))
+}
+
 /// The tool's arguments with the chosen model, replacing any model already named in them.
 pub fn model_args(connector: Option<Connector>, args: &[String], model: &str) -> anyhow::Result<Vec<String>> {
     let connector = connector.ok_or_else(|| anyhow::anyhow!("Choosing a model works only with Codex CLI, Claude Code, Grok Build and Antigravity CLI"))?;
-    let safe = !model.starts_with('-') && !model.is_empty() && model.len() <= 100
-        && model.chars().all(|c| c.is_ascii_alphanumeric() || "-_.:/[]".contains(c));
-    if !safe {
+    if !model_name_ok(model) {
         anyhow::bail!("That model name has characters a model name cannot have");
     }
     let mut kept = Vec::new();
@@ -556,7 +560,7 @@ pub fn claude_usage(root: &Path) -> serde_json::Map<String, serde_json::Value> {
 /// Notes the usage that came with a reply. Only percentages and reset times are kept.
 pub fn record_claude_usage(root: &Path, account: Option<&str>, windows: &[Window]) {
     if windows.is_empty() || !root.join(".hive").is_dir() { return; }
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_secs());
+    let now = crate::usage::now();
     let mut all = claude_usage(root);
     all.insert(account.unwrap_or_default().to_owned(), serde_json::json!({"at": now, "windows": windows}));
     if let Ok(bytes) = serde_json::to_vec_pretty(&all) {

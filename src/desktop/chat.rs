@@ -19,10 +19,7 @@ pub(super) const REPLY: &str = "Assistant";
 pub(super) type Chat = (String, Option<uuid::Uuid>);
 
 pub(super) fn chat_key((with, thread): &Chat) -> String {
-    match thread {
-        Some(thread) => format!("{with}.{thread}"),
-        None => with.clone(),
-    }
+    hive_mind::model::chat_key(with, *thread)
 }
 
 /// A message being answered. It keeps going while the user looks at other chats.

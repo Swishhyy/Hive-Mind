@@ -42,6 +42,9 @@ pub struct Entry {
 /// (id, title, attached rules, text)
 type BuiltIn = (&'static str, &'static str, &'static str, &'static str);
 
+/// The largest skill file that is read, saved or imported.
+pub const MAX_SKILL_BYTES: usize = 256_000;
+
 /// The role of the AI the user talks to. Whoever has it leads the team.
 pub const ORCHESTRATOR: &str = "orchestrator";
 /// The role of the stronger AI the orchestrator asks when it is stuck.

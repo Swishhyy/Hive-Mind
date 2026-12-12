@@ -10,7 +10,6 @@ pub enum Code {
     ProviderMissing = 2003,
     ProviderSignIn = 2004,
     Tool = 3001,
-    Panic = 9001,
 }
 impl Code {
     pub fn label(self) -> String { format!("HM-{:04}", self as u32) }

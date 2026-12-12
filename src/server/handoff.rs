@@ -7,12 +7,7 @@ const EXCHANGES: usize = 30;
 /// `GET …/chats/{key}/handoff`: Markdown about one of your own chats.
 pub(super) async fn export(State(a): State<App>, h: HeaderMap, Path((id, key)): Path<(String, String)>) -> Reply {
     let (user, project) = access(&a, &h, &id, true, false)?;
-    let (assistant, thread) = match key.split_once('.') {
-        Some((assistant, id)) => (assistant, Some(uuid::Uuid::parse_str(id).map_err(|e|
-            err(StatusCode::BAD_REQUEST, Code::Configuration, e))?)),
-        None => (key.as_str(), None),
-    };
-    if !valid_id(assistant) { return Err(err(StatusCode::BAD_REQUEST, Code::Configuration, "Invalid assistant ID")); }
+    let (assistant, thread) = parse_chat_key(&key)?;
     let path = history_path(&project.root, &user.name, assistant, thread);
     let history = read_history(&path).map_err(task_error)?;
     if history.is_empty() { return Err(err(StatusCode::NOT_FOUND, Code::Storage, "That chat has no messages")); }

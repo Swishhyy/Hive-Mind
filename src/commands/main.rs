@@ -49,7 +49,7 @@ async fn main()->Result<()> {
         return Ok(());
     }
     let mut config:Config=serde_json::from_slice(&fs::read(&cli.config)?)?;
-    if config.max_parallel==0 || config.max_tasks==0 || config.timeout_secs==0 || config.agents.values().any(|a|a.concurrency==0){bail!("Limits must be positive");}
+    if !config.limits_positive(){bail!("Limits must be positive");}
     fs::create_dir_all(&config.vault)?;
     fs::create_dir_all(".hive/runs")?;
     let cwd=std::env::current_dir()?;

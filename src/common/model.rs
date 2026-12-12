@@ -118,7 +118,20 @@ pub struct Limits {
     pub weekly: Option<u8>,
 }
 
+/// How a saved chat is named: the AI, then the thread if it is not the AI's first chat.
+pub fn chat_key(with: &str, thread: Option<uuid::Uuid>) -> String {
+    match thread {
+        Some(thread) => format!("{with}.{thread}"),
+        None => with.to_owned(),
+    }
+}
+
 impl Config {
+    /// Every limit that must be above zero for anything to run.
+    pub fn limits_positive(&self) -> bool {
+        self.max_parallel > 0 && self.max_tasks > 0 && self.timeout_secs > 0 && self.agents.values().all(|a| a.concurrency > 0)
+    }
+
     /// The MCP servers to hand an AI, if the workspace allows them at all.
     pub fn tools_for(&self, agent: &str) -> Vec<(String, crate::mcp::Server)> {
         if !(self.autonomy.allow_mcp_servers && self.autonomy.allow_mcp_calls) { return Vec::new(); }

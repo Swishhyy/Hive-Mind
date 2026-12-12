@@ -54,7 +54,7 @@ fn replace(path: &FsPath, value: &impl Serialize) -> Result<()> {
 }
 
 fn hash(text: &str) -> String {
-    Sha256::digest(text.as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect()
+    format!("{:x}", Sha256::digest(text.as_bytes()))
 }
 
 /// The part of a server an import brings. Keys and allowed tools are yours and not compared.

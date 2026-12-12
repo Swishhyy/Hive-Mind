@@ -160,7 +160,7 @@ impl App {
         if import {
             if let Some(file) = rfd::FileDialog::new().add_filter("Markdown", &["md"]).pick_file() {
                 let result = (|| -> Result<String> {
-                    if std::fs::metadata(&file)?.len() > 256_000 { bail!("Skill file exceeds 256 KB"); }
+                    if std::fs::metadata(&file)?.len() > hive_mind::library::MAX_SKILL_BYTES as u64 { bail!("Skill file exceeds 256 KB"); }
                     Ok(std::fs::read_to_string(&file)?)
                 })();
                 match result {

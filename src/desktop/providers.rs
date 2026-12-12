@@ -544,7 +544,7 @@ fn window_text(window: &Value, now: u64) -> (String, f64) {
 
 /// A line of usage windows, and how old the reading is.
 pub(super) fn usage_windows(ui: &mut egui::Ui, windows: &[Value], at: Option<u64>) {
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_secs());
+    let now = hive_mind::usage::now();
     ui.horizontal_wrapped(|ui| {
         ui.label(egui::RichText::new("Usage:").color(MUTED).small());
         for window in windows {

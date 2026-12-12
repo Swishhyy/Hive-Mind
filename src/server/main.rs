@@ -1,6 +1,6 @@
 use anyhow::{bail, Context, Result};
 use axum::{extract::{Path, State}, http::{HeaderMap, StatusCode}, routing::{get, post}, Json, Router};
-use hive_mind::{cli::{self,CliError}, discovery, errors::{self,Code}, github, library::{self,valid_id}, memory, model::{Config,Provider,Run}, provider, scheduler, team};
+use hive_mind::{cli::{self,CliError}, discovery, errors::{self,Code}, github, library::{self,valid_id,MAX_SKILL_BYTES}, memory, model::{chat_key,Config,Provider,Run}, provider, scheduler, team};
 use serde::{Deserialize,Serialize};
 use serde_json::{json,Value};
 use std::{collections::BTreeMap,fs,path::{Path as FsPath,PathBuf},sync::Arc};
@@ -43,7 +43,7 @@ fn access(a:&App,h:&HeaderMap,id:&str,write:bool,owner:bool)->Result<(Identity,P
 fn checkpoint(root:&FsPath,id:&str)->Result<PathBuf>{Ok(root.join(".hive/runs").join(format!("{}.json",uuid::Uuid::parse_str(id)?)))}
 fn config(p:&Project)->Result<Config>{
     let mut c:Config=serde_json::from_slice(&fs::read(p.root.join("hive.json"))?)?;
-    if c.max_parallel==0||c.max_tasks==0||c.timeout_secs==0||c.agents.values().any(|a|a.concurrency==0){bail!("Limits must be positive");}
+    if !c.limits_positive(){bail!("Limits must be positive");}
     check_vault(&p.root,&c.vault)?;
     c.vault=p.root.join(c.vault);
     fs::create_dir_all(&c.vault)?;
@@ -183,7 +183,7 @@ async fn put_config(State(a):State<App>,h:HeaderMap,Path(id):Path<String>,Json(r
     if !u.admin{return Err(err(StatusCode::FORBIDDEN,Code::Configuration,"Server administrator required to change provider configuration"));}
     let _guard=p.gate.try_lock().map_err(|_|err(StatusCode::CONFLICT,Code::Task,"Project busy"))?;
     let c:Config=serde_json::from_value(raw.clone()).map_err(|e|err(StatusCode::BAD_REQUEST,Code::Configuration,e))?;
-    if c.max_parallel==0||c.max_tasks==0||c.timeout_secs==0||c.agents.values().any(|a|a.concurrency==0){return Err(err(StatusCode::BAD_REQUEST,Code::Configuration,"Limits must be positive"));}
+    if !c.limits_positive(){return Err(err(StatusCode::BAD_REQUEST,Code::Configuration,"Limits must be positive"));}
     if c.checks.iter().any(|check|check.program.trim().is_empty()){return Err(err(StatusCode::BAD_REQUEST,Code::Configuration,"A check needs a command"));}
     check_vault(&p.root,&c.vault).map_err(|e|err(StatusCode::BAD_REQUEST,Code::Configuration,e))?;
     for (name,server) in &c.mcp_servers{
@@ -205,11 +205,14 @@ async fn put_config(State(a):State<App>,h:HeaderMap,Path(id):Path<String>,Json(r
     }
     Ok(Json(json!({"saved":true})))
 }
-fn chat_key(assistant: &str, thread: Option<uuid::Uuid>) -> String {
-    match thread {
-        Some(thread) => format!("{assistant}.{thread}"),
-        None => assistant.to_owned(),
-    }
+/// The AI and thread named by a saved chat's key.
+fn parse_chat_key(key:&str)->Result<(&str,Option<uuid::Uuid>),ApiError>{
+    let (assistant,thread)=match key.split_once('.') {
+        Some((assistant,id))=>(assistant,Some(uuid::Uuid::parse_str(id).map_err(|e|err(StatusCode::BAD_REQUEST,Code::Configuration,e))?)),
+        None=>(key,None),
+    };
+    if !valid_id(assistant){return Err(err(StatusCode::BAD_REQUEST,Code::Configuration,"Invalid assistant ID"));}
+    Ok((assistant,thread))
 }
 
 async fn chats(State(a):State<App>,h:HeaderMap,Path(id):Path<String>)->Reply {
@@ -241,13 +244,8 @@ async fn chats(State(a):State<App>,h:HeaderMap,Path(id):Path<String>)->Reply {
 
 async fn chat_history(State(a):State<App>,h:HeaderMap,Path((id,key)):Path<(String,String)>)->Reply {
     let (user,project)=access(&a,&h,&id,true,false)?;
-    let (assistant,thread)=match key.split_once('.') {
-        Some((assistant,id)) => (assistant,Some(uuid::Uuid::parse_str(id).map_err(|e|
-            err(StatusCode::BAD_REQUEST,Code::Configuration,e))?)),
-        None => (key.as_str(),None),
-    };
-    if !valid_id(assistant) { return Err(err(StatusCode::BAD_REQUEST,Code::Configuration,"Invalid assistant ID")); }
-    let path=project.root.join(".hive/chats").join(&user.name).join(format!("{}.json",chat_key(assistant,thread)));
+    let (assistant,thread)=parse_chat_key(&key)?;
+    let path=history_path(&project.root,&user.name,assistant,thread);
     let bytes=fs::read(path).map_err(|e|err(StatusCode::NOT_FOUND,Code::Storage,e))?;
     let turns:Vec<(String,String)>=serde_json::from_slice(&bytes)
         .map_err(|e|err(StatusCode::INTERNAL_SERVER_ERROR,Code::Storage,e))?;
@@ -257,12 +255,7 @@ async fn chat_history(State(a):State<App>,h:HeaderMap,Path((id,key)):Path<(Strin
 /// Removes one of your saved chats for good.
 async fn delete_chat(State(a):State<App>,h:HeaderMap,Path((id,key)):Path<(String,String)>)->Reply {
     let (user,project)=access(&a,&h,&id,true,false)?;
-    let (assistant,thread)=match key.split_once('.') {
-        Some((assistant,id)) => (assistant,Some(uuid::Uuid::parse_str(id).map_err(|e|
-            err(StatusCode::BAD_REQUEST,Code::Configuration,e))?)),
-        None => (key.as_str(),None),
-    };
-    if !valid_id(assistant) { return Err(err(StatusCode::BAD_REQUEST,Code::Configuration,"Invalid assistant ID")); }
+    let (assistant,thread)=parse_chat_key(&key)?;
     match fs::remove_file(history_path(&project.root,&user.name,assistant,thread)) {
         Ok(())=>{}
         // Already gone is what was asked for.
@@ -282,8 +275,6 @@ const STARTER_SKILLS: &[(&str, &str, &str)] = &[
     ("qa-checklist", "QA checklist", "Turn acceptance criteria into test cases with expected results. Cover the normal path, edge cases, and failure recovery. Report what was actually run and what remains untested."),
     ("project-handoff", "Project handoff", "Summarize decisions, changed files, verification, open issues, and the next concrete step. Keep facts separate from plans so another person or agent can resume."),
 ];
-const MAX_SKILL_BYTES: usize = 256_000;
-
 fn skill_path(root: &FsPath, name: &str) -> Result<PathBuf> {
     if !valid_id(name) { bail!("Use letters, digits, hyphens, or underscores for the skill ID"); }
     Ok(root.join("skills").join(name).join("SKILL.md"))
@@ -439,12 +430,9 @@ async fn chat(State(a):State<App>,h:HeaderMap,Path(id):Path<String>,Json(req):Js
     let agent=c.agents.get(&assistant.coordinator).ok_or_else(||err(StatusCode::BAD_REQUEST,Code::Configuration,"Unknown coordinator"))?;
     c.autonomy.provider(&agent.provider).map_err(task_error)?;
     let context=memory::retrieve(&c.vault,&req.objective,c.context_chars).map_err(task_error)?;
-    let chat_dir=p.root.join(".hive/chats").join(&u.name);
-    fs::create_dir_all(&chat_dir).map_err(|e|err(StatusCode::INTERNAL_SERVER_ERROR,Code::Storage,e))?;
-    // Assistant name is configuration data, but must never become an arbitrary filesystem path.
-    let chat_name=if valid_id(&req.assistant){req.assistant.clone()}else{ return Err(err(StatusCode::BAD_REQUEST,Code::Configuration,"Invalid assistant ID")); };
-    let chat_path=chat_dir.join(format!("{}.json",chat_key(&chat_name,req.thread)));
-    let mut history:Vec<(String,String)>=if chat_path.exists(){serde_json::from_slice(&fs::read(&chat_path).map_err(|e|err(StatusCode::INTERNAL_SERVER_ERROR,Code::Storage,e))?).map_err(|e|err(StatusCode::INTERNAL_SERVER_ERROR,Code::Storage,e))?}else{vec![]};
+    if !valid_id(&req.assistant){return Err(err(StatusCode::BAD_REQUEST,Code::Configuration,"Invalid assistant ID"));}
+    let chat_path=history_path(&p.root,&u.name,&req.assistant,req.thread);
+    let mut history=read_history(&chat_path).map_err(|e|err(StatusCode::INTERNAL_SERVER_ERROR,Code::Storage,e))?;
     let transcript=memory::recent_transcript(&history,c.context_chars/2);
     let skill=req.skill.as_deref().map(|name|imports::allowed(&p.root,name,[assistant.coordinator.as_str()])
             .and_then(|_|selected_skill(&p.root,name,c.context_chars/4)))
@@ -454,9 +442,7 @@ async fn chat(State(a):State<App>,h:HeaderMap,Path(id):Path<String>,Json(req):Js
     audit(&p,&u,"chat");
     let result=provider::invoke(&agent.provider,&prompt,&p.root,c.timeout_secs).await.map_err(provider_error)?;
     history.push((memory::truncate(&req.objective,16000),memory::truncate(&result,32000)));
-    if history.len()>100{history.drain(..history.len()-100);}
-    let tmp=chat_path.with_extension("tmp");
-    fs::write(&tmp,serde_json::to_vec(&history).map_err(|e|err(StatusCode::INTERNAL_SERVER_ERROR,Code::Storage,e))?).and_then(|_|fs::rename(tmp,chat_path)).map_err(|e|err(StatusCode::INTERNAL_SERVER_ERROR,Code::Storage,e))?;
+    write_history(&chat_path,&mut history).map_err(|e|err(StatusCode::INTERNAL_SERVER_ERROR,Code::Storage,e))?;
     Ok(Json(json!({"message":result})))
 }
 fn history_path(root:&FsPath,user:&str,with:&str,thread:Option<uuid::Uuid>)->PathBuf{

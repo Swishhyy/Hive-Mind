@@ -93,9 +93,7 @@ impl Ai {
 
     /// How this program runs it. Nothing here comes from the file except the model's name.
     pub fn provider(&self) -> Result<Provider> {
-        let safe = !self.model.starts_with('-') && self.model.len() <= 100
-            && self.model.chars().all(|c| c.is_ascii_alphanumeric() || "-_.:/[]".contains(c));
-        if !safe { bail!("{}: that is not a model name", self.name); }
+        if !self.model.is_empty() && !cli::model_name_ok(&self.model) { bail!("{}: that is not a model name", self.name); }
         if !self.effort.is_empty() && !cli::EFFORTS.contains(&self.effort.as_str()) {
             bail!("{}: unknown effort", self.name);
         }
@@ -149,7 +147,7 @@ fn check(template: &Template) -> Result<()> {
             bail!("The template has a role or rule that cannot be saved");
         }
     }
-    if template.skills.iter().any(|skill| !library::valid_id(&skill.id) || skill.body.trim().is_empty() || skill.body.len() > 256_000) {
+    if template.skills.iter().any(|skill| !library::valid_id(&skill.id) || skill.body.trim().is_empty() || skill.body.len() > library::MAX_SKILL_BYTES) {
         bail!("The template has a skill that cannot be saved");
     }
     let team = &template.team;

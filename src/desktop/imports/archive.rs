@@ -1,4 +1,5 @@
 //! Read portable text files in memory. Never extract an archive or invoke its installer.
+use hive_mind::library::MAX_SKILL_BYTES;
 use super::*;
 use std::io::{Cursor, Read};
 const MAX: usize = 16 * 1024 * 1024;
@@ -75,7 +76,7 @@ pub(super) fn unpack(data: Vec<u8>) -> Result<Found> {
         }
         if !portable_file(&path) { others.push(path); continue; }
         let shown = path.display().to_string();
-        if file.size() > 256_000 || path.components().count() > 6 {
+        if file.size() > MAX_SKILL_BYTES as u64 || path.components().count() > 6 {
             found.notes.push(format!("{shown}: too large or nested too deeply"));
             continue;
         }
@@ -84,7 +85,7 @@ pub(super) fn unpack(data: Vec<u8>) -> Result<Found> {
             found.notes.push(format!("{shown}: {error}"));
             continue;
         }
-        if text.len() > 256_000 || text.len() > budget {
+        if text.len() > MAX_SKILL_BYTES || text.len() > budget {
             found.notes.push(format!("{shown}: plugin text limit reached"));
             continue;
         }
