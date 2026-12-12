@@ -126,6 +126,8 @@ struct App {
     // Requests run one at a time; later ones wait their turn.
     pending: Option<Receiver<Result<(String, Value)>>>,
     pending_tag: String,
+    /// The request on its way only reads, so losing it must not lose saves waiting behind it.
+    pending_read: bool,
     queue: VecDeque<Call>,
     error: Option<String>,
     // Workspace data from the server
@@ -134,6 +136,8 @@ struct App {
     config_text: String,
     chats: Vec<Value>,
     sections: sidebar::Sections,
+    /// Until the saved folders arrive, saving would replace them with an empty list.
+    sections_loaded: bool,
     skills: Vec<Value>,
     roles: Vec<Value>,
     rules: Vec<Value>,
@@ -173,6 +177,10 @@ struct App {
     files: Vec<hive_mind::attachments::Upload>,
     file_note: String,
     chat_error: Option<chat::Failure>,
+    /// The open chat's messages are still on their way.
+    history_loading: bool,
+    /// Messages that failed in chats that were not on screen, kept until they are opened.
+    failed: std::collections::HashMap<chat::Chat, (String, chat::Failure)>,
     turn: Option<chat::Turn>,
     focus_composer: bool,
     renaming: Option<(String, String)>,
@@ -334,6 +342,7 @@ impl App {
         };
         let Some(call) = self.queue.pop_front() else { return };
         self.pending_tag = call.tag.clone();
+        self.pending_read = call.method == Method::GET;
         self.pending = Some(Self::send(client, ctx, call));
     }
 
@@ -451,6 +460,8 @@ impl App {
         self.config_text.clear();
         self.chats.clear();
         self.sections = Default::default();
+        self.sections_loaded = false;
+        self.failed.clear();
         self.skills.clear();
         self.roles.clear();
         self.rules.clear();
@@ -619,15 +630,22 @@ impl App {
                     self.after_failed_test(&agent, &report);
                     self.advance(ctx);
                 } else {
-                    // Steps that depended on this one must not run.
-                    self.queue.clear();
-                    self.tests.retain(|_, test| !matches!(test, providers::Test::Running));
+                    if self.pending_tag == "chat_history" { self.history_loading = false; }
+                    // Steps that depended on a failed change must not run. A failed read
+                    // takes nothing else with it.
+                    if !self.pending_read || self.pending_tag == "projects" {
+                        self.queue.clear();
+                        self.history_loading = false;
+                        self.tests.retain(|_, test| !matches!(test, providers::Test::Running));
+                    }
                     self.error = Some(report);
+                    self.advance(ctx);
                 }
             }
             Some(Err(mpsc::TryRecvError::Disconnected)) => {
                 self.pending = None;
                 self.queue.clear();
+                self.history_loading = false;
                 self.report("Background worker failed");
             }
             _ => {}
@@ -650,7 +668,10 @@ impl App {
                 self.choose_default_ai();
             }
             "chat_list" => self.chats = list(&value, "chats"),
-            "sections" => self.sections = serde_json::from_value(value).unwrap_or_default(),
+            "sections" => if let Ok(saved) = serde_json::from_value(value) {
+                self.sections = saved;
+                self.sections_loaded = true;
+            },
             "skills" => self.skills = list(&value, "skills"),
             "roles" => self.roles = list(&value, "entries"),
             "rules" => self.rules = list(&value, "entries"),

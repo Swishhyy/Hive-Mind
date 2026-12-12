@@ -72,6 +72,11 @@ enum Do {
 
 impl App {
     pub(super) fn save_sections(&mut self, ctx: &egui::Context) {
+        if !self.sections_loaded {
+            self.report("Your chat folders have not loaded yet, so this change was not saved. Try again in a moment.");
+            self.get(ctx, "sections", "sections");
+            return;
+        }
         let path = self.path("sections");
         self.start(ctx, "saved_sections", Method::PUT, path, Some(json!(self.sections)));
     }

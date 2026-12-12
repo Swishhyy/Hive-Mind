@@ -125,6 +125,8 @@ impl App {
 
     /// An empty chat follows the default as AIs are added; one in progress keeps its own.
     pub(super) fn choose_default_ai(&mut self) {
+        // A chat whose messages are on their way already has its AI.
+        if self.history_loading { return; }
         if (self.history.is_empty() && self.turn.is_none()) || (self.with != "team" && !self.exists(&self.with)) {
             self.with = self.default_ai();
         }
@@ -138,6 +140,7 @@ impl App {
         self.files.clear();
         self.file_note.clear();
         self.chat_error = None;
+        self.history_loading = false;
         self.focus_composer = true;
     }
 
@@ -152,18 +155,26 @@ impl App {
             self.history = turn.earlier.clone();
             self.history.push((OWN.into(), with_names(&turn.message, &turn.files)));
             (self.with, self.thread) = chat;
+            self.history_loading = false;
             return;
         }
-        self.get(ctx, "chat_history", &format!("chats/{}", chat_key(&chat)));
-    }
-
-    pub(super) fn show_history(&mut self, value: Value) {
-        self.with = value["assistant"].as_str().unwrap_or_default().to_owned();
-        self.thread = value["thread"].as_str().and_then(|id| uuid::Uuid::parse_str(id).ok());
+        // Switch at once, so nothing typed or sent now goes to the chat left behind.
+        (self.with, self.thread) = chat.clone();
         self.history.clear();
         self.input.clear();
         self.files.clear();
         self.file_note.clear();
+        self.history_loading = true;
+        self.get(ctx, "chat_history", &format!("chats/{}", chat_key(&chat)));
+    }
+
+    pub(super) fn show_history(&mut self, value: Value) {
+        let asked: Chat = (value["assistant"].as_str().unwrap_or_default().to_owned(),
+            value["thread"].as_str().and_then(|id| uuid::Uuid::parse_str(id).ok()));
+        // A late answer for a chat that is no longer open.
+        if asked != self.current() { return; }
+        self.history_loading = false;
+        self.history.clear();
         self.chat_error = None;
         let mut unanswered = false;
         for turn in value["turns"].as_array().into_iter().flatten() {
@@ -182,6 +193,14 @@ impl App {
                     if attached { " Its files were not kept, so attach them again." } else { "" }),
                 offer: String::new(), files: Vec::new(),
             });
+        }
+        // What failed while this chat was not on screen, with its files.
+        if let Some((said, failure)) = self.failed.remove(&asked) {
+            match self.history.last_mut() {
+                Some((who, last)) if who == OWN && typed(last) == typed(&said) => *last = said,
+                _ => self.history.push((OWN.into(), said)),
+            }
+            self.chat_error = Some(failure);
         }
     }
 
@@ -363,7 +382,7 @@ impl App {
                             state.store(ctx, editor_id);
                         }
                     }
-                    let can_send = self.turn.is_none() && !collecting && !self.with.is_empty()
+                    let can_send = self.turn.is_none() && !self.history_loading && !collecting && !self.with.is_empty()
                         && (!self.input.trim().is_empty() || !self.files.is_empty());
                     let mut send = can_send && enter;
                     // The buttons on the right are placed first, so the choices on the left wrap
@@ -528,7 +547,7 @@ impl App {
     }
 
     pub(super) fn send_message(&mut self, ctx: &egui::Context) {
-        if self.turn.is_some() || self.learning.as_ref().is_some_and(Learning::working) { return; }
+        if self.turn.is_some() || self.history_loading || self.learning.as_ref().is_some_and(Learning::working) { return; }
         if self.review_import(ctx) { return; }
         let mut message = std::mem::take(&mut self.input);
         let files = std::mem::take(&mut self.files);
@@ -705,6 +724,8 @@ impl App {
         } else if title != "Stopped" {
             self.error = Some(format!("The reply to \"{}\" failed.\n\n{detail}",
                 hive_mind::memory::truncate(&turn.message, 60)));
+            let said = with_names(&turn.message, &turn.files);
+            self.failed.insert(turn.chat.clone(), (said, Failure { chat: turn.chat, title, detail, offer, files: turn.files }));
         }
         self.get(ctx, "chat_list", "chats");
         self.check_usage(ctx);
@@ -1187,7 +1208,12 @@ mod tests {
     #[test]
     fn a_saved_message_without_a_reply_offers_to_send_it_again() {
         let mut screen = Screen::new();
-        let thread = uuid::Uuid::new_v4().to_string();
+        let id = uuid::Uuid::new_v4();
+        let thread = id.to_string();
+        // A late reply for another chat changes nothing.
+        screen.app.show_history(json!({"assistant": "codex", "thread": thread, "turns": [["old", "reply"]]}));
+        assert!(screen.app.history.is_empty());
+        (screen.app.with, screen.app.thread) = ("codex".into(), Some(id));
         screen.app.show_history(json!({"assistant": "codex", "thread": thread,
             "turns": [["first", "answered"], ["second", ""]]}));
         let bubbles: Vec<&str> = screen.app.history.iter().map(|(_, text)| text.as_str()).collect();
@@ -1200,6 +1226,13 @@ mod tests {
 
         screen.app.show_history(json!({"assistant": "codex", "thread": thread, "turns": [["first", "answered"]]}));
         assert!(screen.app.chat_error.is_none());
+
+        // What failed while another chat was open comes back with this one.
+        screen.app.failed.insert(screen.app.current(), ("third".into(), Failure { chat: screen.app.current(),
+            title: "No reply", detail: String::new(), offer: String::new(), files: Vec::new() }));
+        screen.app.show_history(json!({"assistant": "codex", "thread": thread, "turns": [["first", "answered"]]}));
+        assert_eq!(screen.app.history.last().unwrap().1, "third");
+        assert!(screen.app.chat_error.is_some() && screen.app.failed.is_empty());
     }
 
     #[test]
