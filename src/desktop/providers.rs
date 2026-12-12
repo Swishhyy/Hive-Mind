@@ -368,7 +368,7 @@ pub(super) struct TeamForm {
 /// Orchestrator and advisor, with the older setting that named the same thing.
 const LEADS: [(&str, &str); 2] = [(ORCHESTRATOR, "head"), (ADVISOR, "advisor")];
 
-fn is_lead(role: &str) -> bool {
+pub(super) fn is_lead(role: &str) -> bool {
     LEADS.iter().any(|(lead, _)| *lead == role)
 }
 
@@ -379,19 +379,19 @@ pub(super) fn roles_of(agent: &Value) -> Vec<String> {
 }
 
 /// Every AI with a role, from the project settings.
-fn holders(config: &Value, role: &str) -> Vec<String> {
+pub(super) fn holders(config: &Value, role: &str) -> Vec<String> {
     config["agents"].as_object().into_iter().flatten()
         .filter(|(_, agent)| roles_of(agent).iter().any(|held| held == role)).map(|(id, _)| id.clone()).collect()
 }
 
 /// The AI used for a role: the preferred one, or the only one.
-fn chosen(config: &Value, role: &str) -> Option<String> {
+pub(super) fn chosen(config: &Value, role: &str) -> Option<String> {
     let holders = holders(config, role);
     config["team"]["preferred"][role].as_str().map(str::to_owned).filter(|name| holders.contains(name))
         .or_else(|| (holders.len() == 1).then(|| holders[0].clone()))
 }
 
-fn set_preferred(config: &mut Value, role: &str, name: Option<&str>) {
+pub(super) fn set_preferred(config: &mut Value, role: &str, name: Option<&str>) {
     if !config["team"].is_object() { config["team"] = json!({}); }
     if !config["team"]["preferred"].is_object() { config["team"]["preferred"] = json!({}); }
     if let Some(preferred) = config["team"]["preferred"].as_object_mut() {
@@ -448,7 +448,7 @@ fn set_roles(config: &mut Value, name: &str, roles: &[String], first: &[String])
 }
 
 /// Adds one role and uses this AI first for it, keeping everything else it does.
-fn add_role(config: &mut Value, name: &str, role: &str) {
+pub(super) fn add_role(config: &mut Value, name: &str, role: &str) {
     let mut roles = roles_of(&config["agents"][name]);
     let mut first: Vec<String> = roles.iter().filter(|held| chosen(config, held).as_deref() == Some(name)).cloned().collect();
     if !roles.iter().any(|held| held == role) { roles.push(role.to_owned()); }
@@ -1204,6 +1204,8 @@ impl App {
             }
         } else {
             self.team_choices(ui, ctx);
+            ui.add_space(12.0);
+            self.flow_card(ui, ctx);
         }
         ui.add_space(12.0);
         self.ponytail_card(ui, ctx);

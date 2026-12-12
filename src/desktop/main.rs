@@ -7,6 +7,7 @@ mod server;
 mod chat;
 mod imports;
 mod band;
+mod flow_page;
 mod folder_picker;
 mod lessons;
 mod library_pages;
@@ -203,6 +204,7 @@ struct App {
     /// The AI just added, whose sign-in opens if its first test says it has none.
     sign_in_next: Option<String>,
     team_form: Option<providers::TeamForm>,
+    flow: flow_page::Editor,
     entry_form: Option<library_pages::EntryForm>,
     skill_form: Option<library_pages::SkillForm>,
     notice: String,
@@ -501,6 +503,7 @@ impl App {
         self.github = None;
         self.tests.clear();
         self.team_form = None;
+        self.flow = Default::default();
         self.entry_form = None;
         self.skill_form = None;
         self.mcp_form = None;
@@ -544,6 +547,9 @@ impl App {
 
     /// Switches screens and loads what the new one shows.
     fn open_page(&mut self, ctx: &egui::Context, page: Page) {
+        // Keep what was just drawn before the settings are read again.
+        self.settle_flow(ctx, false);
+        self.flow = Default::default();
         self.page = page;
         // A sample voice stops when you move on.
         self.sample = None;
@@ -681,6 +687,7 @@ impl App {
                     // Switches show what was asked for, so put back what is really saved.
                     if self.pending_tag == "config_saved" {
                         self.team_form = None;
+                        self.flow = Default::default();
                         self.get(ctx, "config", "config");
                     }
                     self.advance(ctx);
@@ -1035,6 +1042,7 @@ impl App {
     fn screen(&mut self, ctx: &egui::Context) {
         self.banner(ctx);
         self.sidebar(ctx);
+        self.flow_side_panel(ctx);
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(CANVAS).inner_margin(egui::Margin::symmetric(26, 18)))
             .show(ctx, |ui| {
@@ -1305,7 +1313,9 @@ fn pages_fit_a_narrow_window() {
     let long = "Senior-Backend-Specialist-With-A-Long-Name";
     app.workspace = serde_json::json!({"head": long, "agents": [{"id": long, "via": "Codex CLI"}, {"id": "claude", "via": "Claude Code"}]});
     app.with = "team".into();
-    app.config = Some(serde_json::json!({"checks":[{"program":"cargo","args":["test","--all-targets","--features","a-very-long-feature-name-indeed"]}], "agents": {long: {"role": "coder", "provider": {"kind": "command", "program": "codex", "args": []}}}, "assistants": [], "team": {}, "limits": {"weekly": 85}}));
+    app.config = Some(serde_json::json!({"checks":[{"program":"cargo","args":["test","--all-targets","--features","a-very-long-feature-name-indeed"]}], "agents": {long: {"role": "coder", "provider": {"kind": "command", "program": "codex", "args": []}}}, "assistants": [], "limits": {"weekly": 85},
+        "team": {"flow": {"nodes": [{"id": "coder", "role": "coder", "start": true}, {"id": "check", "kind": "checks", "x": 200}, {"id": "done", "kind": "done", "x": 400}],
+            "edges": [{"from": "coder", "to": "check"}, {"from": "check", "to": "coder", "when": "failed"}, {"from": "check", "to": "done", "when": "passed"}]}}}));
     app.accounts = serde_json::json!({"accounts": [{"tool": "codex", "account": long, "state": "in", "email": "sa•••@e•••.org", "plan": "pro"}]});
     app.worktrees = vec![serde_json::json!({"run": "0123456789abcdef", "task": long, "path": "C:/x/".repeat(40), "files": vec!["a/very/long/path/to/some/file/that/does/not/end.rs"; 4], "commits": 3})];
     app.plugins = vec![serde_json::json!({"key": format!("skill/{long}"), "source": "https://github.com/some-owner/a-rather-long-repository-name", "revision": "0123456789abcdef", "license": "Apache License Version 2.0, January 2004", "status": "edited", "previous": true})];
@@ -1314,6 +1324,8 @@ fn pages_fit_a_narrow_window() {
     app.history = vec![("You".into(), "x".repeat(400)), ("Hive".into(), "a normal reply with words ".repeat(20))];
     let ctx = egui::Context::default();
     theme::apply(&ctx);
+    // So the panel for a box is laid out too.
+    app.flow.picked = Some("coder".into());
     for size in [[640.0, 480.0], [800.0, 600.0]] {
         for page in [Page::Chat, Page::Providers, Page::Team, Page::Roles, Page::Skills, Page::Plugins, Page::Git, Page::Tools, Page::Instructions, Page::Memory, Page::Connection, Page::App, Page::Advanced, Page::Support] {
             app.page = page;
@@ -1324,6 +1336,7 @@ fn pages_fit_a_narrow_window() {
                 out = Some(ctx.run(input, |ctx| app.screen(ctx)));
             }
             for shape in out.unwrap().shapes {
+                if page == Page::Team && app.flow.area.is_some_and(|area| area.expand(1.0).contains_rect(shape.clip_rect)) { continue; }
                 if let egui::Shape::Text(text) = &shape.shape {
                     if text.galley.text().trim().is_empty() { continue; }
                     let bounds = shape.shape.visual_bounding_rect();
