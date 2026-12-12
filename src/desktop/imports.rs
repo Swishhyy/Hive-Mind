@@ -141,11 +141,11 @@ fn parse(path: &Path, raw: &str, found: &mut Found) -> Result<()> {
 }
 
 /// Reads one file found in a folder. A bad one is reported and the rest carry on.
-fn add(base: &Path, file: &Path, max: u64, found: &mut Found) {
-    if !file.is_file() { return; }
-    if let Err(error) = read(file, max).and_then(|raw| parse(file, &raw, found)) {
-        found.notes.push(format!("{}: {error}", file.strip_prefix(base).unwrap_or(file).display()));
-    }
+fn add(base: &Path, file: &Path, max: u64, found: &mut Found) -> Option<String> {
+    if !file.is_file() { return None; }
+    read(file, max).and_then(|raw| { parse(file, &raw, found)?; Ok(raw) })
+        .map_err(|error| found.notes.push(format!("{}: {error}", file.strip_prefix(base).unwrap_or(file).display())))
+        .ok()
 }
 
 fn folder(path: &Path, found: &mut Found) -> Result<()> {
@@ -200,8 +200,7 @@ fn profile(home: &Path, places: &[&str]) -> Result<Found> {
         let path = home.join(place);
         if path.is_dir() { folder(&path, &mut found)?; continue; }
         // Claude's file also holds history, so it can be far larger than a settings file.
-        add(home, &path, 16 * FILE_MAX, &mut found);
-        let value: Value = read(&path, 16 * FILE_MAX).ok()
+        let value: Value = add(home, &path, 16 * FILE_MAX, &mut found)
             .and_then(|raw| serde_json::from_str(&raw).ok()).unwrap_or_default();
         if value["projects"].as_object().into_iter().flatten()
             .any(|(_, project)| project["mcpServers"].as_object().is_some_and(|m| !m.is_empty())) {

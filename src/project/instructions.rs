@@ -1,3 +1,4 @@
+use crate::library::valid_id;
 use anyhow::{bail, Context, Result};
 use std::{
     fs::{self, OpenOptions},
@@ -21,10 +22,6 @@ pub fn initialize(root: &Path) -> Result<()> {
     Ok(())
 }
 
-fn valid_id(id: &str) -> bool {
-    !id.is_empty() && id.len() <= 64
-        && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
-}
 
 fn read_markdown(root: &Path, path: &Path) -> Result<Option<String>> {
     let metadata = match fs::symlink_metadata(path) {

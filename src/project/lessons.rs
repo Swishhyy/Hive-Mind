@@ -213,7 +213,12 @@ fn add_preferences(file: &Path, added: &str) -> Result<bool> {
     if fs::symlink_metadata(file).is_ok_and(|found| !found.is_file()) {
         bail!("Preferences.md in that vault is not a plain file");
     }
-    let mut body = fs::read_to_string(file).unwrap_or_else(|_| "# Preferences\n".into());
+    // Only a missing file is started fresh. One that cannot be read is left as it is.
+    let mut body = match fs::read_to_string(file) {
+        Ok(body) => body,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => "# Preferences\n".into(),
+        Err(error) => return Err(anyhow::Error::new(error).context("Preferences.md could not be read, so it was not changed")),
+    };
     let plain = |line: &str| line.trim().trim_start_matches(['-', '*', ' ']).trim_end_matches('.').to_lowercase();
     let have: std::collections::BTreeSet<String> = body.lines().map(plain).collect();
     let new: Vec<&str> = added.lines().filter(|line| line.trim_start().starts_with(['-', '*']))
@@ -222,7 +227,9 @@ fn add_preferences(file: &Path, added: &str) -> Result<bool> {
     if !body.ends_with('\n') { body.push('\n'); }
     body.push_str(&new.join("\n"));
     body.push('\n');
-    fs::write(file, body)?;
+    let part = file.with_extension("part");
+    fs::write(&part, body)?;
+    fs::rename(&part, file)?;
     Ok(true)
 }
 
@@ -254,6 +261,16 @@ mod tests {
     const REPLY: &str = "Here you go\n=== NOTE: Preferences ===\n- Indent with tabs.\n\
         === NOTE: Fixes/../../Save data lost: on leave ===\n## Problem\nData lost.\nAPI_TOKEN=abcd1234efgh5678\n\
         === NOTE: Secrets/keys ===\nno\n=== NOTE: Patterns/CON ===\n## Pattern\nx\n";
+
+    #[test]
+    fn preferences_that_cannot_be_read_are_not_replaced() {
+        let file = std::env::temp_dir().join(format!("hive-preferences-{}.md", uuid::Uuid::new_v4()));
+        assert!(add_preferences(&file, "- Tabs").unwrap());
+        fs::write(&file, b"- Caf\xe9 is ANSI, not UTF-8").unwrap();
+        assert!(add_preferences(&file, "- Spaces").is_err());
+        assert_eq!(fs::read(&file).unwrap(), b"- Caf\xe9 is ANSI, not UTF-8");
+        let _ = fs::remove_file(file);
+    }
 
     #[test]
     fn notes_are_filed_where_we_say_and_secrets_are_dropped() {

@@ -67,7 +67,8 @@ fn repository_name(repo: &str) -> Option<&str> {
     (part(owner) && part(name)).then_some(name)
 }
 
-/// Clones into `parent/name`. A clone already there is used as it is and never touched.
+/// Clones into `parent/name`. A clone of the same repository already there is used as it is
+/// and never touched.
 /// Returns the folder and whether it already existed.
 pub async fn clone(program: &str, repo: &str, parent: &str, cwd: &Path) -> Result<(PathBuf, bool)> {
     let name = repository_name(repo).context("Write the repository as owner/name")?;
@@ -78,7 +79,11 @@ pub async fn clone(program: &str, repo: &str, parent: &str, cwd: &Path) -> Resul
     let target = parent.join(name);
     if target.exists() {
         if target.join(".git").exists() {
-            return Ok((target, true));
+            let origin = crate::git::detect(&target).await.and_then(|found| found.github);
+            if origin.is_some_and(|origin| origin.eq_ignore_ascii_case(repo)) {
+                return Ok((target, true));
+            }
+            bail!("{} already holds a different repository. Choose another place.", target.display());
         }
         bail!("{} already exists and is not a repository. Choose another place.", target.display());
     }
@@ -90,6 +95,19 @@ pub async fn clone(program: &str, repo: &str, parent: &str, cwd: &Path) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn only_a_clone_of_the_same_repository_is_reused() {
+        let parent = std::env::temp_dir().join(format!("hive-clone-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(parent.join("utils")).unwrap();
+        let git = |args: &[&str]| std::process::Command::new("git").args(args).current_dir(parent.join("utils")).output().unwrap();
+        git(&["init", "-q"]);
+        git(&["remote", "add", "origin", "https://github.com/Someone/Utils.git"]);
+        let at = parent.to_str().unwrap();
+        assert!(clone("gh", "someone/utils", at, &parent).await.unwrap().1);
+        assert!(clone("gh", "me/utils", at, &parent).await.is_err());
+        let _ = std::fs::remove_dir_all(parent);
+    }
 
     #[test]
     fn repository_names_cannot_be_options_or_paths() {
@@ -105,7 +123,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("hive-github-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
         let tool = root.join("fake-gh.cmd");
-        std::fs::write(&tool, "@echo off\r\nif \"%2\"==\"list\" goto list\r\nmkdir \"%~4\\.git\"\r\nexit /b 0\r\n:list\r\n\
+        std::fs::write(&tool, "@echo off\r\nif \"%2\"==\"list\" goto list\r\ngit init -q \"%~4\"\r\ngit -C \"%~4\" remote add origin https://github.com/%~3.git\r\nexit /b 0\r\n:list\r\n\
             echo [{\"nameWithOwner\":\"me/game\",\"description\":\"d\",\"isPrivate\":true}]\r\n").unwrap();
         let program = tool.display().to_string();
         let repos = repositories(&program, &root).await.unwrap();

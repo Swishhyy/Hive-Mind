@@ -1,6 +1,6 @@
 use anyhow::{bail, Context, Result};
 use axum::{extract::{Path, State}, http::{HeaderMap, StatusCode}, routing::{get, post}, Json, Router};
-use hive_mind::{cli::{self,CliError}, discovery, errors::{self,Code}, github, library, memory, model::{Config,Provider,Run}, provider, scheduler, team};
+use hive_mind::{cli::{self,CliError}, discovery, errors::{self,Code}, github, library::{self,valid_id}, memory, model::{Config,Provider,Run}, provider, scheduler, team};
 use serde::{Deserialize,Serialize};
 use serde_json::{json,Value};
 use std::{collections::BTreeMap,fs,path::{Path as FsPath,PathBuf},sync::Arc};
@@ -40,7 +40,6 @@ fn access(a:&App,h:&HeaderMap,id:&str,write:bool,owner:bool)->Result<(Identity,P
     let p=a.projects.get(id).cloned().ok_or_else(||err(StatusCode::NOT_FOUND,Code::Storage,"Unknown project"))?;
     Ok((user,p))
 }
-fn valid_id(s:&str)->bool{!s.is_empty()&&s.len()<=64&&s.chars().all(|c|c.is_ascii_alphanumeric()||c=='-'||c=='_')}
 fn checkpoint(root:&FsPath,id:&str)->Result<PathBuf>{Ok(root.join(".hive/runs").join(format!("{}.json",uuid::Uuid::parse_str(id)?)))}
 fn config(p:&Project)->Result<Config>{
     let mut c:Config=serde_json::from_slice(&fs::read(p.root.join("hive.json"))?)?;
