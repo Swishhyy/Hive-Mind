@@ -1216,6 +1216,7 @@ impl App {
         let Some(config) = self.config.clone() else { return };
         let agents = self.agents();
         let replying = self.replying();
+        let flow_on = self.flow_on();
         let workspace = self.workspace.clone();
         let form = self.team_form.get_or_insert_with(|| TeamForm {
             head: workspace["head"].as_str().unwrap_or_default().into(),
@@ -1239,8 +1240,10 @@ impl App {
                 }
             });
             ui.add_space(8.0);
-            ui.checkbox(&mut form.reviews, "The orchestrator checks the work before answering");
-            ui.label(egui::RichText::new("It can send work back up to twice. Turn this off if the orchestrator is a small local model.").color(MUTED).small());
+            ui.add_enabled(!flow_on, egui::Checkbox::new(&mut form.reviews, "The orchestrator checks the work before answering"));
+            let why = if flow_on { "Your flow below decides what gets checked while it is on." }
+                else { "It can send work back up to twice. Turn this off if the orchestrator is a small local model." };
+            ui.add(egui::Label::new(egui::RichText::new(why).color(MUTED).small()).wrap());
             ui.checkbox(&mut form.autostart, "Start delegated work without asking me");
         });
         let form = form.clone();

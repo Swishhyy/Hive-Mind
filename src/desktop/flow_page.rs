@@ -76,9 +76,9 @@ fn usual() -> Flow {
     let edge = |from: &str, to: &str, when: When| Edge { from: from.into(), to: to.into(), when };
     Flow {
         off: false,
-        nodes: vec![node("plan", Kind::Step, "planner", 0.0, 0.0), node("build", Kind::Step, "coder", 200.0, 0.0),
-            node("checks", Kind::Checks, "", 400.0, 0.0), node("review", Kind::Step, "reviewer", 400.0, 140.0),
-            node("done", Kind::Done, "", 200.0, 140.0)],
+        nodes: vec![node("plan", Kind::Step, "planner", 0.0, 0.0), node("build", Kind::Step, "coder", 210.0, 0.0),
+            node("checks", Kind::Checks, "", 420.0, 0.0), node("review", Kind::Step, "reviewer", 420.0, 140.0),
+            node("done", Kind::Done, "", 210.0, 140.0)],
         edges: vec![edge("plan", "build", When::Then), edge("build", "checks", When::Then),
             edge("checks", "review", When::Passed), edge("checks", "build", When::Failed),
             edge("review", "done", When::Approved), edge("review", "build", When::Changes)],
@@ -169,18 +169,21 @@ fn suggest(config: &Value, accounts: &Value, local_leads: bool) -> Option<(Value
     Some((config, lines))
 }
 
-/// Everything drawn, with room around it for arrows that loop underneath.
+/// Everything drawn, boxes and arrows, with a little room around it.
 fn bounds(flow: &Flow) -> Rect {
     let mut all = Rect::NOTHING;
     for node in &flow.nodes {
         all = all.union(Rect::from_min_size(pos2(node.x, node.y), BOX));
     }
+    for (_, points) in curves(flow) {
+        for point in points { all.extend_with(point); }
+    }
     if !all.is_positive() { all = Rect::from_min_size(Pos2::ZERO, BOX); }
-    all.expand(30.0).with_max_y(all.max.y + 70.0)
+    all.expand(24.0)
 }
 
 /// The curve of an arrow: between rows top to bottom, along a row side to side. Ones that
-/// send work back along a row loop underneath it.
+/// send work back along a row loop over it, clear of the arrows between rows.
 fn curve(from: Rect, to: Rect, back: bool) -> [Pos2; 4] {
     if to.top() > from.bottom() || to.bottom() < from.top() {
         let down = to.top() > from.bottom();
@@ -193,9 +196,9 @@ fn curve(from: Rect, to: Rect, back: bool) -> [Pos2; 4] {
         let pull = vec2((end.x - start.x) / 2.0, 0.0);
         [start, start + pull, end - pull, end]
     } else {
-        let dip = from.bottom().max(to.bottom()) + 50.0;
-        let (start, end) = (from.center_bottom(), to.center_bottom());
-        [start, pos2(start.x, dip), pos2(end.x, dip), end]
+        let over = from.top().min(to.top()) - 50.0;
+        let (start, end) = (from.center_top(), to.center_top());
+        [start, pos2(start.x, over), pos2(end.x, over), end]
     }
 }
 
@@ -208,11 +211,15 @@ fn colour(when: When) -> Color32 {
     }
 }
 
-fn arrows(painter: &egui::Painter, flow: &Flow) {
+fn curves(flow: &Flow) -> impl Iterator<Item = (&Edge, [Pos2; 4])> {
     let rect = |id: &str| flow.node(id).map(|node| Rect::from_min_size(pos2(node.x, node.y), BOX));
-    for edge in &flow.edges {
-        let (Some(from), Some(to)) = (rect(&edge.from), rect(&edge.to)) else { continue };
-        let points = curve(from, to, matches!(edge.when, When::Changes | When::Failed));
+    flow.edges.iter().filter_map(move |edge| {
+        Some((edge, curve(rect(&edge.from)?, rect(&edge.to)?, matches!(edge.when, When::Changes | When::Failed))))
+    })
+}
+
+fn arrows(painter: &egui::Painter, flow: &Flow) {
+    for (edge, points) in curves(flow) {
         let stroke = Stroke::new(1.5_f32, colour(edge.when));
         painter.add(egui::epaint::CubicBezierShape::from_points_stroke(points, false, Color32::TRANSPARENT, stroke));
         let [_, a, b, end] = points;
@@ -222,7 +229,9 @@ fn arrows(painter: &egui::Painter, flow: &Flow) {
             vec![end, end - along * 9.0 + side, end - along * 9.0 - side], colour(edge.when), Stroke::NONE));
         if edge.when != When::Then {
             let middle = (points[0].to_vec2() + a.to_vec2() * 3.0 + b.to_vec2() * 3.0 + end.to_vec2()) / 8.0;
-            painter.text(middle.to_pos2(), egui::Align2::CENTER_CENTER, edge.when.label(),
+            // Above a level arrow, so the words do not sit on the line.
+            let place = if (points[0].y - end.y).abs() < 1.0 { egui::Align2::CENTER_BOTTOM } else { egui::Align2::CENTER_CENTER };
+            painter.text(middle.to_pos2(), place, edge.when.label(),
                 egui::FontId::proportional(11.0), colour(edge.when));
         }
     }
@@ -234,6 +243,11 @@ impl App {
             let saved = self.config.as_ref()?["team"].get("flow")?.clone();
             serde_json::from_value::<Flow>(saved).ok().filter(|flow| !flow.nodes.is_empty())
         })
+    }
+
+    /// Whether real work goes through the drawn flow.
+    pub(super) fn flow_on(&self) -> bool {
+        self.flow_shown().is_some_and(|flow| flow.active())
     }
 
     fn put_flow(&mut self, ctx: &egui::Context, flow: Option<&Flow>) {
@@ -394,11 +408,16 @@ impl App {
             _ => String::new(),
         }).collect();
         let view = self.flow.view.get_or_insert_with(|| bounds(flow));
+        let height = (ui.ctx().screen_rect().height() * 0.5).clamp(200.0, HEIGHT);
+        // The wheel scrolls the page, so a chart that fills a small window cannot trap it.
+        // Ctrl and the wheel still zoom, and dragging the background moves around.
+        let over = self.flow.area.is_some_and(|area| ui.rect_contains_pointer(area));
+        let wheel = over.then(|| ui.ctx().input_mut(|input| std::mem::take(&mut input.smooth_scroll_delta)));
         let mut picked = None;
         let frame = egui::Frame::new().fill(CANVAS).stroke(Stroke::new(1.0_f32, EDGE)).corner_radius(8);
         let area = frame.show(ui, |ui| {
-            ui.allocate_ui(vec2(ui.available_width(), HEIGHT), |ui| {
-                ui.set_min_size(vec2(ui.available_width(), HEIGHT));
+            ui.allocate_ui(vec2(ui.available_width(), height), |ui| {
+                ui.set_min_size(vec2(ui.available_width(), height));
                 egui::Scene::new().zoom_range(0.2..=1.0).show(ui, view, |ui| {
                     arrows(ui.painter(), flow);
                     for (node, who) in flow.nodes.iter_mut().zip(&goes_first) {
@@ -426,10 +445,10 @@ impl App {
             });
         }).response.rect;
         self.flow.area = Some(area);
-        // Scrolling over the chart moves the chart, not the page under it.
-        if ui.rect_contains_pointer(area) {
-            ui.ctx().input_mut(|input| input.smooth_scroll_delta = egui::Vec2::ZERO);
+        if let Some(wheel) = wheel {
+            ui.ctx().input_mut(|input| input.smooth_scroll_delta = wheel);
         }
+        ui.label(egui::RichText::new("Drag boxes to arrange them, drag the background to move, Ctrl+scroll to zoom.").color(MUTED).small());
         if picked.is_some() {
             self.flow.picked = picked;
         }
@@ -586,6 +605,6 @@ mod tests {
         usual().check().unwrap();
         let all = bounds(&usual());
         // About what is left for the chart at 640x480, beside the sidebar.
-        assert!((370.0 / all.width()).min(HEIGHT / all.height()) >= 0.55, "{all:?}");
+        assert!((370.0 / all.width()).min(240.0 / all.height()) >= 0.55, "{all:?}");
     }
 }
