@@ -304,11 +304,21 @@ async fn command(program: &str, args: &[String], account: Option<&str>, prompt: 
         }
     };
     // A CLI that exits early closes stdin; its exit status and output explain why.
-    let (written, status, read_out, read_err) = tokio::join!(
-        feed, child.wait(), listen, stderr.read_to_end(&mut err));
+    let ((written, status), read) = {
+        let exit = async { tokio::join!(feed, child.wait()) };
+        let read = async {
+            let (read_out, read_err) = tokio::join!(listen, stderr.read_to_end(&mut err));
+            read_out.and(read_err.map(drop))
+        };
+        tokio::pin!(exit, read);
+        tokio::select! {
+            read = &mut read => (exit.await, read),
+            // Something the tool started may hold the output open long after it has answered.
+            exit = &mut exit => (exit, timeout(Duration::from_secs(5), read).await.unwrap_or(Ok(()))),
+        }
+    };
     tree.finished();
-    read_out?;
-    read_err?;
+    read?;
     let output = std::process::Output { status: status?, stdout: out, stderr: err };
     if !output.status.success() {
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -358,6 +368,21 @@ pub async fn models(provider:&Provider)->Result<Vec<String>>{
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn an_answer_is_kept_when_something_else_holds_the_output_open() {
+        let (program, args): (&str, &[&str]) = if cfg!(windows) {
+            ("cmd", &["/c", "echo answer& start /b ping -n 14 127.0.0.1 >nul"])
+        } else {
+            ("sh", &["-c", "echo answer; sleep 13 &"])
+        };
+        let provider = Provider::Command { program: program.into(), args: args.iter().map(|arg| arg.to_string()).collect(),
+            account: None, model: None, effort: None };
+        let started = std::time::Instant::now();
+        let answer = invoke(&provider, "hello", &std::env::temp_dir(), 60).await.unwrap();
+        assert_eq!(answer.trim(), "answer");
+        assert!(started.elapsed() < Duration::from_secs(11), "{:?}", started.elapsed());
+    }
 
     #[tokio::test]
     async fn a_model_that_only_thought_is_asked_again_without_thinking() {
